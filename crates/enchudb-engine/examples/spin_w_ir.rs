@@ -1,7 +1,8 @@
 //! 宣言の無い DB の書き込み 1 回の命令数を数えるための小さな program (v0.38.0 でも build できる API だけ)。 cachegrind の下で回し、
 //! 書き込みの回数 N と 2N の差で 1 回あたりの命令数を出す (作る・開く分を消す)。
 //!
-//! `spin_w_ir <dir> <writes>`。 行 1 万、 列 1 本 (値 0..1000)、 WAL 付き、 書き手 1 本。
+//! `spin_w_ir <dir> <writes> [read]`。 行 1 万、 列 1 本 (値 0..1000)、 WAL 付き、 書き手 1 本。 `read` を付けると、 行に 1 回ずつ
+//! 書いてから `get_by_id` を <writes> 回 (読み 1 回の命令数)。
 use enchudb_engine::{Engine, ValueType};
 
 fn main() {
@@ -17,6 +18,22 @@ fn main() {
     let rows: Vec<u64> = (0..10_000).map(|_| eng.entity_in("t").unwrap()).collect();
     let hid = eng.himo_id("t.v").unwrap() as u16;
     let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    if std::env::args().nth(3).is_some_and(|a| a == "read") {
+        for (i, &e) in rows.iter().enumerate() {
+            eng.tie_to_by_id(e, hid, i as u32 % 1000);
+        }
+        let mut sum = 0u64;
+        for _ in 0..n {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            sum = sum.wrapping_add(eng.get_by_id(rows[(x % 10_000) as usize], hid).unwrap_or(0));
+        }
+        std::hint::black_box(sum);
+        drop(eng);
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
     for _ in 0..n {
         x ^= x << 13;
         x ^= x >> 7;

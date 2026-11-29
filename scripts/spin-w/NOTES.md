@@ -768,3 +768,13 @@ cachegrind で数えた (`spin_w_ir`: 行 1 万、 列 1 本、 WAL 付き、 �
 - 変異: `R5 宣言の間に見直さない` (find を今の code に) ・`R6 LocalApply で数えない` (同) ・足した `LocalApply が 2 本目からの列の書きかけを
   終えない` の 3 個は殺した (`mutate-la.txt`)
 - 時間 (M4) で 1.03 倍に入ったかは取り直しで見る (VM は書き込み 1 回 ~900 ns で揺れが ±10 %)
+- 読み (`get_by_id`) の命令数は v0.38.0 と同じ (98.0 / 回、 `spin_w_ir … read`)。 VM の `bench.sh` 2 回で `read_ns` が proto 32〜34 ns /
+  v0.38.0 23〜24 ns と出たが、 命令は同じなので置き場所 / cache の運 (M4 の 1 回目は同じ 3.8〜4.5 ns)。 M4 で `ALIGN=1` の組みと並べて見る
+
+## 測りの script の直し (2026-11-29)
+
+- `bench.sh`: v0.38.0 をその worktree の target (`$BASE/target`) で組み、 `$BASE/target/release/examples/spin_w_bench` から写す。 写した
+  2 つが `cmp -s` で同じなら止める。 宣言の無い DB の比べは既定 6 回、 回ごとに順を入れ替える。 `ALIGN=1` で関数と分岐先の置き場所を揃えた
+  組み (`-C llvm-args=-align-all-functions=6 -C llvm-args=-align-all-nofallthru-blocks=5`、 両方)。 hist は 3 回
+- `m4.sh`: 書き手 8 本を 2 回 (`w8-1.txt` / `w8-2.txt`)、 bench は 6 回、 `M4_ALIGN=1` で揃えた組みも 6 回 (`bench-align.txt`)
+- VM で `bench.sh 2` が終わりまで回ることを確かめた
