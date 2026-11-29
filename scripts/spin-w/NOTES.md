@@ -585,21 +585,38 @@ prev の待ちに足されない)。 値 1000 種・50 回で 1 行 1.39〜1.70 
 
 ## M4 Max で 1 回
 
-macOS (Apple Silicon) で `spin_w_e` を 1 回だけ回す手順。 x86 の 4 vCPU で約 25 分 (1 行 10 回の段 ~8 分 + 50 回の段 ~17 分)。
+**command 1 本** (repo の root で、 `proto/spin-w` を checkout して):
 
 ```sh
-git fetch origin proto/spin-w && git checkout proto/spin-w
-cargo build --release -p enchudb-engine --features spin-w-bench --example spin_w_e
-./target/release/examples/spin_w_e /tmp/spin_w_e > scripts/spin-w/e-m4.txt 2>&1
-# 50 回の段だけ: E_STAGES=50 ./target/release/examples/spin_w_e /tmp/spin_w_e
+scripts/spin-w/m4.sh
 ```
 
-- disk: 一時に ~4 GB (履歴の列 2 本 × 1.7 GB + WAL 256 MB + 本体)。 終わると消す。 memory は ~1 GB
-- macOS には /proc が無いので、 段の前の 「静める」 は 2 秒待つだけ (Dirty / CPU を見ない)。 書き手の上乗せは静まり切らない分ぶれうる
-- `--features spin-w-bench` を外すと数え口 (たどる entry の数・random な読みの ns) の欄が空になる (数は同じ道で取れる)
-- 宣言の無い DB の v0.38.0 との比べは `BASE=<v0.38.0 の worktree> scripts/spin-w/bench.sh 1` (`spin_w_bench`、 x86 Linux で作った
-  script。 macOS でも回るはずだが確かめていない)
-- 確かめていない所: heads の 32 B × 2^32 の場所の anon NORESERVE map が macOS で通るか (通らなければ宣言で失敗する)
+- 段: 0 機械の記録 → 1 build (試作、 `spin_w_e` を `--features spin-w-bench` で 1 回) → 2 heads の予約の確かめ (`spin_w_e --check-heads`。
+  宣言が通らなければ **ここで止まる**) → 3 書き手 1 本 (`spin_w_e`、 1 行 10 / 50 回の 2 段) → 4 書き手 8 本 (`spin_w_e --writers 8`) →
+  5 宣言の無い DB の v0.38.0 との比べと開く時間 (`bench.sh 3`: v0.38.0 の worktree `../enchudb-v0.38.0` が無ければ tag から作り、
+  `spin_w_bench` を build して交互に 3 回)
+- 時間の目安 (x86 4 vCPU の VM): build ~5 分 + heads 数秒 + 書き手 1 本 ~25 分 + 8 本 ~5 分 + v0.38.0 の build ~5 分 と比べ ~10 分 = **約 50 分**。
+  M4 Max は速いはず
+- 一時の disk: 最大 ~4 GB (`$WORK`、 既定 `${TMPDIR:-/tmp}/spin_w_m4`。 段ごとに消す)。 build は `target/` と `../enchudb-v0.38.0/` に 1 回分ずつ
+- 出力: `scripts/spin-w/m4-<日時>/` に `machine.txt` (機械・commit) / `heads.txt` / `e.txt` / `w8.txt` / `bench.txt` / `m4.log`
+- macOS: /proc が無いので段の前の 「静める」 は 2 秒待つだけ。 script は bash 3.2 で動く書き方で、 GNU の sed / date の flag は使わない
+  (`date +%Y%m%d-%H%M%S` と `date +%H:%M:%S` だけ)。 `sysctl` で機械を記録する
+- heads の予約: 32 B × 2^32 = 128 GiB を NORESERVE の anon で予約する。 OS が断ったら engine の今の枠の 4 倍 → 枠ちょうどの順に予約し
+  直す (`Heads::reserve`)。 小さく予約し直した時は `heads.txt` に 「fell back to a smaller one」 と出る (枠を越えて伸ばした場所は heads を
+  持たず、 次に開く時に繋ぎ直す)。 VM (Linux) では全部予約できた (2^32)
+
+**数の読み方** (どの数がどの線か):
+
+| 線 | 出る所 | 数 |
+|---|---|---|
+| 宣言の無い DB の書き込み・読み・開く ≤ 1.03 倍 | `bench.txt` の `run i v0.38.0` / `run i proto` の `base` 行 | `write_ns` / `read_ns` / `pull_us` / `open_ms` の比 (3 回の中央値で) |
+| 宣言した列の書き込み +80 ns | `e.txt` の `before view: write random=… hot=…` と `view=…: … write after random=… hot=…` | 宣言の無い同じ形の列との差 (ns) |
+| 書き手 8 本 | `w8.txt` の `extra … ns/write/thread (…x)` | 書き手 1 本あたりの 1 回の差と比 (同じく +80 ns と見る。 線は未決) |
+| 時点 t の 1 行 ≤ 1 µs | `e.txt` の `value_at S1 held=… forgot=… / S2 …` (乱れた行) と `far_hot=` (熱い行の遠い t) | 1 行 10 回 / 50 回の段で |
+| 時点 t のデッキ ≤ 30 µs | `e.txt` の `deck=… µs (…x cylinder)` | 値 1000 種の 1 / 10 値 (値 10 種は束が 10 万なので円柱の何倍かで見る) |
+| 開く時間は変わらない | `bench.txt` の `open_ms` (宣言の無い DB) と `hist` 行の `open_ms` (宣言のある DB) | |
+| disk / 書き込み | `bench.txt` の `hist` 行の `bytes_per_write`、 `e.txt` の `entries=… (… MB)` | |
+| 1 行の読みの中身 | `e.txt` の `hops/read=… (floor …)` と `dependent random entry read=… ns` | 1 行の ns ≈ hops × random な読み (cache に残る分だけ短い) |
 
 ## 変異 (一本化の後、 `mutations-final.json`、 `mutate-final1.txt` / `-short.txt` / `mutate-final2.txt`)
 
@@ -613,5 +630,38 @@ cargo build --release -p enchudb-engine --features spin-w-bench --example spin_w
 | 重複落としを外す (同じ時刻の entry を足す) | 同値: 同じ時刻の entry は必ず 「時刻の戻る entry」 の道に入り、 場所の繋ぎ直し (`link_slot`) が同じ時刻・同じ値を 1 つにする | なし (今の形では書き手が繋ぎ直さずに足したので試験が見えた) |
 | 時刻の戻る entry: 前の値と同じでも足す | 同値: 同じく繋ぎ直しが値の変わらない entry を落とす | なし |
 | WAL を付ける時に WAL の時計を履歴の時計より先へ進めない | 試験の穴: 「1 ms に何千回も書いて列の時計を壁時計より先に出す」 の前提が立たない (時刻は ms << 20 なので 1 ms = 100 万 logical) | engine の時計を先に出す試験用の口 (crashsim の build だけ、 `history_test_skew_clock`) と試験 `wal_clock_moves_past_a_history_clock_ahead_of_the_wall` → **殺した** (115 s) |
-| engine の中の道を 「遅くとも」 にしない (印の値をそのまま時刻に) | 試験の穴: この印を使う道は開く時の後始末 (死んだ場所に残った cell)・cell を書けなかった時の戻し・sync / 表の予約 (宣言が断る) だけで、 試験が通らない。 違いは途中の時点の読みだけ (開く時の突き合わせが最新を揃える) | 残す (後始末の道を通す電源断の像が要る) |
-| R5 地平より前の時刻を地平に寄せない | 試験が競りでしか見えない (3 回に 1 回殺す): 宣言の前に WAL の時刻を取った書き込みが宣言の後に履歴に届く順を作れない | 残す (書き手を時刻を取った後・門の前で止める口が要る) |
+| engine の中の道を 「遅くとも」 にしない (印の値をそのまま時刻に) | 試験の穴: この印を使う道は開く時の後始末 (死んだ場所に残った cell)・cell を書けなかった時の戻し・sync / 表の予約 (宣言が断る) だけで、 試験が通らない | cell の書き込みを 1 回書けなかった事にする口 (crashsim の build だけ、 `history_test_fail_next_cell_write`) と試験 `failed_cell_write_rolls_the_history_back_to_the_cell` → **殺した** (153 s)。 開く時の後始末の道は v15 の DB では v14 の間の競りの残りでしか通らないので像は作らなかった |
+| R5 地平より前の時刻を地平に寄せない | **同値** (読み直した): 宣言は地平の時刻を取ってから、 中の書き手が出るのを待つ (`IntentGate::hold`)。 WAL に積む書き手は門に入ってから時刻を取る (`local_apply` → `append_local_op`)、 WAL の無い書き手の時刻は列の時計 (地平で始まる) より後。 宣言の前に時刻を取った書き込みが宣言の後に履歴に届く道は無い (sync の道は宣言が断る)。 入れて 3 回回して落ちない (`mutate-r5x3.txt`)。 1 回目の殺しは別の試験の揺れ | 寄せは守りとして残す。 「時刻を取った後・門の前で止める口」 は作れない (その順が無い) |
+
+## 変更の多い行の時点 t の 1 行 (≤ 1 µs の線、 2026-11-29、 `layout-ab1.txt`、 試した形は `layout-64b.patch`)
+
+1 行の読みの時間は 「たどる entry の数 × 待ちの重ならない random な読み 1 回」 (上の切り分け)。 たどる数を減らす形を試した:
+
+- **64 B の entry** (1 cache line): 今の 32 B (印・eid・prev・jump・時刻・値) に、 飛び先の時刻 `jt`・飛び先の飛び先 `j2` とその時刻・さらに
+  その先 `j3` とその時刻を足す (`Far`)。 床の道は先を読まずに 「t より後のうち一番遠い先」 へ飛ぶ (1 回の繰り返しで読むのは行く先の
+  1 つだけ、 読み損も無い)。 書き手は今まで通り糸なしで足すだけ (遠い糸は裏の係が繋ぐ時に決める)。 file の版は 2、 entry の上限は
+  2^31 (予約を 128 GiB に収める)。 単体試験・`spin_w_history` (crashsim 込み) は通った
+
+同じ VM で 32 B → 64 B (→ 64 B → 32 B の予定を 1 巡目で止めた: 6 段とも結論が同じ) に回した数 (1 行の読みは S1 持った / 捨てた, S2 捨てた / 持った):
+
+| 段 | たどる entry / 読み 32 B → 64 B | 1 行の読み 32 B | 1 行の読み 64 B | 待ちの重ならない random な読み 32 B → 64 B | entry の byte 32 B → 64 B | 最初の並び 32 B → 64 B |
+|---|---|---|---|---|---|---|
+| 値 1000・10 回・1 値 | 4.3 → 3.0 | 727 / 723, 743 / 741 ns | 811 / 740, 850 / 814 | 291 → 326 ns | 365 → 730 MB | 442 → 651 ms |
+| 値 1000・10 回・10 値 | 4.5 → 3.3 | 1004 / 869, 774 / 780 | 1029 / 842, 928 / 890 | | | 1026 → 1326 |
+| 値 10・10 回・1 値 | 6.0 → 4.0 | 908 / 869, 894 / 1099 | 992 / 946, 994 / 1015 | 339 → 410 | 365 → 730 | 649 → 935 |
+| 値 1000・50 回・1 値 | 11.1 → 5.9 | 1802 / 1691, 1845 / 1596 | 1778 / 1806, 1753 / 1765 | 324 → 415 | 1721 → 3466 | 2385 → 2826 |
+| 値 1000・50 回・10 値 | 12.7 → 6.6 | 2120 / 1870, 2077 / 1841 | 1982 / 1944, 1972 / 1932 | | | 5618 → 6846 |
+| 値 10・50 回・1 値 | 14.1 → 7.3 | 2001 / 2030, 1963 / 2065 | 2179 / 2100, 2807 / 2419 | 355 → 476 | 1688 → 3379 | 3594 → 4417 |
+
+(この回の VM は前の回より遅い: 32 B の 50 回の段の 1 行は前 (`e-run2`) の 1.2〜1.8 µs に対し 1.6〜2.1 µs。 比べは同じ回の中で見る)
+
+- たどる entry は半分になる (11〜14 → 6〜7) が、 1 行の時間は変わらない (値 10 種の 50 回は遅くなる)。 entry が倍で file が倍 (1.7 →
+  3.4 GB) になり、 random な読み 1 回が 1.2〜1.4 倍 (TLB / cache に載る entry が半分) になって打ち消す。 1 回の読みの外れの数は減っても、
+  1 回の外れが重くなる
+- disk は倍 (32 → 64 B / 書き込み)、 最初の並び (entry 全部をなめる) は 20〜45 % 遅い。 書き手の上乗せは揺れの中 (見る前 153〜427 → 179〜335 ns)
+- **線に入らないので今の形 (32 B) に戻した**。 線は動かしていない
+
+この VM で 1 行 50 回の時点 t の 1 行を 1 µs に入れるには、 外れ 1 回 (~300 ns) を 3 回に抑える必要がある。 entry の置き方ではなく 1 行の
+entry を物理的に近くに置く (行ごとの塊に詰め直す = 裏の係が書き写す、 file の形も変わる) か、 読みの道を memory の上の索引にする話になる
+(どちらもこの一切れの外、 ユーザが決める)。 M4 Max は random な読みが速いはず (16 KiB page で TLB の届く範囲が 4 倍、 memory の遅れも
+短い) なので、 まず今の形を M4 で測って線の内か外かを見る (下の 「問い」)。

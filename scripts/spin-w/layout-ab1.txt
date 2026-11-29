@@ -1,0 +1,28 @@
+== layout 32
+== 10 changes per row (bulk 22 s)
+card=1000 per_row=10 before view: write random=153 hot=80 ns (lag max 4834), entries=11389575 (365 MB), dependent random entry read=291 ns
+card=1000 per_row=10 view=1: first view 442 ms (writer worst 3.9 ms), write after random=104 hot=110 ns (lag max 4857), deck=15.9 µs (30.9x cylinder, 500 reads), decks 0 MB | value_at S1 held=727 forgot=723 / S2 forgot=743 held=741 ns, far_hot=331 ns | hops/read=4.3 (floor 3.1), reader locks=0 linked=0 | hops/read=4.3 (floor 3.1), reader locks=0 linked=0
+card=1000 per_row=10 view=10: first view 1026 ms (writer worst 1.5 ms), write after random=204 hot=364 ns (lag max 7118), deck=25.5 µs (35.1x cylinder, 500 reads), decks 5 MB | value_at S1 held=1004 forgot=869 / S2 forgot=774 held=780 ns, far_hot=382 ns | hops/read=4.5 (floor 3.2), reader locks=0 linked=0 | hops/read=4.6 (floor 3.2), reader locks=0 linked=0
+card=10 per_row=10 before view: write random=154 hot=103 ns (lag max 4893), entries=10359202 (365 MB), dependent random entry read=339 ns
+card=10 per_row=10 view=1: first view 649 ms (writer worst 2.3 ms), write after random=249 hot=75 ns (lag max 9146), deck=2602.4 µs (48.1x cylinder, 500 reads), decks 43 MB | value_at S1 held=908 forgot=869 / S2 forgot=894 held=1099 ns, far_hot=301 ns | hops/read=6.0 (floor 4.2), reader locks=0 linked=0 | hops/read=6.0 (floor 4.2), reader locks=0 linked=0
+== 50 changes per row (bulk 99 s)
+card=1000 per_row=50 before view: write random=427 hot=198 ns (lag max 5204), entries=53514064 (1721 MB), dependent random entry read=324 ns
+card=1000 per_row=50 view=1: first view 2385 ms (writer worst 2.2 ms), write after random=447 hot=222 ns (lag max 4821), deck=17.8 µs (26.7x cylinder, 500 reads), decks 2 MB | value_at S1 held=1802 forgot=1691 / S2 forgot=1845 held=1596 ns, far_hot=382 ns | hops/read=11.1 (floor 6.7), reader locks=0 linked=0 | hops/read=11.1 (floor 6.7), reader locks=0 linked=0
+card=1000 per_row=50 view=10: first view 5618 ms (writer worst 30.7 ms), write after random=254 hot=251 ns (lag max 20012), deck=99.0 µs (60.3x cylinder, 500 reads), decks 24 MB | value_at S1 held=2120 forgot=1870 / S2 forgot=2077 held=1841 ns, far_hot=525 ns | hops/read=12.7 (floor 7.6), reader locks=0 linked=0 | hops/read=12.7 (floor 7.6), reader locks=0 linked=0
+card=10 per_row=50 before view: write random=449 hot=119 ns (lag max 4793), entries=47575421 (1688 MB), dependent random entry read=355 ns
+card=10 per_row=50 view=1: first view 3594 ms (writer worst 9.1 ms), write after random=179 hot=130 ns (lag max 26117), deck=1600.1 µs (27.3x cylinder, 500 reads), decks 200 MB | value_at S1 held=2001 forgot=2030 / S2 forgot=1963 held=2065 ns, far_hot=346 ns | hops/read=14.1 (floor 8.3), reader locks=0 linked=0 | hops/read=14.1 (floor 8.3), reader locks=0 linked=0
+== layout 64
+== 10 changes per row (bulk 26 s)
+card=1000 per_row=10 before view: write random=179 hot=115 ns (lag max 6349), entries=11389575 (730 MB), dependent random entry read=326 ns
+card=1000 per_row=10 view=1: first view 651 ms (writer worst 0.8 ms), write after random=326 hot=94 ns (lag max 9486), deck=16.3 µs (32.9x cylinder, 500 reads), decks 0 MB | value_at S1 held=811 forgot=740 / S2 forgot=850 held=814 ns, far_hot=284 ns | hops/read=3.0 (floor 3.0), reader locks=0 linked=0 | hops/read=3.0 (floor 3.0), reader locks=0 linked=0
+card=1000 per_row=10 view=10: first view 1326 ms (writer worst 8.4 ms), write after random=405 hot=239 ns (lag max 63924), deck=26.1 µs (31.8x cylinder, 500 reads), decks 5 MB | value_at S1 held=1029 forgot=842 / S2 forgot=928 held=890 ns, far_hot=331 ns | hops/read=3.3 (floor 3.3), reader locks=0 linked=0 | hops/read=3.3 (floor 3.3), reader locks=0 linked=0
+card=10 per_row=10 before view: write random=197 hot=100 ns (lag max 4866), entries=10359202 (730 MB), dependent random entry read=410 ns
+card=10 per_row=10 view=1: first view 935 ms (writer worst 2.5 ms), write after random=145 hot=75 ns (lag max 14291), deck=2262.9 µs (41.7x cylinder, 500 reads), decks 43 MB | value_at S1 held=992 forgot=946 / S2 forgot=994 held=1015 ns, far_hot=284 ns | hops/read=4.0 (floor 4.0), reader locks=0 linked=0 | hops/read=4.0 (floor 4.0), reader locks=0 linked=0
+== 50 changes per row (bulk 112 s)
+card=1000 per_row=50 before view: write random=264 hot=227 ns (lag max 7134), entries=53855079 (3466 MB), dependent random entry read=415 ns
+card=1000 per_row=50 view=1: first view 2826 ms (writer worst 6.4 ms), write after random=457 hot=222 ns (lag max 25460), deck=15.1 µs (23.4x cylinder, 500 reads), decks 2 MB | value_at S1 held=1778 forgot=1806 / S2 forgot=1753 held=1765 ns, far_hot=368 ns | hops/read=5.9 (floor 5.9), reader locks=0 linked=0 | hops/read=5.9 (floor 5.9), reader locks=0 linked=0
+card=1000 per_row=50 view=10: first view 6846 ms (writer worst 16.7 ms), write after random=418 hot=481 ns (lag max 7150), deck=78.8 µs (58.3x cylinder, 500 reads), decks 24 MB | value_at S1 held=1982 forgot=1944 / S2 forgot=1972 held=1932 ns, far_hot=332 ns | hops/read=6.6 (floor 6.6), reader locks=0 linked=0 | hops/read=6.6 (floor 6.6), reader locks=0 linked=0
+card=10 per_row=50 before view: write random=335 hot=150 ns (lag max 4738), entries=47623461 (3379 MB), dependent random entry read=476 ns
+card=10 per_row=50 view=1: first view 4417 ms (writer worst 107.8 ms), write after random=159 hot=121 ns (lag max 18773), deck=1714.5 µs (40.8x cylinder, 500 reads), decks 201 MB | value_at S1 held=2179 forgot=2100 / S2 forgot=2807 held=2419 ns, far_hot=307 ns | hops/read=7.3 (floor 7.3), reader locks=0 linked=0 | hops/read=7.3 (floor 7.3), reader locks=0 linked=0
+== layout 64
+(2 回目の 64 B の途中で止めた: 6 段とも 64 B は 1 行の読みが縮まない)
