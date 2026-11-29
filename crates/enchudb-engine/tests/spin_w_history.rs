@@ -422,6 +422,32 @@ fn copies_carry_the_history() {
     }
 }
 
+/// cell を書けなかった書き込み: entry は cell より先に足してあるので、 履歴を cell の値に 「遅くとも」 で戻す (時刻は列の時計 = 書けな
+/// かった書き込みより後)。 集まりの最新 = cell、 戻しの entry は書けなかった書き込みの後ろ。 書けなかった事にする口は crashsim の build だけ。
+#[test]
+#[cfg(feature = "crashsim")]
+fn failed_cell_write_rolls_the_history_back_to_the_cell() {
+    let s = Scratch::new("failcell");
+    let p = s.db();
+    let eng = create(&p, false);
+    let a = eng.entity_in("t").unwrap();
+    eng.tie_to(a, V, 1u32);
+    eng.tie_to(a, V, 2u32);
+    eng.history_test_fail_next_cell_write(V).unwrap();
+    eng.tie_to(a, V, 3u32);
+    assert_eq!(eng.get(a, V), Some(2), "cell は書けなかった");
+    let h = eng.history(a, V).unwrap();
+    let vals: Vec<Option<u64>> = h.iter().map(|c| c.value).collect();
+    assert_eq!(vals, vec![Some(1), Some(2), Some(3), Some(2)], "書けなかった書き込みの後に cell の値へ戻す");
+    assert!(h[3].observed, "戻しの entry は 「遅くとも」");
+    for w in h.windows(2) {
+        assert!(w[0].time < w[1].time, "時刻が戻った: {:?} → {:?}", w[0], w[1]);
+    }
+    assert_eq!(eng.value_at(a, V, eng.history_clock(V).unwrap()).unwrap().value, Some(2));
+    eng.tie_to(a, V, 4u32);
+    assert_eq!(eng.history(a, V).unwrap().last().unwrap().value, Some(4));
+}
+
 /// 宣言の無い DB の `{db}/tables` に HIS1 は無い。 宣言を外すと消え、 file も消える。
 #[test]
 fn tables_file_carries_his1_only_when_declared() {

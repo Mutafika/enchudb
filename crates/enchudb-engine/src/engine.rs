@@ -26328,7 +26328,13 @@ impl Engine {
             }
             self.hist_note(h, local, Some(value), hlc, false);
         }
-        let ok = if self.points_to_content(hid) && !self.content_is_durable(hid, value) {
+        #[cfg(feature = "crashsim")]
+        let fail = hist.is_some_and(|h| h.test_take_fail_cell_write());
+        #[cfg(not(feature = "crashsim"))]
+        let fail = false;
+        let ok = if fail {
+            false
+        } else if self.points_to_content(hid) && !self.content_is_durable(hid, value) {
             // #419: 中身を指す cell は門の中で書く (書き出しがこの列を msync する間は待つ。 中身はこの前に書いてある)。
             // #656: 書き出しの済んだ語を指す cell は門を通らない (先に届いても中身はディスクにある)
             let _pass = self.publish_gate.enter(hid as u16, local);

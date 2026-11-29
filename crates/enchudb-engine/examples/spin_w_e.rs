@@ -9,6 +9,13 @@
 //!   取った回数と繋いだ数、 entry の file の待ちの重ならない random な読み 1 回の ns
 //!
 //! `spin_w_e <dir>`。 行 100 万、 書き手 1 本。 1 run (2 段) は x86 4 vCPU で約 25 分。
+//!
+//! `spin_w_e --check-heads <dir>`: 小さな DB で宣言して、 heads に予約できた場所の数を出す (2^32 = 全部、 小さければ OS が大きな予約を
+//! 断って予約し直した)。 宣言が通らなければ 1 で終わる。
+//!
+//! `spin_w_e --writers N <dir>`: 書き手 N 本 (行 100 万、 値 1000 種、 1 行あたり約 10 回まで書いてから)。 宣言の無い列 / 宣言した列を
+//! 交互に、 各 3 秒の合わせた書き込みの数と 1 回あたりの ns (書き手 1 本ごとの)、 宣言した列の上乗せ、 係の遅れ、 書いている間の時点 t の
+//! 1 行 (読み手 1 本) と、 値 1 つを見た後の同じ数。
 
 use enchudb_engine::{Engine, ValueType};
 use std::sync::Arc;
@@ -184,8 +191,157 @@ fn bulk(eng: &Engine, rows: &[u64], hid: u16, card: u64, n: u64, rng: &mut Rng) 
     }
 }
 
+/// 書き手 `n` 本が `secs` 秒、 列 `hid` に書く。 (合わせた書き込み/秒, 書き手 1 本の 1 回の ns)
+fn writers(eng: &Arc<Engine>, rows: &[u64], hid: u16, n: usize, secs: f64) -> (f64, f64) {
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hs: Vec<_> = (0..n)
+        .map(|k| {
+            let (eng, rows, stop) = (eng.clone(), rows.to_vec(), stop.clone());
+            std::thread::spawn(move || {
+                let mut r = Rng(0x9E37_79B9 ^ (k as u64 + 1) * 7919);
+                let mut c = 0u64;
+                let t = Instant::now();
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    for _ in 0..256 {
+                        let e = rows[(r.next() % rows.len() as u64) as usize];
+                        eng.tie_to_by_id(e, hid, (r.next() % 1000) as u32);
+                    }
+                    c += 256;
+                }
+                (c, t.elapsed().as_secs_f64())
+            })
+        })
+        .collect();
+    std::thread::sleep(Duration::from_secs_f64(secs));
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let res: Vec<(u64, f64)> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+    let total: u64 = res.iter().map(|x| x.0).sum();
+    let wall = res.iter().map(|x| x.1).fold(0.0f64, f64::max);
+    let mut per: Vec<f64> = res.iter().map(|x| x.1 * 1e9 / x.0 as f64).collect();
+    (total as f64 / wall, med(&mut per))
+}
+
+fn check_heads(dir: &str) {
+    let _ = std::fs::remove_dir_all(dir);
+    let mut eng = Engine::create_with_capacity(dir, 4096).unwrap();
+    eng.define_table("t", 1024).unwrap();
+    eng.define_himo_in("t", "h", ValueType::Number, 0).unwrap();
+    eng.flush().unwrap();
+    eng.persist_tables().unwrap();
+    match eng.declare_history("t.h") {
+        Ok(_) => {
+            let slots = eng.history_heads_reserved("t.h").unwrap();
+            println!(
+                "heads reserved slots={slots} ({:.1} GiB virtual){}",
+                slots as f64 * 32.0 / f64::from(1u32 << 30),
+                if slots >= u64::from(u32::MAX) { "" } else { " — the OS refused the full reservation; fell back to a smaller one" }
+            );
+            let e = eng.entity_in("t").unwrap();
+            eng.tie_to(e, "t.h", 7u32);
+            assert_eq!(eng.history(e, "t.h").unwrap().last().unwrap().value, Some(7));
+            println!("declare + write + read: ok");
+        }
+        Err(err) => {
+            println!("declare_history failed: {err}");
+            std::process::exit(1);
+        }
+    }
+    drop(eng);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn many_writers(n: usize, dir: &str) {
+    let _ = std::fs::remove_dir_all(dir);
+    let mut eng = Engine::create_with_capacity(dir, ROWS + 1024).unwrap();
+    eng.define_table("t", ROWS + 16).unwrap();
+    for c in ["u", "h"] {
+        eng.define_himo_in("t", c, ValueType::Number, 1000).unwrap();
+    }
+    eng.flush().unwrap();
+    eng.persist_tables().unwrap();
+    let eng: Arc<Engine> = Engine::concurrentize_with_oplog(eng, CAP).unwrap();
+    let rows: Vec<u64> = (0..ROWS).map(|_| eng.entity_in("t").unwrap()).collect();
+    let (uh, hh) = (eng.himo_id("t.u").unwrap() as u16, eng.himo_id("t.h").unwrap() as u16);
+    for hid in [uh, hh] {
+        for (i, &e) in rows.iter().enumerate() {
+            eng.tie_to_by_id(e, hid, (i % 1000) as u32);
+        }
+    }
+    eng.oplog_sync().unwrap();
+    eng.declare_history("t.h").unwrap();
+    let t0 = Instant::now();
+    writers(&eng, &rows, hh, n, 0.0); // 温め
+    let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+    bulk(&eng, &rows, hh, 1000, 9 * u64::from(ROWS), &mut rng);
+    println!("writers={n}: bulk to ~10 changes per row {:.0} s", t0.elapsed().as_secs_f64());
+    let hot: Vec<u64> = rows[..100].to_vec();
+    for phase in ["before view", "after viewing 1 value"] {
+        if phase != "before view" {
+            eng.history_observe("t.h", &[0]).unwrap();
+        }
+        let (mut ru, mut rh, mut pu, mut ph) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let _ = eng.history_e_stats("t.h");
+        for _ in 0..3 {
+            quiesce();
+            let (a, b) = writers(&eng, &rows, uh, n, 3.0);
+            ru.push(a);
+            pu.push(b);
+            quiesce();
+            let (a, b) = writers(&eng, &rows, hh, n, 3.0);
+            rh.push(a);
+            ph.push(b);
+        }
+        let lag = eng.history_e_stats("t.h").unwrap().1;
+        // 書き手 n 本が書いている間の時点 t の 1 行 (読み手 1 本)
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bg = {
+            let (eng, rows, stop) = (eng.clone(), rows.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let hs: Vec<_> = (0..n)
+                    .map(|k| {
+                        let (eng, rows, stop) = (eng.clone(), rows.clone(), stop.clone());
+                        std::thread::spawn(move || {
+                            let mut r = Rng(31 + k as u64);
+                            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                                let e = rows[(r.next() % rows.len() as u64) as usize];
+                                eng.tie_to_by_id(e, hh, (r.next() % 1000) as u32);
+                            }
+                        })
+                    })
+                    .collect();
+                hs.into_iter().for_each(|h| h.join().unwrap());
+            })
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        let (row, far, _) = rows_at(&eng, &rows, &hot, "t.h", &mut rng);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        bg.join().unwrap();
+        let (mu, mh) = (med(&mut ru), med(&mut rh));
+        let (qu, qh) = (med(&mut pu), med(&mut ph));
+        println!(
+            "writers={n} {phase}: undeclared {:.2} M writes/s ({qu:.0} ns/write/thread), declared {:.2} M writes/s ({qh:.0} ns/write/thread), extra {:.0} ns/write/thread ({:.3}x), lag max {lag}, value_at under writers={row:.0} ns far_hot={far:.0} ns",
+            mu / 1e6,
+            mh / 1e6,
+            qh - qu,
+            qh / qu
+        );
+    }
+    drop(eng);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 fn main() {
-    let dir = std::env::args().nth(1).unwrap_or_else(|| "/tmp/spin_w_e".into());
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|a| a == "--check-heads") {
+        check_heads(args.get(2).map_or("/tmp/spin_w_heads", |s| s.as_str()));
+        return;
+    }
+    if args.get(1).is_some_and(|a| a == "--writers") {
+        let n: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(8);
+        many_writers(n, args.get(3).map_or("/tmp/spin_w_w", |s| s.as_str()));
+        return;
+    }
+    let dir = args.get(1).cloned().unwrap_or_else(|| "/tmp/spin_w_e".into());
     let stages: Vec<u64> = std::env::var("E_STAGES").map_or(vec![10, 50], |s| s.split(',').map(|x| x.parse().unwrap()).collect());
     let _ = std::fs::remove_dir_all(&dir);
     let mut eng = Engine::create_with_capacity(&dir, ROWS + 1024).unwrap();

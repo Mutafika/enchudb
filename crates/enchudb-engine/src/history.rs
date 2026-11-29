@@ -423,6 +423,9 @@ pub struct HistCol {
     /// 試験用 (crashsim の build だけ): engine の時計 (`now`) を壁時計より先に出す ms (列の時計が WAL の時計より先に出た所を作る)
     #[cfg(feature = "crashsim")]
     test_skew_ms: AtomicU64,
+    /// 試験用 (crashsim の build だけ): 次の 1 回の cell の書き込みを書けなかった事にする (`live_set` の戻しの道を通す)
+    #[cfg(feature = "crashsim")]
+    test_fail_cell_write: AtomicBool,
     /// 繋ぐのは 1 本ずつ (裏の係・読み手・繋ぎ直し。 同じ場所の entry を順に繋ぐ)
     apply_lock: Mutex<()>,
     /// 書きかけ (entry を足してから cell を書き終えるまで) の書き手の数
@@ -634,6 +637,8 @@ impl HistCol {
             test_link_mid: AtomicBool::new(false),
             #[cfg(feature = "crashsim")]
             test_skew_ms: AtomicU64::new(0),
+            #[cfg(feature = "crashsim")]
+            test_fail_cell_write: AtomicBool::new(false),
             apply_lock: Mutex::new(()),
             inflight: Pad(AtomicU32::new(0)),
             settled: Pad(AtomicU64::new(horizon)),
@@ -1068,6 +1073,18 @@ impl HistCol {
             }
         }
         t.elapsed().as_nanos() as f64 / f64::from(n)
+    }
+
+    /// 試験用 (crashsim の build だけ): 次の 1 回の cell の書き込みを書けなかった事にする。
+    #[cfg(feature = "crashsim")]
+    pub fn test_fail_next_cell_write(&self) {
+        self.test_fail_cell_write.store(true, Ordering::Release);
+    }
+
+    /// 試験用 (crashsim の build だけ): 書けなかった事にする印を取る (立っていれば true、 倒す)。
+    #[cfg(feature = "crashsim")]
+    pub fn test_take_fail_cell_write(&self) -> bool {
+        self.test_fail_cell_write.swap(false, Ordering::AcqRel)
     }
 
     /// 試験用 (crashsim の build だけ): engine の時計を壁時計より `ms` 先に出す。

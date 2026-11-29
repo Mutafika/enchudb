@@ -405,6 +405,14 @@ impl Engine {
         Ok(self.hist_col(himo)?.heads_reserved_slots())
     }
 
+    /// 試験用 (crashsim の build だけ): 列 `himo` の次の 1 回の cell の書き込みを書けなかった事にする (履歴は cell の値に戻す道を通る)。
+    #[cfg(feature = "crashsim")]
+    #[doc(hidden)]
+    pub fn history_test_fail_next_cell_write(&self, himo: &str) -> Result<(), HistError> {
+        self.hist_col(himo)?.test_fail_next_cell_write();
+        Ok(())
+    }
+
     /// 調べ用: 行 `eid` の entry を位置の順に全部。
     #[doc(hidden)]
     pub fn history_raw(&self, eid: enchudb_oplog::EntityId, himo: &str) -> Vec<(u32, u32, u32, u32, u64, u64)> {
