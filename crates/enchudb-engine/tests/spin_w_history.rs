@@ -383,6 +383,45 @@ fn wal_clock_moves_past_a_history_clock_ahead_of_the_wall() {
     assert_eq!(eng.value_at(a, V, eng.history_clock(V).unwrap()).unwrap().value, Some(4));
 }
 
+/// 写した DB にも履歴が付いて行く: 開いている engine の `snapshot_export` と、 閉じた DB の `copy_db_dir`。 写し先を開くと宣言があり、
+/// 行ごとの変更の並びと時点 t の値・デッキが元と同じ。
+#[test]
+fn copies_carry_the_history() {
+    let s = Scratch::new("copies");
+    let p = s.db();
+    let eng = create(&p, false);
+    let rows: Vec<EntityId> = (0..200).map(|_| eng.entity_in("t").unwrap()).collect();
+    let mut rng = Rng(5);
+    for _ in 0..3000 {
+        let e = rows[rng.below(rows.len() as u64) as usize];
+        eng.tie_to(e, V, rng.below(VALUES) as u32);
+    }
+    let mid = eng.history_clock(V).unwrap();
+    for _ in 0..1000 {
+        let e = rows[rng.below(rows.len() as u64) as usize];
+        eng.tie_to(e, V, rng.below(VALUES) as u32);
+    }
+    let want: Vec<Vec<enchudb_engine::history::Change>> = rows.iter().map(|&e| eng.history(e, V).unwrap()).collect();
+    let mut want_deck = eng.pull_at(V, 1, mid).unwrap();
+    want_deck.sort_unstable();
+    let snap = s.0.join("snap");
+    eng.snapshot_export(snap.to_str().unwrap()).unwrap();
+    drop(eng);
+    let copy = s.0.join("copy");
+    enchudb_engine::copy_db_dir(&p, &copy).unwrap();
+    for dst in [&snap, &copy] {
+        let c = reopen(dst);
+        assert_eq!(c.history_declarations(), vec![V.to_string()], "{}: 宣言", dst.display());
+        for (i, &e) in rows.iter().enumerate() {
+            assert_eq!(c.history(e, V).unwrap(), want[i], "{}: 行 {e:#x} の変更の並び", dst.display());
+            assert_eq!(c.value_at(e, V, mid).unwrap().value, want[i].iter().rev().find(|ch| ch.time <= mid).and_then(|ch| ch.value));
+        }
+        let mut d = c.pull_at(V, 1, mid).unwrap();
+        d.sort_unstable();
+        assert_eq!(d, want_deck, "{}: 時点 t のデッキ", dst.display());
+    }
+}
+
 /// 宣言の無い DB の `{db}/tables` に HIS1 は無い。 宣言を外すと消え、 file も消える。
 #[test]
 fn tables_file_carries_his1_only_when_declared() {

@@ -92,7 +92,8 @@ pub fn legacy_path_for(db_file: &str, name: &str) -> PathBuf {
 /// directory entry が DB 本体 (segment file か `himo/` / `ver/`) か。
 pub fn is_segment_entry(name: &OsStr) -> bool {
     let s = name.to_string_lossy();
-    s.ends_with(".seg") || s == "himo" || s == "ver"
+    // `hist/` = 履歴の列の置き場 (`declare_history`、 スピン 案 W の試作)。 写さないと写し先の宣言が file を開けずに捨てられる
+    s.ends_with(".seg") || s == "himo" || s == "ver" || s == "hist"
 }
 
 /// #437: create が DB directory に置き得る名前か (segment / sidecar / `lock` / 作成中の印 / sidecar を書き換える
@@ -609,6 +610,7 @@ mod tests {
     fn entry_classification() {
         assert!(is_segment_entry(OsStr::new("header.seg")));
         assert!(is_segment_entry(OsStr::new("himo")));
+        assert!(is_segment_entry(OsStr::new("hist")));
         assert!(!is_segment_entry(OsStr::new("tables")));
         assert!(is_copyable_entry(OsStr::new("tables")));
         assert!(is_copyable_entry(OsStr::new("tables.corrupt-1")));

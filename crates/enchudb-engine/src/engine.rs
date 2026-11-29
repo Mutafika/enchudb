@@ -40809,7 +40809,10 @@ impl Engine {
         // (durability は copy と同じ page-cache level、 backup の fsync は呼び出し側責務)。
         // 0.7.0: .tables には reserved table `_sync_ops` / `_sync_peers` も含む。
         if !self.tables.is_empty() {
-            std::fs::write(tables_path_for(target), serialize_tables(&self.tables, &self.order_decls_raw(), &self.marks_decls_raw(), &self.answer_decls_raw()))?;
+            let mut bytes = serialize_tables(&self.tables, &self.order_decls_raw(), &self.marks_decls_raw(), &self.answer_decls_raw());
+            // 履歴の宣言 (`HIS1`) も (無いと写し先は宣言なし: `hist/` を写しても読めない)
+            serialize_history_decls(&self.hist_decls_raw(), &mut bytes);
+            std::fs::write(tables_path_for(target), bytes)?;
         }
         let eidmap_entries = self.eidmap_entries_with_tombstones();
         if !eidmap_entries.is_empty() {
