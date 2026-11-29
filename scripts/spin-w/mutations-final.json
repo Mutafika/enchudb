@@ -62,8 +62,8 @@
  {
   "name": "再生の前に鎖を繋ぎ直さない",
   "file": "crates/enchudb-engine/src/engine_history.rs",
-  "find": "                    if (unclean || c.heads_stale()) && !readonly {",
-  "replace": "                    if false && (unclean || c.heads_stale()) && !readonly {"
+  "find": "                    if (unclean || c.heads_stale())\n                        && !readonly\n                        && let Err(e) = c.relink(|eid| self.generations().split(eid).0)",
+  "replace": "                    if false\n                        && (unclean || c.heads_stale())\n                        && !readonly\n                        && let Err(e) = c.relink(|eid| self.generations().split(eid).0)"
  },
  {
   "name": "前の住人の削除を突き合わせで足さない",
@@ -122,7 +122,7 @@
  {
   "name": "R2 書き手で開いた時に heads の file を外さない",
   "file": "crates/enchudb-engine/src/engine_history.rs",
-  "find": "                        let _ = remove_sidecar(&c.unlink_heads_file());",
+  "find": "                        let _ = std::fs::remove_file(c.unlink_heads_file());",
   "replace": "                        let _ = c.unlink_heads_file();"
  },
  {
@@ -134,7 +134,7 @@
  {
   "name": "R4 heads の予約を宣言の時の枠だけにする",
   "file": "crates/enchudb-engine/src/history.rs",
-  "find": "        let _ = slots;\n        let heads = Heads::anon(u32::MAX)?;\n        let c = HistCol::new(dir, hid, entries, heads, horizon, false);",
+  "find": "        let heads = Heads::reserve(slots)?;\n        let c = HistCol::new(dir, hid, entries, heads, horizon, false);",
   "replace": "        let heads = Heads::anon(slots)?;\n        let c = HistCol::new(dir, hid, entries, heads, horizon, false);"
  },
  {

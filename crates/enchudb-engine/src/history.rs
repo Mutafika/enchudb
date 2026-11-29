@@ -1979,6 +1979,26 @@ mod tests {
         }
     }
 
+    /// 係と読み手は場所を取ってまだ書いていない entry の手前で止まり、 書き終えたら続きから位置の順に繋ぐ (飛ばすと、 後で書かれた
+    /// entry が繋がれないまま残る)。
+    #[test]
+    fn linking_waits_for_an_unwritten_entry() {
+        let d = tmp("unwritten");
+        let c = HistCol::create(&d, 1, 10, 4096).unwrap();
+        c.note_raw(1, 1, Some(1), 20, 0).unwrap();
+        let hole = c.alloc().unwrap(); // 場所を取って、 まだ書いていない書き手
+        c.note_raw(2, 2, Some(5), 22, 0).unwrap();
+        c.catch_up();
+        assert_eq!(c.linked_upto.load(Ordering::Acquire), hole, "書き終わっていない entry の手前で止まる");
+        c.write(hole, &Entry { flags: flag::VALID | flag::LAZY, depth: 0, eid: 1, prev: NONE, jump: 1, time: 21, value: 2 });
+        c.catch_up();
+        assert_eq!(c.linked_upto.load(Ordering::Acquire), c.len());
+        assert_eq!(c.value_at(1, 1, 21).unwrap().value, Some(2), "後で書かれた entry も繋がる");
+        assert_eq!(c.value_at(1, 1, 20).unwrap().value, Some(1));
+        assert_eq!(c.value_at(2, 2, 22).unwrap().value, Some(5));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn same_time_different_values() {
         let d = tmp("sametime");

@@ -1,0 +1,6 @@
+baseline: pass 131 秒 → 1 run の上限 423 秒
+  killed 37s             再生の前に鎖を繋ぎ直さない
+  killed 129s            R2 書き手で開いた時に heads の file を外さない
+  killed 119s            R4 heads の予約を宣言の時の枠だけにする
+  killed 11s             E 書き終わっていない entry で止まらずに飛ばす
+killed 4 / survived 0 / その他 0
