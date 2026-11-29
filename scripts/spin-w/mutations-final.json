@@ -152,8 +152,8 @@
  {
   "name": "R5 宣言の間に 「履歴なし」 を見た書き込みを見直さない",
   "file": "crates/enchudb-engine/src/engine.rs",
-  "find": "        } else if ok && let Some(h) = self.hist.get(hid) {",
-  "replace": "        } else if false && ok && let Some(h) = self.hist.get(hid) {"
+  "find": "        } else if count_here && ok && let Some(h) = self.hist.get(hid) {",
+  "replace": "        } else if false && count_here && ok && let Some(h) = self.hist.get(hid) {"
  },
  {
   "name": "R5 地平より前の時刻を地平に寄せない",
@@ -176,8 +176,8 @@
  {
   "name": "R6 書きかけを WAL に積む前から数えない (LocalApply で数えない)",
   "file": "crates/enchudb-engine/src/engine.rs",
-  "find": "        if let Some(h) = self.eng.hist.get(hid) {\n            h.begin_write();\n            self.hist.push(h);\n        }",
-  "replace": "        let _ = hid;"
+  "find": "                let hist = self.hist.get(hid).inspect(|h| h.begin_write());",
+  "replace": "                let hist = None::<&crate::history::HistCol>;"
  },
  {
   "name": "E 読み手が末尾を繋がない",
@@ -262,5 +262,11 @@
   "file": "crates/enchudb-engine/src/history.rs",
   "find": "        self.catch_up();\n        let t = self.clock() + 1;",
   "replace": "        let t = self.clock() + 1;"
+ },
+ {
+  "name": "LocalApply が 2 本目からの履歴の列の書きかけを終えない",
+  "file": "crates/enchudb-engine/src/engine.rs",
+  "find": "                        unsafe { &*h }.end_write();",
+  "replace": "                        let _ = h;"
  }
 ]

@@ -1822,12 +1822,39 @@ pub(crate) struct LocalApply<'a> {
     /// スピン 案 W の試作: 書きかけを数えている履歴の列 (WAL に積む前 = HLC を取る前から、 当て終えるまで。 確定の線
     /// `HistCol::settled` がこの書き込みの時刻を越えない)。 宣言の無い列では空 (確保しない)
     #[cfg(not(target_arch = "wasm32"))]
-    hist: Vec<&'a crate::history::HistCol>,
+    hist: Option<&'a crate::history::HistCol>,
+    /// 2 本目からの履歴の列の数 (行の削除で宣言した列がいくつもある時だけ。 列は thread の [`HIST_MORE`] に積む: struct を大きくしない)
+    #[cfg(not(target_arch = "wasm32"))]
+    hist_more: u16,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    /// [`LocalApply`] の 2 本目からの履歴の列 (積んだ順。 LocalApply は入れ子でも後に作った物が先に落ちる)
+    static HIST_MORE: std::cell::RefCell<Vec<*const crate::history::HistCol>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 impl<'a> LocalApply<'a> {
     #[inline]
     fn new(eng: &'a Engine, wal: &'a enchudb_oplog::oplog::OpLog, intents: Intents<'a>) -> Self {
+        Self::with_hist(
+            eng,
+            wal,
+            intents,
+            #[cfg(not(target_arch = "wasm32"))]
+            None,
+        )
+    }
+
+    /// [`Self::new`] の、 書きかけを数え始めた履歴の列 `hist` を持つ形 (呼び手が門に入った後に数え始める)。 作った物をそのまま返す
+    /// (前は作ってから数え始めて返したので、 宣言の無い DB の書き込みも struct の写しを払った)。
+    #[inline]
+    fn with_hist(
+        eng: &'a Engine,
+        wal: &'a enchudb_oplog::oplog::OpLog,
+        intents: Intents<'a>,
+        #[cfg(not(target_arch = "wasm32"))] hist: Option<&'a crate::history::HistCol>,
+    ) -> Self {
         IN_LOCAL_APPLY.with(|d| {
             let mut t = d.get();
             if t.bits & LOCAL_APPLY_DEPTH == 0 {
@@ -1849,7 +1876,9 @@ impl<'a> LocalApply<'a> {
             intents,
             counted: true,
             #[cfg(not(target_arch = "wasm32"))]
-            hist: Vec::new(),
+            hist,
+            #[cfg(not(target_arch = "wasm32"))]
+            hist_more: 0,
         }
     }
 
@@ -1862,7 +1891,9 @@ impl<'a> LocalApply<'a> {
             intents: Intents::None,
             counted: false,
             #[cfg(not(target_arch = "wasm32"))]
-            hist: Vec::new(),
+            hist: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            hist_more: 0,
         }
     }
 
@@ -1884,7 +1915,9 @@ impl<'a> LocalApply<'a> {
             intents: Intents::None,
             counted: true,
             #[cfg(not(target_arch = "wasm32"))]
-            hist: Vec::new(),
+            hist: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            hist_more: 0,
         }
     }
 
@@ -1912,7 +1945,12 @@ impl<'a> LocalApply<'a> {
     fn hist_begin(&mut self, hid: usize) {
         if let Some(h) = self.eng.hist.get(hid) {
             h.begin_write();
-            self.hist.push(h);
+            if self.hist.is_none() {
+                self.hist = Some(h);
+            } else {
+                HIST_MORE.with(|m| m.borrow_mut().push(h as *const crate::history::HistCol));
+                self.hist_more += 1;
+            }
         }
     }
 }
@@ -1920,9 +1958,20 @@ impl<'a> LocalApply<'a> {
 impl Drop for LocalApply<'_> {
     #[inline]
     fn drop(&mut self) {
+        // 宣言の無い列は None を 2 つ見るだけ (前は Vec を drain して、 宣言の無い DB の書き込みに命令が 20 ほど乗った)
         #[cfg(not(target_arch = "wasm32"))]
-        for h in self.hist.drain(..) {
+        if let Some(h) = self.hist.take() {
             h.end_write();
+            if self.hist_more > 0 {
+                HIST_MORE.with(|m| {
+                    let mut m = m.borrow_mut();
+                    for _ in 0..std::mem::take(&mut self.hist_more) {
+                        let h = m.pop().expect("HIST_MORE");
+                        // SAFETY: 列は engine が閉じるまで生きる (`Histories::owned`)。 この LocalApply が engine を借りている
+                        unsafe { &*h }.end_write();
+                    }
+                });
+            }
         }
         // 印を外し (書き出しが覆う)、 門を出る (止める側が始められる)
         drop(self.mark.take());
@@ -25887,10 +25936,17 @@ impl Engine {
     fn local_apply(&self, hid: usize) -> LocalApply<'_> {
         match self.oplog.as_ref() {
             Some(wal) => {
-                let mut la = LocalApply::new(self, wal, Intents::One(self.himos[hid].write_intent()));
+                // 門に入ってから履歴の書きかけを数え始める (門で待つ間に宣言された列も数える)
+                let intents = Intents::One(self.himos[hid].write_intent());
                 #[cfg(not(target_arch = "wasm32"))]
-                la.hist_begin(hid);
-                la
+                let hist = self.hist.get(hid).inspect(|h| h.begin_write());
+                LocalApply::with_hist(
+                    self,
+                    wal,
+                    intents,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    hist,
+                )
             }
             None => LocalApply::off(self),
         }
@@ -26350,8 +26406,10 @@ impl Engine {
             if count_here {
                 h.end_write();
             }
-        } else if ok && let Some(h) = self.hist.get(hid) {
-            // 宣言が書き手を止めている間に 「履歴なし」 を見た書き込み: cell を書いた後に見直して足す (`declare_history`)
+        } else if count_here && ok && let Some(h) = self.hist.get(hid) {
+            // 宣言が書き手を止めている間に 「履歴なし」 を見た書き込み: cell を書いた後に見直して足す (`declare_history`)。 WAL に積む
+            // 書き手は門 (`IntentGate`) の中に居るので、 宣言は出るのを待ってから列を入れる (見直しは要らない)。 見直すのは WAL の無い
+            // 書き手 (門は cell の書き込みの所: 宣言はその前に入れうる) だけ
             self.hist_note(h, local, Some(value), hlc, false);
         }
         if ok {
@@ -26673,7 +26731,7 @@ impl Engine {
             if count_here {
                 h.end_write();
             }
-        } else if let Some(h) = self.hist.get(hid) {
+        } else if count_here && let Some(h) = self.hist.get(hid) {
             self.hist_note(h, local, None, hlc, deleting);
         }
         self.order_note(hid as u16, local);

@@ -448,6 +448,31 @@ fn failed_cell_write_rolls_the_history_back_to_the_cell() {
     assert_eq!(eng.history(a, V).unwrap().last().unwrap().value, Some(4));
 }
 
+/// 宣言した列が 2 本ある行を消す (WAL 付き): 書きかけを 2 本とも数えて 2 本とも終える。 終えないと確定の線 (`history_clock`) が
+/// 止まり、 後の書き込みの時点が読めなくなる。
+#[test]
+fn deleting_a_row_with_two_declared_columns_settles_both() {
+    let s = Scratch::new("tworow");
+    let p = s.db();
+    let eng = create(&p, false);
+    assert_eq!(eng.declare_history("t.w"), Ok(true));
+    let a = eng.entity_in("t").unwrap();
+    let b = eng.entity_in("t").unwrap();
+    eng.tie_to(a, V, 1u32);
+    eng.tie_to(a, "t.w", 2u32);
+    eng.try_delete(a).unwrap();
+    eng.tie_to(b, V, 3u32);
+    eng.tie_to(b, "t.w", 4u32);
+    for (col, want) in [(V, 3u64), ("t.w", 4)] {
+        let clock = eng.history_clock(col).unwrap();
+        let last = eng.history(b, col).unwrap().last().unwrap().time;
+        assert!(clock >= last, "{col}: 確定の線 {clock} が後の書き込み {last} に届かない (書きかけが残っている)");
+        assert_eq!(eng.value_at(b, col, clock).unwrap().value, Some(want));
+        let h = eng.history(a, col).unwrap();
+        assert!(h.last().unwrap().deleted, "{col}: 消した行の最後は削除");
+    }
+}
+
 /// 宣言の無い DB の `{db}/tables` に HIS1 は無い。 宣言を外すと消え、 file も消える。
 #[test]
 fn tables_file_carries_his1_only_when_declared() {
