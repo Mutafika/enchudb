@@ -162,7 +162,7 @@ fn check(eng: &Engine, m: &Model, rng: &mut Rng) {
         }
     }
     // 時点 t のデッキ (時刻を少し選ぶ + 今)
-    let mut ts: Vec<u64> = (0..6).filter_map(|_| (!m.times.is_empty()).then(|| m.times[rng.below(m.times.len() as u64) as usize])).collect();
+    let mut ts: Vec<u64> = if m.times.is_empty() { Vec::new() } else { (0..6).map(|_| m.times[rng.below(m.times.len() as u64) as usize]).collect() };
     ts.push(eng.history_clock(V).unwrap());
     ts.push(m.horizon);
     for t in ts {
@@ -351,6 +351,7 @@ fn walless_session_writes_with_engine_clock() {
 /// WAL の無い session の書き込みの時刻 (engine の時計) が壁時計より先に出ていても、 後で WAL 付きで開いて書いた時刻はそれより後
 /// (`observe_history_clock` が WAL の時計を履歴の時計より先へ進める)。 engine の時計を 60 秒先に出して作る (crashsim の build だけ)。
 #[test]
+#[cfg(feature = "crashsim")]
 fn wal_clock_moves_past_a_history_clock_ahead_of_the_wall() {
     let s = Scratch::new("skew");
     let p = s.db();
@@ -667,7 +668,9 @@ fn concurrent_writers() {
     let sampler = {
         let (eng, rows, done) = (eng.clone(), rows.clone(), done.clone());
         std::thread::spawn(move || {
-            let mut seen: Vec<(u64, u64, BTreeSet<EntityId>, Vec<Option<u64>>)> = Vec::new();
+            // (時点, 確定の線, デッキ, 行ごとの値)
+            type Seen = (u64, u64, BTreeSet<EntityId>, Vec<Option<u64>>);
+            let mut seen: Vec<Seen> = Vec::new();
             let mut k = 0u64;
             while !done.load(std::sync::atomic::Ordering::Relaxed) {
                 let c = eng.history_clock(V).unwrap();

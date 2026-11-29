@@ -151,9 +151,11 @@ struct Diff {
 
 /// heads の 1 場所 (32 B): 最新の entry の糸と写し (書き手が entry を読まずに済むように)。 読み手は糸だけを読む。
 const HEAD: usize = 32;
+#[cfg(unix)]
 const HEADS_MAGIC: &[u8; 4] = b"HIH1";
 /// heads の file の header。 中身は header の後ろから private に貼る (mmap の offset は page の倍数: page は 4 KiB / 16 KiB (Apple
 /// Silicon) / 64 KiB (一部の arm64 Linux) なので、 その全部の倍数の 64 KiB。 前は 4096 で、 16 KiB の page の機械で貼れずに毎回繋ぎ直していた)
+#[cfg(unix)]
 const HEADS_HEADER: usize = 64 * 1024;
 
 /// 場所ごとの最新 (memory の上)。 msync しない (書き出しのたびに page が write-protect に戻り、 書き手が場所ごとに fault を
@@ -170,6 +172,33 @@ unsafe impl Send for Heads {}
 unsafe impl Sync for Heads {}
 
 impl Heads {
+    /// 場所の全部 (u32、 32 B × 2^32 = 128 GiB の NORESERVE) を予約する。 通らなければ (macOS などで大きな予約を断られた時) `want`
+    /// (engine の今の枠) の 4 倍、 それも通らなければ `want` で予約し直す。 予約の外の場所は heads を持たない (書き手が足した entry は
+    /// 鎖に入らず、 次に開く時に繋ぎ直す: `heads_stale`)。
+    #[cfg(unix)]
+    fn reserve(want: u32) -> io::Result<Heads> {
+        let mut last = None;
+        for slots in [u32::MAX, want.saturating_mul(4).max(1 << 16), want.max(1)] {
+            match Self::anon(slots) {
+                Ok(h) => return Ok(h),
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(last.unwrap())
+    }
+
+    /// unix の外 (Windows など) は履歴を持てない (heads の予約と貼りに mmap を使う)。 宣言は断る。
+    #[cfg(not(unix))]
+    fn reserve(_want: u32) -> io::Result<Heads> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "history needs a unix target (mmap for the heads)"))
+    }
+
+    /// 予約した場所の数。
+    fn slots(&self) -> u64 {
+        (self.len / HEAD) as u64
+    }
+
+    #[cfg(unix)]
     fn anon(slots: u32) -> io::Result<Heads> {
         let ps = crate::segment_map::runtime_page_size();
         let len = ((slots.max(1) as usize * HEAD).div_ceil(ps)) * ps;
@@ -189,7 +218,13 @@ impl Heads {
         Ok(Heads { base: p as *mut u8, len, hi: AtomicU32::new(0) })
     }
 
+    #[cfg(not(unix))]
+    fn load(&self, _path: &Path, _stamp: u64) -> bool {
+        false
+    }
+
     /// file `path` の中身を private に貼る。 header の印 `stamp` (entry の数) が合う時だけ。 貼れたら true。
+    #[cfg(unix)]
     fn load(&self, path: &Path, stamp: u64) -> bool {
         use std::os::unix::io::AsRawFd;
         let Ok(f) = std::fs::File::open(path) else { return false };
@@ -225,7 +260,13 @@ impl Heads {
         true
     }
 
+    #[cfg(not(unix))]
+    fn persist(&self, _path: &Path, _stamp: u64) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "history needs a unix target"))
+    }
+
     /// file に置く (きれいに閉じる時、 書き手の居ない所で)。 header に印 `stamp`。 page の倍数に詰める。
+    #[cfg(unix)]
     fn persist(&self, path: &Path, stamp: u64) -> io::Result<()> {
         let used = self.hi.load(Ordering::Acquire) as usize;
         let ps = crate::segment_map::runtime_page_size();
@@ -247,6 +288,7 @@ impl Heads {
 
 impl Drop for Heads {
     fn drop(&mut self) {
+        #[cfg(unix)]
         unsafe {
             libc::munmap(self.base as *mut libc::c_void, self.len);
         }
@@ -310,6 +352,9 @@ macro_rules! probe {
 macro_rules! probe {
     ($c:ident, $n:expr) => {};
 }
+
+/// 測り用: 値ごとの並びの (値, 差分の数, 差分の容量, 控えの数, 控えの eid の数の合計)。
+pub type DeckDetail = (u64, usize, usize, usize, usize);
 
 /// [`HistCol::plan`] の答え: 足す entry の糸と印。
 struct Plan {
@@ -515,8 +560,7 @@ impl HistCol {
         let _ = hp;
         let entries = SegmentMap::create(&ep, RESERVE_ENTRIES, HEADER + 64 * ENTRY)?;
         // heads は場所の全部 (u32) を予約する (NORESERVE、 触った所だけ memory)。 宣言の後に engine の枠が伸びても (`grow_entity_cap`) 足りる
-        let _ = slots;
-        let heads = Heads::anon(u32::MAX)?;
+        let heads = Heads::reserve(slots)?;
         let c = HistCol::new(dir, hid, entries, heads, horizon, false);
         c.write_header(0);
         c.entries.flush(0, HEADER)?;
@@ -526,8 +570,7 @@ impl HistCol {
     /// 開く。 header が読めなければ Err (呼び手は宣言を捨てる)。
     pub fn open(dir: &Path, hid: u16, slots: u32, readonly: bool) -> io::Result<Self> {
         let entries = SegmentMap::open(&entry_path(dir, hid), RESERVE_ENTRIES, readonly)?;
-        let _ = slots;
-        let heads = Heads::anon(u32::MAX)?;
+        let heads = Heads::reserve(slots)?;
         if entries.committed() < HEADER {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "hist: short header"));
         }
@@ -763,10 +806,8 @@ impl HistCol {
         }
         let end = HEADER + (idx as usize + 1) * ENTRY;
         if end > self.entries.committed() {
-            if let Err(e) = self.entries.grow_amortized(end) {
-                // 取った場所は書かない (flags の無い穴。 読みも繋ぎ直しも飛ばす)
-                return Err(e);
-            }
+            // 伸ばせなければ取った場所は書かない (flags の無い穴。 読みも繋ぎ直しも飛ばす)
+            self.entries.grow_amortized(end)?;
         }
         Ok(idx)
     }
@@ -824,6 +865,11 @@ impl HistCol {
     }
 
     /// heads を file から戻せなかったか (呼び手は開いた後に [`Self::relink`] する)。
+    /// heads に予約した場所の数 (2^32 = 全部。 小さければ大きな予約を断られて予約し直した)。
+    pub fn heads_reserved_slots(&self) -> u64 {
+        self.heads.slots()
+    }
+
     pub fn heads_loaded(&self) -> bool {
         self.heads_loaded.load(Ordering::Acquire)
     }
@@ -995,7 +1041,7 @@ impl HistCol {
     }
 
     /// 測り用: 案 E の値ごとの (値, 差分の数, 差分の容量, 控えの数, 控えの eid の数の合計)。
-    pub fn e_deck_detail(&self) -> Vec<(u64, usize, usize, usize, usize)> {
+    pub fn e_deck_detail(&self) -> Vec<DeckDetail> {
         let decks = self.edecks.read().unwrap_or_else(|p| p.into_inner());
         let mut v: Vec<_> = decks
             .iter()
@@ -1877,7 +1923,7 @@ mod tests {
                 assert_eq!(got, want, "round {round} t {t}");
             }
             // 並べてから作った物も同じ控え・答え
-            let e = EDeck::from_sorted(sorted.clone(), 4 + round as usize);
+            let e = EDeck::from_sorted(sorted.clone(), 4 + round);
             for t in (0..3000u64).step_by(53) {
                 let mut a = d.members_upto(d.diffs.partition_point(|y| y.time <= t));
                 let mut b = e.members_upto(e.diffs.partition_point(|y| y.time <= t));

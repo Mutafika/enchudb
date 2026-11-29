@@ -1624,10 +1624,8 @@ impl RowHids {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[path = "engine_history.rs"]
 mod engine_history;
-#[cfg(not(target_arch = "wasm32"))]
 use engine_history::HIST_NO_TIME;
 
 #[cfg(test)]

@@ -142,7 +142,7 @@ impl Engine {
         self.try_persist_tables();
         if let Backing::Segments(set) = &self.backing {
             for p in HistCol::paths(set.dir(), id as u16) {
-                let _ = remove_sidecar(&p);
+                let _ = std::fs::remove_file(&p);
             }
         }
         Ok(true)
@@ -176,17 +176,18 @@ impl Engine {
                     let c = self.hist.insert(c);
                     // 書き手で開いた: heads の file を外す (閉じる時に置き直す。 レビュー 1 回目の 2)
                     if !readonly {
-                        let _ = remove_sidecar(&c.unlink_heads_file());
+                        let _ = std::fs::remove_file(c.unlink_heads_file());
                     }
                     // heads を file から戻せなかった (きれいに閉じていない / 置く前に落ちた) 時も繋ぎ直す。 readonly は繋ぎ直せない
                     // (entry を書く) ので、 その process の読みは鎖の頭を持たない (試作の限り)
                     if readonly && c.heads_stale() {
                         eprintln!("warning: history of himo {h}: heads were not stored at the last close; readonly reads see no history");
                     }
-                    if (unclean || c.heads_stale()) && !readonly {
-                        if let Err(e) = c.relink(|eid| self.generations().split(eid).0) {
-                            eprintln!("warning: history of himo {h}: relink failed: {e}");
-                        }
+                    if (unclean || c.heads_stale())
+                        && !readonly
+                        && let Err(e) = c.relink(|eid| self.generations().split(eid).0)
+                    {
+                        eprintln!("warning: history of himo {h}: relink failed: {e}");
                     }
                 }
                 Err(e) => eprintln!("warning: dropped a stored history declaration (himo {h}): {e}"),
@@ -229,7 +230,8 @@ impl Engine {
         let Some(t) = self.hist_table_of(h.hid) else { return };
         let has_ver = self.has_cell_version();
         // (場所, eid, 値, 時刻 (None = 遅くとも), 削除)
-        let mut appends: Vec<(u32, u32, Option<u64>, Option<u64>, bool)> = Vec::new();
+        type Append = (u32, u32, Option<u64>, Option<u64>, bool);
+        let mut appends: Vec<Append> = Vec::new();
         for slot in 0..self.max_entities() {
             if !t.contains(slot) {
                 continue;
@@ -378,7 +380,7 @@ impl Engine {
 
     /// 測り用: 案 E の値ごとの (値, 差分の数, 差分の容量, 控えの数, 控えの eid の数の合計)。
     #[doc(hidden)]
-    pub fn history_e_deck_detail(&self, himo: &str) -> Result<Vec<(u64, usize, usize, usize, usize)>, HistError> {
+    pub fn history_e_deck_detail(&self, himo: &str) -> Result<Vec<history::DeckDetail>, HistError> {
         Ok(self.hist_col(himo)?.e_deck_detail())
     }
 
@@ -395,6 +397,12 @@ impl Engine {
     pub fn history_test_skew_clock(&self, himo: &str, ms: u64) -> Result<(), HistError> {
         self.hist_col(himo)?.test_skew_clock(ms);
         Ok(())
+    }
+
+    /// heads に予約した場所の数 (2^32 = 全部。 小さければ OS が大きな予約を断って予約し直した)。
+    #[doc(hidden)]
+    pub fn history_heads_reserved(&self, himo: &str) -> Result<u64, HistError> {
+        Ok(self.hist_col(himo)?.heads_reserved_slots())
     }
 
     /// 調べ用: 行 `eid` の entry を位置の順に全部。
