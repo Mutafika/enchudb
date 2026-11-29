@@ -1,0 +1,44 @@
+
+thread 'main' (28095) panicked at /rustc/2d8144b7880597b6e6d3dfd63a9a9efae3f533d3/library/std/src/io/stdio.rs:1166:9:
+failed printing to stdout: Broken pipe (os error 32)
+stack backtrace:
+   0: __rustc::rust_begin_unwind
+   1: core::panicking::panic_fmt
+   2: std::io::stdio::_print
+   3: spin_w_contend::main
+note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.
+[c1] linker=false: 1=40 ns 2=274 ns (6.84x) 4=555 ns (13.83x) 8=1072 ns (26.73x)
+
+thread 'main' (28130) panicked at /rustc/2d8144b7880597b6e6d3dfd63a9a9efae3f533d3/library/std/src/io/stdio.rs:1166:9:
+failed printing to stdout: Broken pipe (os error 32)
+stack backtrace:
+   0: __rustc::rust_begin_unwind
+   1: core::panicking::panic_fmt
+   2: std::io::stdio::_print
+   3: spin_w_contend::main
+note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.
+[c2] linker=false: 1=36 ns 2=130 ns (3.56x) 4=196 ns (5.38x) 8=502 ns (13.77x)
+
+thread 'main' (28171) panicked at /rustc/2d8144b7880597b6e6d3dfd63a9a9efae3f533d3/library/std/src/io/stdio.rs:1166:9:
+failed printing to stdout: Broken pipe (os error 32)
+stack backtrace:
+   0: __rustc::rust_begin_unwind
+   1: core::panicking::panic_fmt
+   2: std::io::stdio::_print
+   3: spin_w_contend::main
+note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.
+[c1] linker=false: 1=39 ns 2=343 ns (8.71x) 4=544 ns (13.81x) 8=1078 ns (27.38x)
+
+thread 'main' (28209) panicked at /rustc/2d8144b7880597b6e6d3dfd63a9a9efae3f533d3/library/std/src/io/stdio.rs:1166:9:
+failed printing to stdout: Broken pipe (os error 32)
+stack backtrace:
+   0: __rustc::rust_begin_unwind
+   1: core::panicking::panic_fmt
+   2: std::io::stdio::_print
+   3: spin_w_contend::main
+note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.
+[c2] linker=false: 1=37 ns 2=140 ns (3.83x) 4=211 ns (5.77x) 8=445 ns (12.16x)
+[c1pad] linker=false: 1=68 ns 2=377 ns (5.56x) 4=574 ns (8.47x) 8=1155 ns (17.04x)
+[c1] linker=false: 1=39 ns 2=308 ns (7.84x) 4=520 ns (13.22x) 8=1125 ns (28.62x)
+[c1pad] linker=false: 1=66 ns 2=329 ns (4.98x) 4=582 ns (8.83x) 8=1170 ns (17.73x)
+[c2] linker=false: 1=37 ns 2=133 ns (3.63x) 4=223 ns (6.10x) 8=454 ns (12.43x)

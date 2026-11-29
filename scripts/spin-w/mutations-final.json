@@ -238,5 +238,29 @@
   "file": "crates/enchudb-engine/src/history.rs",
   "find": "vs.binary_search(&x).ok()",
   "replace": "vs.binary_search(&x).ok().map(|_| 0)"
+ },
+ {
+  "name": "C1 確定の線が書きかけを見ない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        if self.inflight.iter().all(|c| c.load(Ordering::Acquire) == 0) {",
+  "replace": "        if true || self.inflight.iter().all(|c| c.load(Ordering::Acquire) == 0) {"
+ },
+ {
+  "name": "C1 確定の線を出す前に末尾を繋がない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        if !self.readonly {\n            self.catch_up();\n        }\n        let t0 = self.clock();",
+  "replace": "        let t0 = self.clock();"
+ },
+ {
+  "name": "C1 繋ぐ係が時計 (top) を上げない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "            self.top.fetch_max(top, Ordering::AcqRel);\n            self.linked_upto.store(i, Ordering::Release);",
+  "replace": "            let _ = top;\n            self.linked_upto.store(i, Ordering::Release);"
+ },
+ {
+  "name": "C1 時刻の分からない entry の前に末尾を繋がない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        self.catch_up();\n        let t = self.clock() + 1;",
+  "replace": "        let t = self.clock() + 1;"
  }
 ]

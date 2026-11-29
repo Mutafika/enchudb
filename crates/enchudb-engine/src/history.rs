@@ -369,6 +369,18 @@ struct Plan {
     old: u64,
 }
 
+/// 書きかけの数を分ける line の数 (thread ごとに 1 つを使う、 越えたら回して使う)。
+const STRIPES: usize = 16;
+
+/// この thread の書きかけの数の line。
+fn stripe() -> usize {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    thread_local! {
+        static MINE: usize = NEXT.fetch_add(1, Ordering::Relaxed) % STRIPES;
+    }
+    MINE.with(|m| *m)
+}
+
 /// 書き手の数える atomic (len / top / 書きかけ) と係の数える atomic (繋いだ所) を別の cache line に置く (同じ line だと係が読むたびに
 /// 書き手の次の書き込みが line を取り戻しに行く)。
 #[repr(align(64))]
@@ -429,7 +441,7 @@ pub struct HistCol {
     /// 繋ぐのは 1 本ずつ (裏の係・読み手・繋ぎ直し。 同じ場所の entry を順に繋ぐ)
     apply_lock: Mutex<()>,
     /// 書きかけ (entry を足してから cell を書き終えるまで) の書き手の数
-    inflight: Pad<AtomicU32>,
+    inflight: Box<[Pad<AtomicU32>]>,
     /// 確定の線: 書きかけが 0 に戻った時の時計。 この時刻以下の時点の読みは後から変わらない
     settled: Pad<AtomicU64>,
     /// 書いた entry の時刻の最大 (書き手が RMW なしで上げる。 時計の読みは末尾をなめない)
@@ -640,7 +652,7 @@ impl HistCol {
             #[cfg(feature = "crashsim")]
             test_fail_cell_write: AtomicBool::new(false),
             apply_lock: Mutex::new(()),
-            inflight: Pad(AtomicU32::new(0)),
+            inflight: (0..STRIPES).map(|_| Pad(AtomicU32::new(0))).collect(),
             settled: Pad(AtomicU64::new(horizon)),
             top: Pad(AtomicU64::new(horizon)),
         }
@@ -673,25 +685,28 @@ impl HistCol {
         t
     }
 
-    /// 書きかけを始める (entry を足す前、 行の lock の下)。
+    /// 書きかけを始める (WAL に積む前 / entry を足す前)。 数は thread ごとの line に分ける (書き手どうしが 1 つの atomic を取り合わない)。
+    /// 始めた thread で [`Self::end_write`] を呼ぶ。
     pub fn begin_write(&self) {
-        self.inflight.fetch_add(1, Ordering::AcqRel);
+        self.inflight[stripe()].fetch_add(1, Ordering::AcqRel);
     }
 
-    /// 書きかけを終える (cell を書いた後)。 0 に戻ったら確定の線を今の時計まで進める。
+    /// 書きかけを終える (cell を書いた後)。 確定の線は動かさない (読み手が [`Self::settled`] で進める)。
     pub fn end_write(&self) {
-        if self.inflight.fetch_sub(1, Ordering::AcqRel) == 1 {
-            let c = self.clock();
-            // 0 に戻った後に別の書き手が始めていても、 その entry の時刻は今の時計より後 (時刻は増える) なので線は越えない
-            self.settled.fetch_max(c, Ordering::AcqRel);
-        }
+        self.inflight[stripe()].fetch_sub(1, Ordering::AcqRel);
     }
 
-    /// 確定の線 (この時刻以下の時点の読みは後から変わらない)。 書きかけが無ければ今の時計。
+    /// 確定の線 (この時刻以下の時点の読みは後から変わらない)。 末尾を繋いで時計 `t0` を読んでから書きかけを数え、 無ければ `t0` まで
+    /// 進める: `t0` 以下の時刻でまだ足されていない書き込みは、 時刻を取る前から書きかけに数えられている (`t0` の entry は数える前に
+    /// 足されていて、 それより前に時刻を取った書き込みはその前に始めている)。 数える途中で始めて終えた書き込みの entry は足されて
+    /// いるので、 読みが繋いで見る。
     pub fn settled(&self) -> u64 {
-        if self.inflight.load(Ordering::Acquire) == 0 {
-            let c = self.clock();
-            self.settled.fetch_max(c, Ordering::AcqRel);
+        if !self.readonly {
+            self.catch_up();
+        }
+        let t0 = self.clock();
+        if self.inflight.iter().all(|c| c.load(Ordering::Acquire) == 0) {
+            self.settled.fetch_max(t0, Ordering::AcqRel);
         }
         self.settled.load(Ordering::Acquire)
     }
@@ -704,6 +719,8 @@ impl HistCol {
 
     /// 時刻の分からない entry に付ける今 (見た最大 + 1)。
     pub fn tick(&self) -> u64 {
+        // 末尾 (まだ繋いでいない entry) の時刻も時計に入れてから (書き手は `top` を上げない)
+        self.catch_up();
         let t = self.clock() + 1;
         self.clock.fetch_max(t, Ordering::AcqRel);
         t
@@ -1106,7 +1123,8 @@ impl HistCol {
     pub fn note_raw(&self, slot: u32, eid: u32, value: Option<u64>, time: u64, extra: u32) -> io::Result<bool> {
         let v = value.unwrap_or(ABSENT);
         let idx = self.alloc()?;
-        self.write(idx, &Entry { flags: flag::VALID | flag::LAZY | extra, depth: 0, eid, prev: NONE, jump: slot, time, value: v });
+        // `top` (見た最大の時刻) は書き手が触らない (書き手どうしが 1 つの line を取り合う)。 繋ぐ係が繋いだ分の最大で上げる
+        self.write_body(idx, &Entry { flags: flag::VALID | flag::LAZY | extra, depth: 0, eid, prev: NONE, jump: slot, time, value: v });
         Ok(true)
     }
 
@@ -1141,6 +1159,7 @@ impl HistCol {
             let stop = n.min(i.saturating_add(LINK_CHUNK));
             let start = i;
             let mut stuck = false;
+            let mut top = 0u64;
             while i < stop {
                 let Some(e) = self.valid(i) else {
                     // 書き終わっていない: 待つ。 長く止まったら場所を取って書けなかった穴として飛ばす
@@ -1160,8 +1179,10 @@ impl HistCol {
                 if e.flags & flag::LAZY != 0 && e.flags & flag::VOID == 0 {
                     let _ = self.apply_e(i, e);
                 }
+                top = top.max(e.time);
                 i += 1;
             }
+            self.top.fetch_max(top, Ordering::AcqRel);
             self.linked_upto.store(i, Ordering::Release);
             done += (i - start) as usize;
             probe!(LINKED, u64::from(i - start));

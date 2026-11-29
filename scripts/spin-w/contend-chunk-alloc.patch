@@ -1,0 +1,316 @@
+--- /home/user/history.c1.rs	2026-11-29 13:21:15.458661280 +0000
++++ /home/user/history.c2.rs	2026-11-29 13:36:06.887228699 +0000
+@@ -369,6 +369,9 @@
+     old: u64,
+ }
+ 
++/// 書き手の thread が一度に取る entry の場所の数 ([`HistCol::alloc`])。
++const ALLOC_CHUNK: u32 = 32;
++
+ /// 書きかけの数を分ける line の数 (thread ごとに 1 つを使う、 越えたら回して使う)。
+ const STRIPES: usize = 16;
+ 
+@@ -421,7 +424,13 @@
+     /// 控えの間隔の下限 (差分の数)。 間隔は max(これ, 前の控えの束の大きさ) = 控えは 1 差分あたり 4 B 以下
+     e_kmin: std::sync::atomic::AtomicUsize,
+     /// 書き終わっていない entry で止まった (位置, いつから)。 長く止まったら (場所を取って書けなかった穴) 飛ばす
+-    e_stuck: Mutex<Option<(u32, std::time::Instant)>>,
++    /// 繋ぐ係が通った時にまだ書いていなかった場所 (書き手が塊で取って、 まだ使っていない / 書いている途中)。 次に通る時に書かれて
++    /// いれば繋ぐ。 係の lock (`apply_lock`) の下で触る
++    holes: Mutex<Vec<u32>>,
++    /// `holes` の数 (無ければ lock を取らずに抜ける)
++    hole_count: AtomicU32,
++    /// 列ごとの番号 (書き手の thread が持つ場所の塊を列で見分ける)
++    uid: u64,
+     linker_stop: AtomicBool,
+     /// 係の周期 (µs) と動き出す遅れ (件)。 切り分け用に変えられる
+     linker_period_us: std::sync::atomic::AtomicU64,
+@@ -639,7 +648,12 @@
+             edecks: RwLock::new(HashMap::default()),
+             e_observed: AtomicBool::new(false),
+             e_kmin: std::sync::atomic::AtomicUsize::new(1024),
+-            e_stuck: Mutex::new(None),
++            holes: Mutex::new(Vec::new()),
++            hole_count: AtomicU32::new(0),
++            uid: {
++                static NEXT_UID: AtomicU64 = AtomicU64::new(1);
++                NEXT_UID.fetch_add(1, Ordering::Relaxed)
++            },
+             linker_stop: AtomicBool::new(false),
+             linker_period_us: std::sync::atomic::AtomicU64::new(200),
+             linker_start: AtomicU32::new(LINKER_START),
+@@ -818,20 +832,46 @@
+         self.entries.mark_dirty(HEADER + idx as usize * ENTRY, ENTRY);
+     }
+ 
++    /// entry の場所を 1 つ取る。 書き手の thread ごとに [`ALLOC_CHUNK`] 個の塊で取り (len の atomic を 1 回)、 塊の中を順に使う: 書き手
++    /// どうしが 1 つの atomic と、 隣り合う entry の cache line を取り合わない。 塊の使っていない場所は繋ぐ係から見て 「まだ書いていない」
++    /// (`holes`): 書かれた時に繋ぐ。
+     fn alloc(&self) -> io::Result<u32> {
+-        // SeqCst: 差分の並びを作る側の 「見た」 を立てる → len を読む、 との約束 (`build_deck`。 x86 では lock xadd のまま)
+-        let idx = self.len.fetch_add(1, Ordering::SeqCst);
+-        if idx >= u32::MAX - 1 {
++        thread_local! {
++            /// (列の番号, 次に使う場所, 塊の終わり)
++            static CHUNKS: std::cell::RefCell<Vec<(u64, u32, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
++        }
++        let mine = CHUNKS.with(|c| {
++            let mut c = c.borrow_mut();
++            match c.iter_mut().find(|x| x.0 == self.uid) {
++                Some(x) if x.1 < x.2 => {
++                    x.1 += 1;
++                    Some(x.1 - 1)
++                }
++                _ => None,
++            }
++        });
++        if let Some(idx) = mine {
++            return Ok(idx);
++        }
++        let base = self.len.fetch_add(ALLOC_CHUNK, Ordering::SeqCst);
++        if base >= u32::MAX - ALLOC_CHUNK {
+             // 位置が u32 を一周すると糸 0 (= 糸なし) と重なる。 足さない
+-            self.len.store(u32::MAX - 1, Ordering::SeqCst);
++            self.len.store(u32::MAX - ALLOC_CHUNK, Ordering::SeqCst);
+             return Err(io::Error::new(io::ErrorKind::StorageFull, "hist: 2^32 entries"));
+         }
+-        let end = HEADER + (idx as usize + 1) * ENTRY;
++        let end = HEADER + (base + ALLOC_CHUNK) as usize * ENTRY;
+         if end > self.entries.committed() {
+-            // 伸ばせなければ取った場所は書かない (flags の無い穴。 読みも繋ぎ直しも飛ばす)
++            // 伸ばせなければ取った塊は書かない (flags の無い穴。 読みも繋ぎ直しも飛ばす)
+             self.entries.grow_amortized(end)?;
+         }
+-        Ok(idx)
++        CHUNKS.with(|c| {
++            let mut c = c.borrow_mut();
++            match c.iter_mut().find(|x| x.0 == self.uid) {
++                Some(x) => *x = (self.uid, base + 1, base + ALLOC_CHUNK),
++                None => c.push((self.uid, base + 1, base + ALLOC_CHUNK)),
++            }
++        });
++        Ok(base)
+     }
+ 
+     #[inline]
+@@ -1113,19 +1153,23 @@
+     /// 試験用: 足して繋ぐ。 entry が鎖に残ったら true (同じ書き込み・値の変わらない書き込みは繋ぐ時に落ちる)。
+     #[cfg(test)]
+     pub fn note(&self, slot: u32, eid: u32, value: Option<u64>, time: u64, extra: u32) -> io::Result<bool> {
+-        let idx = self.len.load(Ordering::SeqCst);
+-        self.note_raw(slot, eid, value, time, extra)?;
++        let idx = self.note_raw_at(slot, eid, value, time, extra)?;
+         self.catch_up();
+         Ok(self.valid(idx).is_some_and(|e| e.flags & flag::VOID == 0))
+     }
+ 
+     /// 書き込み (行の lock の下): entry を糸なし (`LAZY`) で足すだけ。 場所は `jump` に置く (繋ぐ時に使う)。
+     pub fn note_raw(&self, slot: u32, eid: u32, value: Option<u64>, time: u64, extra: u32) -> io::Result<bool> {
++        self.note_raw_at(slot, eid, value, time, extra).map(|_| true)
++    }
++
++    /// [`Self::note_raw`] の、 足した場所を返す形。
++    fn note_raw_at(&self, slot: u32, eid: u32, value: Option<u64>, time: u64, extra: u32) -> io::Result<u32> {
+         let v = value.unwrap_or(ABSENT);
+         let idx = self.alloc()?;
+         // `top` (見た最大の時刻) は書き手が触らない (書き手どうしが 1 つの line を取り合う)。 繋ぐ係が繋いだ分の最大で上げる
+         self.write_body(idx, &Entry { flags: flag::VALID | flag::LAZY | extra, depth: 0, eid, prev: NONE, jump: slot, time, value: v });
+-        Ok(true)
++        Ok(idx)
+     }
+ 
+     /// 案 E の係: [繋いだ所, len) を位置の順に繋ぐ (書き終わっていない entry の手前で止まる)。 繋いだ数。 読み手も呼ぶ (手伝う)。
+@@ -1138,11 +1182,12 @@
+     fn catch_up_behind(&self, start: u32, gap: u32) -> usize {
+         let n = self.len.load(Ordering::SeqCst);
+         let from = self.linked_upto.load(Ordering::Acquire);
+-        if from >= n {
++        let holes = self.hole_count.load(Ordering::Acquire) > 0;
++        if from >= n && !holes {
+             return 0;
+         }
+-        self.e_lag_max.fetch_max(n - from, Ordering::Relaxed);
+-        if n - from < start.max(1) {
++        self.e_lag_max.fetch_max(n.saturating_sub(from), Ordering::Relaxed);
++        if n.saturating_sub(from) < start.max(1) && !holes {
+             return 0;
+         }
+         // lock は LINK_CHUNK 件ごとに放す (読み手は末尾を繋ぐのに同じ lock を取る: 係の一続きの間ずっと待たせない)。 繋いだ所も
+@@ -1153,39 +1198,43 @@
+             probe!(LOCKS, 1);
+             let _one = self.apply_lock.lock().unwrap_or_else(|p| p.into_inner());
+             let mut i = self.linked_upto.load(Ordering::Acquire);
+-            if i >= n {
+-                return done;
+-            }
+-            let stop = n.min(i.saturating_add(LINK_CHUNK));
++            // 新しい場所が無くても穴は見る (書かれた穴を繋ぐ)
++            let stop = n.min(i.saturating_add(LINK_CHUNK)).max(i);
+             let start = i;
+-            let mut stuck = false;
+-            let mut top = 0u64;
+-            while i < stop {
+-                let Some(e) = self.valid(i) else {
+-                    // 書き終わっていない: 待つ。 長く止まったら場所を取って書けなかった穴として飛ばす
+-                    let mut st = self.e_stuck.lock().unwrap_or_else(|p| p.into_inner());
+-                    match *st {
+-                        Some((at, since)) if at == i && since.elapsed() > std::time::Duration::from_millis(200) => {
+-                            *st = None;
+-                            i += 1;
+-                            continue;
+-                        }
+-                        Some((at, _)) if at == i => {}
+-                        _ => *st = Some((i, std::time::Instant::now())),
++            // 前に通った時にまだ書いていなかった場所のうち、 書かれた物と、 [i, stop) の書かれた物を、 時刻の順に繋ぐ (書き手の塊は位置の順と
++            // 時刻の順がずれる: 同じ場所の entry が位置の順で時刻が戻ると、 場所ごと繋ぎ直しになる)。 書いていない場所は覚えて次に見る
++            let mut batch: Vec<(u32, Entry)> = Vec::new();
++            {
++                let mut holes = self.holes.lock().unwrap_or_else(|p| p.into_inner());
++                holes.retain(|&h| match self.valid(h) {
++                    Some(e) => {
++                        batch.push((h, e));
++                        false
+                     }
+-                    stuck = true;
+-                    break;
+-                };
++                    None => true,
++                });
++                while i < stop {
++                    match self.valid(i) {
++                        Some(e) => batch.push((i, e)),
++                        None => holes.push(i),
++                    }
++                    i += 1;
++                }
++                self.hole_count.store(holes.len() as u32, Ordering::Release);
++            }
++            batch.sort_unstable_by_key(|(idx, e)| (e.time, *idx));
++            let mut top = 0u64;
++            for (idx, e) in batch {
+                 if e.flags & flag::LAZY != 0 && e.flags & flag::VOID == 0 {
+-                    let _ = self.apply_e(i, e);
++                    let _ = self.apply_e(idx, e);
+                 }
+                 top = top.max(e.time);
+-                i += 1;
+             }
+             self.top.fetch_max(top, Ordering::AcqRel);
+             self.linked_upto.store(i, Ordering::Release);
+             done += (i - start) as usize;
+             probe!(LINKED, u64::from(i - start));
++            let stuck = false;
+             if stuck || i >= n {
+                 return done;
+             }
+@@ -1259,9 +1308,15 @@
+             return 0;
+         }
+         self.e_observed.store(true, Ordering::SeqCst);
+-        let n0 = self.linked_upto.load(Ordering::Acquire);
++        // 繋いだ所と、 その手前でまだ書いていなかった場所を、 係を止めて同時に取る ([0, n0) は繋いだ entry か `h0` の場所)
++        let (n0, h0) = {
++            let _one = self.apply_lock.lock().unwrap_or_else(|p| p.into_inner());
++            let mut h = self.holes.lock().unwrap_or_else(|p| p.into_inner()).clone();
++            h.sort_unstable();
++            (self.linked_upto.load(Ordering::Acquire), h)
++        };
+         let mut raw = vec![Vec::new(); want.len()];
+-        self.scan_decks(&want, 0, n0, &mut raw);
++        self.scan_decks(&want, 0, n0, &mut raw, &|i| h0.binary_search(&i).is_ok());
+         // 並べて控えを作るのも lock の外 (値 10 種 × 束 10 万だと秒の桁: 係を止めない)
+         let kmin = self.e_kmin.load(Ordering::Relaxed);
+         let mut built: Vec<EDeck> = raw
+@@ -1278,8 +1333,16 @@
+         // 係を止めて [n0, 繋いだ所) を足してから入れる (入れた後に繋いだ entry は係が足す)
+         let _one = self.apply_lock.lock().unwrap_or_else(|p| p.into_inner());
+         let n1 = self.linked_upto.load(Ordering::Acquire);
++        let mut holes = self.holes.lock().unwrap_or_else(|p| p.into_inner()).clone();
++        holes.sort_unstable();
+         let mut tail = vec![Vec::new(); want.len()];
+-        self.scan_decks(&want, n0, n1, &mut tail);
++        // [n0, 繋いだ所) と、 `h0` のうち書かれて繋いだ場所 (今も穴の場所は、 書かれた時に係が並びに足す)
++        self.scan_decks(&want, n0, n1, &mut tail, &|i| holes.binary_search(&i).is_ok());
++        for &h in &h0 {
++            if holes.binary_search(&h).is_err() {
++                self.scan_decks(&want, h, h + 1, &mut tail, &|_| false);
++            }
++        }
+         let mut decks = self.edecks.write().unwrap_or_else(|p| p.into_inner());
+         let mut made = 0;
+         for ((v, mut d), mut t) in want.into_iter().zip(built.drain(..)).zip(tail) {
+@@ -1357,19 +1420,15 @@
+     }
+ 
+     /// [`Self::scan_deck`] の値をいくつも (`vs` は昇順)。 値 `vs[i]` の差分を `out[i]` に。
+-    fn scan_decks(&self, vs: &[u64], lo: u32, hi: u32, out: &mut [Vec<Diff>]) {
++    ///
++    /// `skip(位置)` の場所は飛ばす (繋ぐ係がまだ書いていなかった場所: 書かれた時に係が並びに足す)。 書いていない場所も飛ばす。
++    fn scan_decks(&self, vs: &[u64], lo: u32, hi: u32, out: &mut [Vec<Diff>], skip: &dyn Fn(u32) -> bool) {
+         let pick = |x: u64| if vs.len() == 1 { (vs[0] == x).then_some(0) } else { vs.binary_search(&x).ok() };
+         for idx in lo..hi {
+-            // 場所を取って書き終わっていない entry は書き終わるのを待って読む (場所を取って書けなかった穴 (伸ばせなかった) は 10 ms で諦める)
+-            let mut e = self.valid(idx);
+-            if e.is_none() && HEADER + (idx as usize + 1) * ENTRY <= self.entries.committed() {
+-                let t0 = std::time::Instant::now();
+-                while e.is_none() && t0.elapsed() < std::time::Duration::from_millis(10) {
+-                    std::hint::spin_loop();
+-                    e = self.valid(idx);
+-                }
++            if skip(idx) {
++                continue;
+             }
+-            let Some(e) = e else { continue };
++            let Some(e) = self.valid(idx) else { continue };
+             if e.flags & (flag::VOID | flag::LAZY) != 0 {
+                 continue;
+             }
+@@ -1518,6 +1577,8 @@
+         }
+         self.len.store(top.max(self.len()), Ordering::Release);
+         self.linked_upto.store(upto.unwrap_or(self.len()), Ordering::Release);
++        self.holes.lock().unwrap_or_else(|p| p.into_inner()).clear();
++        self.hole_count.store(0, Ordering::Release);
+         self.clock.fetch_max(clock, Ordering::AcqRel);
+         self.disordered.store(false, Ordering::Release);
+         self.voided.store(false, Ordering::Release);
+@@ -1542,7 +1603,7 @@
+             ("linker_period_us", offset_of!(HistCol, linker_period_us)),
+             ("linker_start", offset_of!(HistCol, linker_start)),
+             ("apply_lock", offset_of!(HistCol, apply_lock)),
+-            ("e_stuck", offset_of!(HistCol, e_stuck)),
++            ("holes", offset_of!(HistCol, holes)),
+             ("entries", offset_of!(HistCol, entries)),
+             ("heads", offset_of!(HistCol, heads)),
+             ("size", std::mem::size_of::<HistCol>()),
+@@ -2000,23 +2061,24 @@
+         }
+     }
+ 
+-    /// 係と読み手は場所を取ってまだ書いていない entry の手前で止まり、 書き終えたら続きから位置の順に繋ぐ (飛ばすと、 後で書かれた
+-    /// entry が繋がれないまま残る)。
++    /// 係と読み手は場所を取ってまだ書いていない entry を穴として覚えて先へ進み、 書かれたら次に通る時に繋ぐ (覚えずに飛ばすと、 後で
++    /// 書かれた entry が繋がれないまま残る)。 書き手の塊の使っていない場所も同じ。
+     #[test]
+-    fn linking_waits_for_an_unwritten_entry() {
++    fn linking_picks_up_an_entry_written_late() {
+         let d = tmp("unwritten");
+         let c = HistCol::create(&d, 1, 10, 4096).unwrap();
+         c.note_raw(1, 1, Some(1), 20, 0).unwrap();
+         let hole = c.alloc().unwrap(); // 場所を取って、 まだ書いていない書き手
+         c.note_raw(2, 2, Some(5), 22, 0).unwrap();
+         c.catch_up();
+-        assert_eq!(c.linked_upto.load(Ordering::Acquire), hole, "書き終わっていない entry の手前で止まる");
++        assert_eq!(c.linked_upto.load(Ordering::Acquire), c.len(), "書いていない場所で止まらない");
++        assert!(c.holes.lock().unwrap().contains(&hole), "書いていない場所を覚える");
++        assert_eq!(c.value_at(2, 2, 22).unwrap().value, Some(5));
+         c.write(hole, &Entry { flags: flag::VALID | flag::LAZY, depth: 0, eid: 1, prev: NONE, jump: 1, time: 21, value: 2 });
+         c.catch_up();
+-        assert_eq!(c.linked_upto.load(Ordering::Acquire), c.len());
++        assert!(!c.holes.lock().unwrap().contains(&hole));
+         assert_eq!(c.value_at(1, 1, 21).unwrap().value, Some(2), "後で書かれた entry も繋がる");
+         assert_eq!(c.value_at(1, 1, 20).unwrap().value, Some(1));
+-        assert_eq!(c.value_at(2, 2, 22).unwrap().value, Some(5));
+         let _ = std::fs::remove_dir_all(&d);
+     }
+ 
