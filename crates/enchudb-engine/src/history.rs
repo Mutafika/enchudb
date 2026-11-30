@@ -2228,28 +2228,35 @@ impl HistCol {
         // 前の境を見ていた読み手が居なくなるのを待ち、 繋ぐ係を止めてから区間を外す
         quiesce();
         let wait_ms = t1.elapsed().as_secs_f64() * 1e3;
-        let mut freed = 0u64;
+        // 区間の pointer を外すのは繋ぐ lock の下 (係が掴んでいない時)。 map を外して file を消すのは lock の外 (32 MB の munmap と
+        // unlink は数十 ms: その間読み手の末尾の繋ぎを待たせない。 pointer を外した後は誰も届かない)
+        let mut gone: Vec<(u32, Box<SegmentMap>)> = Vec::new();
         {
             let _one = self.apply_lock.lock().unwrap_or_else(|p| p.into_inner());
             for s in b0..k {
                 let p = self.secs[s as usize].swap(0, Ordering::AcqRel);
                 if p != 0 {
-                    drop(unsafe { Box::from_raw(p as *mut SegmentMap) });
+                    gone.push((s, unsafe { Box::from_raw(p as *mut SegmentMap) }));
                 }
-                let path = section_path(&self.dir, self.hid, s);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt;
-                    freed += std::fs::metadata(&path).map(|m| m.blocks() * 512).unwrap_or(0);
-                }
-                let _ = std::fs::remove_file(&path);
-                #[cfg(feature = "crashsim")]
-                self.test_abort_point(3);
-            }
-            if !old.is_null() {
-                drop(unsafe { Box::from_raw(old) });
             }
         }
+        if !old.is_null() {
+            drop(unsafe { Box::from_raw(old) });
+        }
+        let mut freed = 0u64;
+        for (s, m) in gone {
+            drop(m);
+            let path = section_path(&self.dir, self.hid, s);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                freed += std::fs::metadata(&path).map(|m| m.blocks() * 512).unwrap_or(0);
+            }
+            let _ = std::fs::remove_file(&path);
+            #[cfg(feature = "crashsim")]
+            self.test_abort_point(3);
+        }
+        // 区間の file の無い番号 (作る前に捨てた) は無い: 区間は書いた所までしか作らない
         // 前の境で作った並びは捨てる (作り直す時は土台から)
         self.forget_decks();
         Ok(Some(DropReport {
