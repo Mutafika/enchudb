@@ -41,7 +41,8 @@ fn med(v: &mut [f64]) -> f64 {
     if v.is_empty() {
         return f64::NAN;
     }
-    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    // NaN でも落ちない (macOS で書き手が 1 回も書かずに経過 0 → 0/0 が出た)
+    v.sort_by(|a, b| a.total_cmp(b));
     v[v.len() / 2]
 }
 
@@ -217,7 +218,8 @@ fn writers(eng: &Arc<Engine>, rows: &[u64], hid: u16, n: usize, secs: f64) -> (f
     let res: Vec<(u64, f64)> = hs.into_iter().map(|h| h.join().unwrap()).collect();
     let total: u64 = res.iter().map(|x| x.0).sum();
     let wall = res.iter().map(|x| x.1).fold(0.0f64, f64::max);
-    let mut per: Vec<f64> = res.iter().map(|x| x.1 * 1e9 / x.0 as f64).collect();
+    // 1 回も書かなかった書き手は数えない
+    let mut per: Vec<f64> = res.iter().filter(|x| x.0 > 0).map(|x| x.1 * 1e9 / x.0 as f64).collect();
     (total as f64 / wall, med(&mut per))
 }
 
@@ -270,7 +272,6 @@ fn many_writers(n: usize, dir: &str) {
     eng.oplog_sync().unwrap();
     eng.declare_history("t.h").unwrap();
     let t0 = Instant::now();
-    writers(&eng, &rows, hh, n, 0.0); // 温め
     let mut rng = Rng(0x2545_F491_4F6C_DD1D);
     bulk(&eng, &rows, hh, 1000, 9 * u64::from(ROWS), &mut rng);
     println!("writers={n}: bulk to ~10 changes per row {:.0} s", t0.elapsed().as_secs_f64());
