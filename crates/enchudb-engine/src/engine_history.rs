@@ -41,6 +41,11 @@ impl Engine {
         if deleting {
             extra |= flag::DELETE;
         }
+        // 詰め直した列の地平以前の時刻の書き込み (WAL の再生): 土台に入っている (詰め直しは確定の線以下で切る: 生きた書き手の時刻は
+        // 地平より後)
+        if h.trimmed() && extra & flag::OBSERVED == 0 && time <= h.horizon() {
+            return;
+        }
         // 宣言より前の時刻 (宣言が書き手を止めた時に、 WAL に積んで待っていた書き込み): 地平に寄せて 「遅くとも」 (宣言の時の値の後に並ぶ)
         let (time, extra) = if time <= h.horizon() { (h.horizon(), extra | flag::OBSERVED) } else { (time, extra) };
         if h.note_raw(slot, eid, value, time, extra).is_err() {
@@ -53,6 +58,10 @@ impl Engine {
     pub(super) fn hist_replayed(&self, slot: u32, eid: u32, hid: usize, value: Option<u64>, hlc: Hlc, deleting: bool) {
         let Some(h) = self.hist.get(hid) else { return };
         if hlc == Hlc::ZERO {
+            return;
+        }
+        // 地平 (宣言 / 詰め直しの時刻) 以下の書き込みは土台に入っている (詰め直しは確定の線以下で切り、 その前に file を書き出した)
+        if history::pack(hlc) <= h.horizon() {
             return;
         }
         let _row = self.row_locks.write(slot);
@@ -155,7 +164,7 @@ impl Engine {
 
     /// `{db}/tables` に書く宣言 (紐, 地平)。
     pub(super) fn hist_decls_raw(&self) -> Vec<HistDecl> {
-        self.hist.cols().into_iter().map(|c| (c.hid, c.horizon())).collect()
+        self.hist.cols().into_iter().map(|c| (c.hid, c.horizon(), c.keep_ms())).collect()
     }
 
     /// 開く時 (`{db}/tables` を読んだ後、 WAL の再生の前): 列の file を開く。 きれいに閉じなかった後は鎖を entry から繋ぎ直し
@@ -163,7 +172,7 @@ impl Engine {
     pub(super) fn restore_history(&self, decls: Vec<HistDecl>, readonly: bool) {
         let Backing::Segments(set) = &self.backing else { return };
         let unclean = self.himo_reg.rebuilt_on_load || self.generations().session_dirty();
-        for (h, horizon) in decls {
+        for (h, horizon, keep) in decls {
             if self.himos.get(h as usize).is_none() {
                 eprintln!("warning: dropped a stored history declaration (himo {h}): no such himo");
                 continue;
@@ -173,6 +182,7 @@ impl Engine {
                     if c.horizon() != horizon {
                         eprintln!("warning: history of himo {h}: the horizon in the file differs from the declaration");
                     }
+                    c.set_keep_ms(keep);
                     let c = self.hist.insert(c);
                     // 書き手で開いた: heads の file を外す (閉じる時に置き直す。 レビュー 1 回目の 2)
                     if !readonly {
@@ -209,7 +219,7 @@ impl Engine {
             // 再生で足した entry を繋ぐ
             h.catch_up();
             if repair {
-                self.reconcile_history(h);
+                self.reconcile_history(&h);
             }
             if h.needs_relink()
                 && let Err(e) = h.relink(|eid| self.generations().split(eid).0)
@@ -332,8 +342,8 @@ impl Engine {
         Ok(())
     }
 
-    fn hist_col(&self, himo: &str) -> Result<&HistCol, HistError> {
-        let h = self.himo_id(himo).and_then(|id| self.hist.get(id)).ok_or(HistError::NotDeclared)?;
+    fn hist_col(&self, himo: &str) -> Result<history::HistPin<'_>, HistError> {
+        let h = self.himo_id(himo).and_then(|id| self.hist.pin(id)).ok_or(HistError::NotDeclared)?;
         if self.is_readonly() && h.heads_stale() {
             return Err(HistError::Unavailable);
         }
@@ -477,4 +487,149 @@ impl Engine {
         let (eb, hb) = h.disk_bytes();
         Ok((n, obs, eb, hb))
     }
+
+    /// 列 `himo` の残す長さ (ms、 0 = 全部残す) を決めて宣言に置く。 古い entry を捨てるのは [`Self::history_trim`] /
+    /// [`Self::history_maintain`] (置いただけでは捨てない)。
+    pub fn history_set_keep(&self, himo: &str, keep_ms: u64) -> Result<(), HistError> {
+        self.hist_col(himo)?.set_keep_ms(keep_ms);
+        self.try_persist_tables();
+        Ok(())
+    }
+
+    /// 列 `himo` を残す長さ (`history_set_keep`) で詰め直す: 今 − 残す長さ より古い entry を捨てる。 残す長さが 0 なら何もしない (None)。
+    pub fn history_trim(&self, himo: &str) -> Result<Option<TrimReport>, String> {
+        let keep = self.hist_col(himo).map_err(|e| format!("history_trim: {e:?}"))?.keep_ms();
+        if keep == 0 {
+            return Ok(None);
+        }
+        self.history_trim_to(himo, history::pack(Hlc { wall: now_ms().saturating_sub(keep), logical: 0, peer: 0 }))
+    }
+
+    /// 残す長さを決めた列のうち、 地平が 今 − 残す長さ × 1.25 より古い列を詰め直す (1 回で残す長さの 1/4 ほどを捨てる: 毎回全部を
+    /// 書き直さない)。 詰め直した列の報告。
+    pub fn history_maintain(&self) -> Vec<(String, TrimReport)> {
+        let mut out = Vec::new();
+        for hid in self.hist.declared() {
+            let name = self.himo_name_at(hid as usize).unwrap_or_default().to_string();
+            let Some(c) = self.hist.pin(hid as usize) else { continue };
+            let keep = c.keep_ms();
+            let horizon_ms = history::unpack(c.horizon()).wall;
+            drop(c);
+            if keep == 0 || horizon_ms + keep + keep / 4 >= now_ms() {
+                continue;
+            }
+            match self.history_trim(&name) {
+                Ok(Some(r)) => out.push((name, r)),
+                Ok(None) => {}
+                Err(e) => eprintln!("warning: history of {name}: trim failed: {e}"),
+            }
+        }
+        out
+    }
+
+    /// 列 `himo` の時点 `t` (`history::pack`) より古い entry を捨てる (詰め直し)。 新しい地平は `t` と確定の線の小さい方: 各行の
+    /// 地平の時点の値を土台 (`BASE`) にし、 地平より新しい entry だけを新しい file に写して入れ替える。 地平より前を問うと `TooOld`。
+    ///
+    /// 1. 書き手を止めずに、 前の列の鎖から土台を作り、 繋いだ所までを写して書き出す
+    /// 2. 列の書き手を止めて (`write_guard`)、 残りの末尾を写し、 file の名前を付け替えて列を入れ替える
+    /// 3. 書き手を放した後、 前の列を読む読み手と、 入れ替えの前に始めた書き手 (WAL の無い書き手は止める前に entry を足す) が居なく
+    ///    なるのを待ち、 遅れて足された entry を写す。 その間は新しい列の確定の線を止める。 前の列を捨てる (disk が返る)
+    pub fn history_trim_to(&self, himo: &str, t: u64) -> Result<Option<TrimReport>, String> {
+        let id = self.himo_id(himo).ok_or_else(|| format!("history_trim: unknown himo '{himo}'"))?;
+        if self.is_readonly() {
+            return Err("history_trim: the engine is readonly".into());
+        }
+        let Backing::Segments(set) = &self.backing else {
+            return Err("history_trim: a packed / memory DB has no history".into());
+        };
+        let _one = self.hist.trim_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let old = self.hist.pin(id).ok_or_else(|| format!("history_trim: '{himo}' has no history"))?;
+        if old.heads_stale() {
+            return Err("history_trim: heads are not rebuilt".into());
+        }
+        let h = t.min(old.settled());
+        if h <= old.horizon() {
+            return Ok(None);
+        }
+        let slot_of = |eid: u32| self.generations().split(eid).0;
+        let mut r = TrimReport { horizon: h, entries_before: old.len(), bytes_before: old.disk_allocated(), ..Default::default() };
+        let io = |e: std::io::Error| format!("history_trim: {e}");
+        let new = HistCol::create_trim(set.dir(), id as u16, h, self.max_entities()).map_err(io)?;
+        let t0 = std::time::Instant::now();
+        let (mut q, bases) = old.trim_bases(&new, h, slot_of).map_err(io)?;
+        r.bases = bases;
+        // 作る間に足された末尾を、 書き手を止めずに追いかける (止めて写す分を小さくする)。 繋いだ所までを写す
+        for _ in 0..8 {
+            old.catch_up();
+            let upto = old.linked_upto();
+            if upto.saturating_sub(q) < 4096 {
+                break;
+            }
+            old.trim_copy(&new, q, upto, h, slot_of).map_err(io)?;
+            q = upto;
+            new.catch_up();
+        }
+        new.catch_up();
+        new.write_out(true).map_err(io)?;
+        r.build_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let t1 = std::time::Instant::now();
+        let (prev, parity, l) = {
+            let _w = self.himos[id].write_guard();
+            let l = old.len();
+            old.trim_copy(&new, q, l, h, slot_of).map_err(io)?;
+            new.catch_up();
+            new.trim_adopt(&old);
+            new.write_out(false).map_err(io)?;
+            new.trim_install(&old).map_err(io)?;
+            new.trim_hold();
+            let (prev, parity) = self.hist.replace(id, new).ok_or("history_trim: the declaration went away")?;
+            (prev, parity, l)
+        };
+        r.stall_ms = t1.elapsed().as_secs_f64() * 1e3;
+        drop(old);
+        let t2 = std::time::Instant::now();
+        self.hist.wait_readers(id, parity);
+        prev.wait_writers();
+        {
+            let cur = self.hist.pin(id).ok_or("history_trim: the declaration went away")?;
+            let late = prev.trim_copy(&cur, l, prev.len(), h, slot_of);
+            cur.trim_release();
+            late.map_err(io)?;
+            cur.catch_up();
+            cur.write_out(false).map_err(io)?;
+            r.entries_after = cur.len();
+        }
+        self.hist.retire(prev);
+        HistCol::trim_unlink_old(set.dir(), id as u16);
+        if let Some(cur) = self.hist.pin(id) {
+            r.bytes_after = cur.disk_allocated();
+        }
+        r.tail_ms = t2.elapsed().as_secs_f64() * 1e3;
+        self.try_persist_tables();
+        Ok(Some(r))
+    }
+}
+
+/// 詰め直し ([`Engine::history_trim_to`]) の報告。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TrimReport {
+    /// 新しい地平
+    pub horizon: u64,
+    pub entries_before: u32,
+    pub entries_after: u32,
+    /// 足した土台の数
+    pub bases: u64,
+    /// entry の file の disk の上の大きさ (割り当てた block)
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    /// 書き手を止めずに作った時間
+    pub build_ms: f64,
+    /// 書き手を止めた時間 (止めるのを待つ間を含む)
+    pub stall_ms: f64,
+    /// 放した後の待ちと遅れた entry の写し
+    pub tail_ms: f64,
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }

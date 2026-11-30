@@ -146,8 +146,10 @@ fn check(eng: &Engine, m: &Model, rng: &mut Rng) {
     for &e in &m.live {
         assert_eq!(eng.get(e, V), m.cur(e), "cell と模型");
         let ver = eng.cell_hlc(e, hid);
+        // 詰め直しの土台 (時刻 = 地平) は cell の版数より後でよい (地平の時点の値)
         if ver != enchudb_oplog::Hlc::ZERO
             && let Some(last) = m.cards.get(&e).and_then(|c| c.last())
+            && last.0 != m.horizon
         {
             let pv = enchudb_engine::history::pack(ver);
             assert!(last.0 <= pv, "identity {e:#x}: 最新の entry の時刻が cell の版数より後");
@@ -163,6 +165,7 @@ fn check(eng: &Engine, m: &Model, rng: &mut Rng) {
     }
     // 時点 t のデッキ (時刻を少し選ぶ + 今)
     let mut ts: Vec<u64> = if m.times.is_empty() { Vec::new() } else { (0..6).map(|_| m.times[rng.below(m.times.len() as u64) as usize]).collect() };
+    ts.retain(|&t| t >= m.horizon);
     ts.push(eng.history_clock(V).unwrap());
     ts.push(m.horizon);
     for t in ts {
@@ -173,14 +176,31 @@ fn check(eng: &Engine, m: &Model, rng: &mut Rng) {
     }
 }
 
-/// random な操作を `n` 回。 `reopen_every` 回ごとに閉じて開き直す。
+/// 模型を詰め直す: 地平 `h` より前の変更を、 `h` の時点の値 (あれば) 1 つに畳む。
+fn trim_model(m: &mut Model, h: u64) {
+    m.horizon = h;
+    for card in m.cards.values_mut() {
+        let at = card.iter().rev().find(|x| x.0 <= h).and_then(|x| x.1);
+        card.retain(|x| x.0 > h);
+        if let Some(v) = at {
+            card.insert(0, (h, Some(v)));
+        }
+    }
+}
+
+/// random な操作を `n` 回。 時々閉じて開き直す (`trim` なら時々詰め直す)。
 fn run(seed: u64, n: usize, versions: bool) {
-    let s = Scratch::new(&format!("model_{seed}_{versions}"));
+    run_with(seed, n, versions, false)
+}
+
+fn run_with(seed: u64, n: usize, versions: bool, trim: bool) {
+    let s = Scratch::new(&format!("model_{seed}_{versions}_{trim}"));
     let db = s.db();
     let mut eng = create(&db, versions);
     let mut m = Model { horizon: eng.history_clock(V).unwrap(), ..Default::default() };
     let mut rng = Rng(seed | 1);
     let mut reused = 0;
+    let mut trims = 0;
     let mut slots_seen: BTreeSet<u32> = BTreeSet::new();
     for step in 0..n {
         let k = rng.below(100);
@@ -231,6 +251,22 @@ fn run(seed: u64, n: usize, versions: bool) {
                 }
             }
             89..=94 => check(&eng, &m, &mut rng),
+            95..=97 if trim => {
+                // 詰め直す: 地平を今までの変更の時刻のどれか (か今) に
+                let t = if m.times.is_empty() || rng.below(4) == 0 {
+                    eng.history_clock(V).unwrap()
+                } else {
+                    m.times[rng.below(m.times.len() as u64) as usize]
+                };
+                if let Some(r) = eng.history_trim_to(V, t).unwrap() {
+                    assert!(r.horizon <= t && r.horizon > m.horizon, "新しい地平 {} (t {t}, 前 {})", r.horizon, m.horizon);
+                    trim_model(&mut m, r.horizon);
+                    trims += 1;
+                } else {
+                    assert!(t <= m.horizon, "詰め直さなかった (t {t} > 地平 {})", m.horizon);
+                }
+                check(&eng, &m, &mut rng);
+            }
             _ => {
                 drop(eng);
                 eng = reopen(&db);
@@ -246,9 +282,20 @@ fn run(seed: u64, n: usize, versions: bool) {
     }
     check(&eng, &m, &mut rng);
     assert!(reused > 0, "前提: 場所を使い回した");
+    assert!(!trim || trims > 0, "前提: 詰め直した");
     let (n_entries, observed, _, _) = eng.history_stats(V).unwrap();
     assert_eq!(observed, 0);
     assert_eq!(n_entries as usize, m.cards.values().map(|c| c.len()).sum::<usize>());
+}
+
+/// 残す長さ: 詰め直し (地平より古い変更を地平の時点の値に畳む) を混ぜても模型と合う。 開き直しも混ぜる (地平は `{db}/tables` と
+/// file の header に残る)。
+#[test]
+fn model_random_with_trims() {
+    for seed in [3, 11, 99] {
+        run_with(seed, 1500, true, true);
+        run_with(seed + 1, 1500, false, true);
+    }
 }
 
 #[test]
@@ -1107,4 +1154,177 @@ mod power_loss {
             }
         }
     }
+}
+
+/// 書き手 (WAL あり / なし) と読み手が動く間に詰め直す: 終わった後、 各行の最新 = cell、 地平より前は TooOld、 鎖の時刻は地平以上で増え、
+/// 前の file (`.old` / `.trim`) は残らず、 disk が減る。 書き手は詰め直しの間に止まらずに書ける。
+#[test]
+fn trim_while_writers_and_readers_run() {
+    for (round, wal) in [(0u64, true), (1, false), (2, true), (3, false)] {
+        let s = Scratch::new(&format!("trimrace{round}"));
+        let p = s.db();
+        let mut eng = Engine::create_with_capacity(p.to_str().unwrap(), 65_536).unwrap();
+        eng.define_table("t", 30_000).unwrap();
+        eng.define_himo_in("t", "v", ValueType::Number, 0).unwrap();
+        eng.flush().unwrap();
+        eng.persist_tables().unwrap();
+        let rows: Vec<EntityId> = (0..20_000).map(|_| eng.entity_in("t").unwrap()).collect();
+        let eng = if wal { Engine::concurrentize_with_oplog(eng, CAP).unwrap() } else { Arc::new(eng) };
+        eng.declare_history(V).unwrap();
+        // 前の分: 1 行 10 回ほど
+        let mut r = Rng(round + 17);
+        for _ in 0..200_000 {
+            let e = rows[r.below(rows.len() as u64) as usize];
+            eng.tie_to(e, V, r.below(VALUES) as u32);
+        }
+        let mid = eng.history_clock(V).unwrap();
+        let before: Vec<Option<u64>> = rows.iter().map(|&e| eng.value_at(e, V, mid).unwrap().value).collect();
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut hs: Vec<_> = (0..3u64)
+            .map(|k| {
+                let (eng, rows, stop, writes) = (eng.clone(), rows.clone(), stop.clone(), writes.clone());
+                std::thread::spawn(move || {
+                    let mut r = Rng(k * 7919 + round * 31 + 3);
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        let e = rows[r.below(rows.len() as u64) as usize];
+                        eng.tie_to(e, V, r.below(VALUES) as u32);
+                        writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        std::thread::sleep(std::time::Duration::from_micros(20));
+                    }
+                })
+            })
+            .collect();
+        // 読み手: 詰め直しの前の時点 (地平より後) の答えは変わらない
+        let (eng2, rows2, stop2, before2) = (eng.clone(), rows.clone(), stop.clone(), before.clone());
+        hs.push(std::thread::spawn(move || {
+            let mut r = Rng(round + 5);
+            while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
+                let i = r.below(rows2.len() as u64) as usize;
+                let got = eng2.value_at(rows2[i], V, mid).unwrap().value;
+                assert_eq!(got, before2[i], "読み手: 時点 mid の答えが変わった");
+            }
+        }));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let w0 = writes.load(std::sync::atomic::Ordering::Relaxed);
+        let rep = eng.history_trim_to(V, mid).unwrap().expect("詰め直した");
+        let w1 = writes.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(w1 > w0, "詰め直しの間に書けなかった");
+        assert_eq!(rep.horizon, mid);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        hs.into_iter().for_each(|h| h.join().unwrap());
+        assert!(rep.entries_after < rep.entries_before, "{rep:?}");
+        assert!(rep.bytes_after < rep.bytes_before, "{rep:?}");
+        for (i, &e) in rows.iter().enumerate() {
+            let h = eng.history(e, V).unwrap();
+            assert_eq!(h.last().and_then(|c| c.value), eng.get(e, V), "row {e:#x}: 最新と cell ({h:?})");
+            assert!(h.iter().all(|c| c.time >= mid), "row {e:#x}: 地平より前の entry");
+            for w in h.windows(2) {
+                assert!(w[0].time < w[1].time, "row {e:#x}: 時刻の順 {h:?}");
+            }
+            assert!(matches!(eng.value_at(e, V, mid - 1), Err(HistError::TooOld { .. })));
+            assert_eq!(eng.value_at(e, V, mid).unwrap().value, before[i], "row {e:#x}: 地平の時点の値");
+        }
+        let left: Vec<String> = std::fs::read_dir(p.join("hist"))
+            .unwrap()
+            .map(|d| d.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".old") || n.contains(".trim"))
+            .collect();
+        assert!(left.is_empty(), "残った file: {left:?}");
+    }
+}
+
+/// 残す長さは `{db}/tables` (`HIK1`) に残り、 開き直した後の `history_trim` が使う。 残す長さを決めない DB の `tables` に HIK1 は無い。
+#[test]
+fn keep_length_survives_reopen() {
+    let s = Scratch::new("keep");
+    let db = s.db();
+    let eng = create(&db, false);
+    let e = eng.entity_in("t").unwrap();
+    eng.tie_to(e, V, 1u32);
+    let tables = || std::fs::read(db.join("tables")).unwrap();
+    let has = |b: &[u8], m: &[u8]| b.windows(4).any(|w| w == m);
+    assert!(has(&tables(), b"HIS1") && !has(&tables(), b"HIK1"));
+    assert_eq!(eng.history_trim(V), Ok(None), "残す長さが無いのに詰め直した");
+    eng.history_set_keep(V, 1).unwrap();
+    assert!(has(&tables(), b"HIK1"));
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    eng.tie_to(e, V, 2u32);
+    let t2 = eng.history_clock(V).unwrap();
+    drop(eng);
+    let eng = reopen(&db);
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let r = eng.history_trim(V).unwrap().expect("残す長さで詰め直す");
+    // 地平は 今 − 残す長さ と確定の線 (= 最後の変更) の小さい方
+    assert!(r.horizon >= t2, "地平 {} は最後の変更 {t2} 以後", r.horizon);
+    let h = eng.history(e, V).unwrap();
+    assert_eq!(h.len(), 1, "{h:?}");
+    assert!(h[0].base && h[0].value == Some(2));
+    assert!(matches!(eng.value_at(e, V, r.horizon - 1), Err(HistError::TooOld { .. })));
+    drop(eng);
+    let eng = reopen(&db);
+    assert_eq!(eng.history(e, V).unwrap().len(), 1);
+    assert_eq!(eng.value_at(e, V, r.horizon).unwrap().value, Some(2));
+    assert!(eng.history_maintain().is_empty() || eng.history(e, V).unwrap().len() == 1);
+}
+
+/// 詰め直した後に閉じずに落ちる (WAL 付き): 開き直すと、 WAL の再生は地平以前の書き込みを足さず (土台に入っている)、 地平より後の書き込みは
+/// 残り、 各行の最新 = cell、 前の file は残らない。
+#[test]
+fn trim_then_crash_replays_only_after_the_horizon() {
+    if let Ok(dir) = std::env::var("SPINW_TRIMCRASH_CHILD") {
+        let eng = reopen(Path::new(&dir));
+        let rows: Vec<EntityId> = (0..ROWS).map(|_| eng.entity_in("t").unwrap()).collect();
+        for k in 0..6u32 {
+            for &e in &rows {
+                eng.tie_to(e, V, k % VALUES as u32);
+            }
+        }
+        let mid = eng.history_clock(V).unwrap();
+        for k in 1..4u32 {
+            for &e in &rows {
+                eng.tie_to(e, V, k);
+            }
+        }
+        let r = eng.history_trim_to(V, mid).unwrap().unwrap();
+        for &e in &rows[..4] {
+            eng.tie_to(e, V, 4u32);
+        }
+        std::fs::write(Path::new(&dir).join("horizon.txt"), format!("{} {}", r.horizon, rows.iter().map(|e| e.to_string()).collect::<Vec<_>>().join(","))).unwrap();
+        std::process::abort();
+    }
+    let s = Scratch::new("trimcrash");
+    let p = s.db();
+    drop(create(&p, false));
+    let st = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "trim_then_crash_replays_only_after_the_horizon", "--nocapture", "--test-threads", "1"])
+        .env("SPINW_TRIMCRASH_CHILD", p.to_str().unwrap())
+        .status()
+        .unwrap();
+    assert!(!st.success(), "前提: 子が落ちた");
+    let txt = std::fs::read_to_string(p.join("horizon.txt")).unwrap();
+    let (hz, rows) = txt.split_once(' ').unwrap();
+    let hz: u64 = hz.parse().unwrap();
+    let rows: Vec<EntityId> = rows.split(',').map(|x| x.parse().unwrap()).collect();
+    let eng = reopen(&p);
+    for (i, &e) in rows.iter().enumerate() {
+        let h = eng.history(e, V).unwrap();
+        assert!(h.iter().all(|c| c.time >= hz), "row {e:#x}: 地平より前の entry ({h:?})");
+        assert!(h[0].base, "row {e:#x}: 最初は土台 ({h:?})");
+        let want = if i < 4 { 4 } else { 3 };
+        assert_eq!(eng.get(e, V), Some(want));
+        assert_eq!(h.last().unwrap().value, Some(want), "row {e:#x}: {h:?}");
+        let vals: Vec<Option<u64>> = h.iter().filter(|c| !c.base).map(|c| c.value).collect();
+        let expect: Vec<Option<u64>> = if i < 4 { vec![Some(1), Some(2), Some(3), Some(4)] } else { vec![Some(1), Some(2), Some(3)] };
+        assert_eq!(vals, expect, "row {e:#x}: 地平の後の変更 ({h:?})");
+        assert!(matches!(eng.value_at(e, V, hz - 1), Err(HistError::TooOld { .. })));
+    }
+    let left: Vec<String> = std::fs::read_dir(p.join("hist"))
+        .unwrap()
+        .map(|d| d.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".old") || n.contains(".trim"))
+        .collect();
+    assert!(left.is_empty(), "残った file: {left:?}");
 }

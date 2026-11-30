@@ -1120,8 +1120,8 @@ fn serialize_tables_with(
 type OrderDecl = (u16, u16, Vec<u64>);
 /// 宣言された答え 1 つ: (名前, 形)。
 type AnswerDecl = (String, crate::live::AnswerSpec);
-/// 履歴の宣言 1 つ: (紐, 地平 = 宣言の時刻 (`crate::history::pack`))。
-pub(crate) type HistDecl = (u16, u64);
+/// 履歴の宣言 1 つ: (紐, 地平 = 宣言 / 詰め直しの時刻 (`crate::history::pack`), 残す長さ (ms、 0 = 全部))。
+pub(crate) type HistDecl = (u16, u64, u64);
 /// `{db}/tables` の中身: (table 定義, 並びの索引の宣言, 位置の印を持つ紐, 宣言された答え, 履歴の宣言)。
 type TablesSidecar = (Vec<TableDef>, Vec<OrderDecl>, Vec<u16>, Vec<AnswerDecl>, Vec<HistDecl>);
 
@@ -1129,15 +1129,30 @@ type TablesSidecar = (Vec<TableDef>, Vec<OrderDecl>, Vec<u16>, Vec<AnswerDecl>, 
 ///   his_magic: "HIS1" (4)
 ///   his_count: u32
 ///   [(himo: u32, horizon: u64)] × his_count
+///
+/// 残す長さを決めた列があれば、 その後ろに (無ければ書かない):
+///   hik_magic: "HIK1" (4)
+///   hik_count: u32
+///   [(himo: u32, keep_ms: u64)] × hik_count
 fn serialize_history_decls(decls: &[HistDecl], out: &mut Vec<u8>) {
     if decls.is_empty() {
         return;
     }
     out.extend_from_slice(b"HIS1");
     out.extend_from_slice(&(decls.len() as u32).to_le_bytes());
-    for (h, horizon) in decls {
+    for (h, horizon, _) in decls {
         out.extend_from_slice(&u32::from(*h).to_le_bytes());
         out.extend_from_slice(&horizon.to_le_bytes());
+    }
+    let keeps: Vec<&HistDecl> = decls.iter().filter(|d| d.2 > 0).collect();
+    if keeps.is_empty() {
+        return;
+    }
+    out.extend_from_slice(b"HIK1");
+    out.extend_from_slice(&(keeps.len() as u32).to_le_bytes());
+    for (h, _, keep) in keeps {
+        out.extend_from_slice(&u32::from(*h).to_le_bytes());
+        out.extend_from_slice(&keep.to_le_bytes());
     }
 }
 
@@ -1150,7 +1165,7 @@ fn deserialize_history_decls(buf: &[u8]) -> Option<(Vec<HistDecl>, usize)> {
         let h = u16::try_from(u32::from_le_bytes(buf.get(off..off + 4)?.try_into().ok()?)).ok()?;
         let horizon = u64::from_le_bytes(buf.get(off + 4..off + 12)?.try_into().ok()?);
         off += 12;
-        out.push((h, horizon));
+        out.push((h, horizon, 0));
     }
     Some((out, off))
 }
@@ -1380,6 +1395,23 @@ fn deserialize_tables(buf: &[u8]) -> Result<TablesSidecar, String> {
                 }
                 None => {
                     eprintln!("warning: tables sidecar: broken answer declarations (ANS1), ignored");
+                    break;
+                }
+            }
+        } else if magic == b"HIK1" {
+            // 履歴の残す長さ (HIS1 の後ろ)。 壊れていたら全部残す
+            match deserialize_history_decls(&buf[off + 4..]) {
+                Some((keeps, used)) => {
+                    // 同じ形 (紐 u32, u64): 2 つ目を残す長さとして読む
+                    for (h, keep, _) in keeps {
+                        if let Some(d) = hist.iter_mut().find(|d| d.0 == h) {
+                            d.2 = keep;
+                        }
+                    }
+                    off += 4 + used;
+                }
+                None => {
+                    eprintln!("warning: tables sidecar: broken history keep lengths (HIK1), ignored");
                     break;
                 }
             }
@@ -1627,6 +1659,7 @@ impl RowHids {
 #[path = "engine_history.rs"]
 mod engine_history;
 use engine_history::HIST_NO_TIME;
+pub use engine_history::TrimReport;
 
 #[cfg(test)]
 mod row_hids_tests {
@@ -26375,9 +26408,11 @@ impl Engine {
             return false;
         }
         // 履歴: entry を cell より先に足す (レビュー 1 回目の 6: 先に cell を書くと、 その間の読みが円柱で後の変更を見た)
-        let hist = self.hist.get(hid);
-        // 書きかけは WAL の書き手なら `LocalApply` が数える (HLC を取る前から)。 WAL の無い書き手はここで
+        // 書きかけは WAL の書き手なら `LocalApply` が数える (HLC を取る前から)。 WAL の無い書き手はここで。 WAL の無い書き手は列を
+        // 掴む (詰め直しの入れ替えは門の外のこの書き手を止めない: 入れ替えの前に掴んだ列は、 この書き手が終わるまで捨てない)
         let count_here = self.oplog.is_none();
+        let pin = if count_here { self.hist.pin(hid) } else { None };
+        let hist = if count_here { pin.as_deref() } else { self.hist.get(hid) };
         if let Some(h) = hist {
             if count_here {
                 h.begin_write();
@@ -26406,11 +26441,11 @@ impl Engine {
             if count_here {
                 h.end_write();
             }
-        } else if count_here && ok && let Some(h) = self.hist.get(hid) {
+        } else if count_here && ok && let Some(h) = self.hist.pin(hid) {
             // 宣言が書き手を止めている間に 「履歴なし」 を見た書き込み: cell を書いた後に見直して足す (`declare_history`)。 WAL に積む
             // 書き手は門 (`IntentGate`) の中に居るので、 宣言は出るのを待ってから列を入れる (見直しは要らない)。 見直すのは WAL の無い
             // 書き手 (門は cell の書き込みの所: 宣言はその前に入れうる) だけ
-            self.hist_note(h, local, Some(value), hlc, false);
+            self.hist_note(&h, local, Some(value), hlc, false);
         }
         if ok {
             // 並びの索引の置き直しは印の前 (印を受けた poll が索引を読む時には、 もう置き直してある)
@@ -26718,8 +26753,9 @@ impl Engine {
             None
         };
         // 履歴: entry を cell より先に足す (`live_set` と同じ)
-        let hist = self.hist.get(hid);
         let count_here = self.oplog.is_none();
+        let pin = if count_here { self.hist.pin(hid) } else { None };
+        let hist = if count_here { pin.as_deref() } else { self.hist.get(hid) };
         if let Some(h) = hist {
             if count_here {
                 h.begin_write();
@@ -26731,8 +26767,8 @@ impl Engine {
             if count_here {
                 h.end_write();
             }
-        } else if count_here && let Some(h) = self.hist.get(hid) {
-            self.hist_note(h, local, None, hlc, deleting);
+        } else if count_here && let Some(h) = self.hist.pin(hid) {
+            self.hist_note(&h, local, None, hlc, deleting);
         }
         self.order_note(hid as u16, local);
         self.live.touch(hid as u16, local);

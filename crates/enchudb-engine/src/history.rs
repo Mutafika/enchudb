@@ -446,6 +446,10 @@ pub struct HistCol {
     settled: Pad<AtomicU64>,
     /// 書いた entry の時刻の最大 (書き手が RMW なしで上げる。 時計の読みは末尾をなめない)
     top: Pad<AtomicU64>,
+    /// 残す長さ (ms、 0 = 全部残す)。 宣言 (`{db}/tables` の `HIK1`) に置く
+    keep_ms: AtomicU64,
+    /// 詰め直した列 (header の印の bit 0)
+    trimmed: AtomicBool,
 }
 
 /// 案 E の係が動き出す遅れ (件) と、 末尾から空けておく件数。 書き手の書いている所に近づくと cache line を取り合う (書き手が遅くなる)。
@@ -539,6 +543,14 @@ fn entry_path(dir: &Path, hid: u16) -> PathBuf {
     dir.join("hist").join(format!("{hid:04}.seg"))
 }
 
+fn trim_path(dir: &Path, hid: u16) -> PathBuf {
+    dir.join("hist").join(format!("{hid:04}.trim.seg"))
+}
+
+fn old_path(dir: &Path, hid: u16) -> PathBuf {
+    dir.join("hist").join(format!("{hid:04}.old.seg"))
+}
+
 fn head_path(dir: &Path, hid: u16) -> PathBuf {
     dir.join("hist").join(format!("{hid:04}.head.seg"))
 }
@@ -568,11 +580,26 @@ fn skew_jump(p_idx: u32, p_depth: u32, j: Option<(u32, u32)>, jj: Option<(u32, u
 impl HistCol {
     /// 新しく作る (宣言)。 既にあれば消して作り直す (前の宣言を外した残り)。
     pub fn create(dir: &Path, hid: u16, horizon: u64, slots: u32) -> io::Result<Self> {
+        let _ = std::fs::remove_file(head_path(dir, hid));
+        Self::create_at(dir, hid, horizon, slots, entry_path(dir, hid))
+    }
+
+    /// 詰め直し ([`Self::trim_bases`]) の行き先: `{hid}.trim.seg` に作る (置き場の名前に移すのは詰め直しの終わり)。
+    pub fn create_trim(dir: &Path, hid: u16, horizon: u64, slots: u32) -> io::Result<Self> {
+        let c = Self::create_at(dir, hid, horizon, slots, trim_path(dir, hid))?;
+        c.trimmed.store(true, Ordering::Relaxed);
+        c.write_header(0);
+        Ok(c)
+    }
+
+    /// 詰め直した列 (地平以前の書き込みは全部土台に入っている: WAL の再生が地平以前の record を足さない)。
+    pub fn trimmed(&self) -> bool {
+        self.trimmed.load(Ordering::Relaxed)
+    }
+
+    fn create_at(dir: &Path, hid: u16, horizon: u64, slots: u32, ep: PathBuf) -> io::Result<Self> {
         std::fs::create_dir_all(dir.join("hist"))?;
-        let (ep, hp) = (entry_path(dir, hid), head_path(dir, hid));
         let _ = std::fs::remove_file(&ep);
-        let _ = std::fs::remove_file(&hp);
-        let _ = hp;
         let entries = SegmentMap::create(&ep, RESERVE_ENTRIES, HEADER + 64 * ENTRY)?;
         // heads は場所の全部 (u32) を予約する (NORESERVE、 触った所だけ memory)。 宣言の後に engine の枠が伸びても (`grow_entity_cap`) 足りる
         let heads = Heads::reserve(slots)?;
@@ -584,6 +611,11 @@ impl HistCol {
 
     /// 開く。 header が読めなければ Err (呼び手は宣言を捨てる)。
     pub fn open(dir: &Path, hid: u16, slots: u32, readonly: bool) -> io::Result<Self> {
+        if !readonly {
+            // 詰め直しの途中で落ちた残り (置き場の名前に移す前の行き先 / 移した後の前の file)。 置き場の file はどちらか一方の全部
+            let _ = std::fs::remove_file(trim_path(dir, hid));
+            let _ = std::fs::remove_file(old_path(dir, hid));
+        }
         let entries = SegmentMap::open(&entry_path(dir, hid), RESERVE_ENTRIES, readonly)?;
         let heads = Heads::reserve(slots)?;
         if entries.committed() < HEADER {
@@ -599,7 +631,9 @@ impl HistCol {
         }
         let len = u64::from_le_bytes(h[16..24].try_into().unwrap());
         let horizon = u64::from_le_bytes(h[24..32].try_into().unwrap());
+        let marks = u32::from_le_bytes(h[12..16].try_into().unwrap());
         let c = HistCol::new(dir, hid, entries, heads, horizon, readonly);
+        c.trimmed.store(marks & 1 != 0, Ordering::Relaxed);
         let cap = ((c.entries.committed() - HEADER) / ENTRY) as u64;
         c.len.store(len.min(cap) as u32, Ordering::Relaxed);
         c.linked_upto.store(len.min(cap) as u32, Ordering::Relaxed);
@@ -655,6 +689,8 @@ impl HistCol {
             inflight: (0..STRIPES).map(|_| Pad(AtomicU32::new(0))).collect(),
             settled: Pad(AtomicU64::new(horizon)),
             top: Pad(AtomicU64::new(horizon)),
+            keep_ms: AtomicU64::new(0),
+            trimmed: AtomicBool::new(false),
         }
     }
 
@@ -746,7 +782,8 @@ impl HistCol {
         h[0..4].copy_from_slice(MAGIC);
         h[4..8].copy_from_slice(&VERSION.to_le_bytes());
         h[8..12].copy_from_slice(&u32::from(self.hid).to_le_bytes());
-        h[12..16].copy_from_slice(&0u32.to_le_bytes());
+        // 12..16: 印 (bit 0 = 詰め直した列: 地平は詰め直しの時刻。 前の試作は 0 を書いた)
+        h[12..16].copy_from_slice(&u32::from(self.trimmed.load(Ordering::Relaxed)).to_le_bytes());
         h[16..24].copy_from_slice(&u64::from(len).to_le_bytes());
         h[24..32].copy_from_slice(&self.horizon.to_le_bytes());
         self.entries.mark_dirty(0, 32);
@@ -1672,6 +1709,134 @@ impl HistCol {
         Ok(())
     }
 
+    /// 詰め直し (残す長さ) の 1 段目: 時点 `h` (確定の線以下) の値を土台 (`BASE`、 時刻 `h`) として `into` に足し、 繋いだ所までの
+    /// `h` より新しい entry を位置の順に写す。 書き手は止めない (読み手と同じく鎖を読む)。 写し終えた位置を返す (続きは
+    /// [`Self::trim_copy`])。 `h` 以下の時刻の entry は全部ここで繋いだ所より前にある (確定の線の約束)。
+    pub fn trim_bases(&self, into: &HistCol, h: u64, slot_of: impl Fn(u32) -> u32) -> io::Result<(u32, u64)> {
+        self.catch_up();
+        let q = self.linked_upto.load(Ordering::Acquire);
+        let mut bases = 0u64;
+        let hi = self.heads.hi.load(Ordering::Acquire);
+        for slot in 0..hi {
+            let mut cur = self.at(self.head(slot));
+            let mut n = 0u32;
+            while let Some((idx, e)) = cur {
+                let (fl, _) = self.floor((idx, e), h);
+                if let Some((_, f)) = fl
+                    && f.value != ABSENT
+                {
+                    into.note_raw(slot, e.eid, Some(f.value), h, flag::BASE)?;
+                    bases += 1;
+                }
+                let (_, first) = self.first_of(idx, e);
+                cur = self.at(first.jump);
+                n += 1;
+                if n > 1 << 20 {
+                    break;
+                }
+            }
+        }
+        self.trim_copy(into, 0, q, h, slot_of)?;
+        Ok((q, bases))
+    }
+
+    /// 詰め直し: 位置 [from, to) の `h` より新しい entry を `into` に糸なしで足す (場所は糸なしなら `jump`、 繋いだ物は `slot_of`)。
+    /// 外した (`VOID`) entry と書けなかった穴は飛ばす。 係が entry を書き換える間に読まないよう、 繋ぐ lock の下で読む。
+    pub fn trim_copy(&self, into: &HistCol, from: u32, to: u32, h: u64, slot_of: impl Fn(u32) -> u32) -> io::Result<u64> {
+        let mut n = 0u64;
+        let mut i = from;
+        while i < to {
+            let stop = to.min(i.saturating_add(1 << 16));
+            let _one = self.apply_lock.lock().unwrap_or_else(|p| p.into_inner());
+            while i < stop {
+                if let Some(e) = self.valid(i)
+                    && e.flags & flag::VOID == 0
+                    && e.time > h
+                {
+                    let slot = if e.flags & flag::LAZY != 0 { e.jump } else { slot_of(e.eid) };
+                    let v = (e.value != ABSENT).then_some(e.value);
+                    into.note_raw(slot, e.eid, v, e.time, e.flags & (flag::OBSERVED | flag::DELETE))?;
+                    n += 1;
+                }
+                i += 1;
+            }
+        }
+        Ok(n)
+    }
+
+    /// 繋いだ所 (この位置より前の entry は繋いだか外した)。
+    pub fn linked_upto(&self) -> u32 {
+        self.linked_upto.load(Ordering::Acquire)
+    }
+
+    /// 詰め直しの行き先が前の列の時計・確定の線・控えの間隔・係の調子を引き継ぐ (入れ替える前、 書き手を止めた所で)。
+    pub fn trim_adopt(&self, old: &HistCol) {
+        self.clock.fetch_max(old.clock(), Ordering::AcqRel);
+        self.top.fetch_max(old.top.load(Ordering::Acquire), Ordering::AcqRel);
+        self.settled.fetch_max(old.settled.load(Ordering::Acquire), Ordering::AcqRel);
+        self.e_kmin.store(old.e_kmin.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.linker_period_us.store(old.linker_period_us.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.linker_start.store(old.linker_start.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.keep_ms.store(old.keep_ms.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+
+    /// 詰め直しの間、 確定の線を止める (入れ替えの後、 前の列に遅れて足される entry を写し終えるまで)。 [`Self::trim_release`] で放す。
+    pub fn trim_hold(&self) {
+        self.inflight[0].fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn trim_release(&self) {
+        self.inflight[0].fetch_sub(1, Ordering::AcqRel);
+    }
+
+    /// 書きかけが 0 になるまで待つ (入れ替えた後の前の列: 入れ替えの前に始めた書き手が終わるのを待つ)。
+    pub fn wait_writers(&self) {
+        while self.inflight.iter().any(|c| c.load(Ordering::SeqCst) != 0) {
+            std::thread::sleep(std::time::Duration::from_micros(50));
+        }
+    }
+
+    /// 詰め直しの終わり: 行き先 (`{hid}.trim.seg`) を置き場の名前に移す。 前の列 `old` の file は `{hid}.old.seg` に hard link して
+    /// そちらを開き直しの名前にする (入れ替えの前に始めた書き手が伸ばす時に、 新しい file を開かない)。 置き場の名前の付け替えは
+    /// rename 1 回 (落ちても置き場の file は前か後の一方の全部)。
+    pub fn trim_install(&self, old: &HistCol) -> io::Result<()> {
+        let (seg, tp, op) = (entry_path(&self.dir, self.hid), trim_path(&self.dir, self.hid), old_path(&self.dir, self.hid));
+        let _ = std::fs::remove_file(&op);
+        std::fs::hard_link(&seg, &op)?;
+        old.entries.moved_to(op);
+        std::fs::rename(&tp, &seg)?;
+        self.entries.moved_to(seg);
+        // 前の列の heads の file は無い (書き手で開いた時に外した)。 閉じる時に今の列が置く
+        Ok(())
+    }
+
+    /// 前の列を捨てた後: `{hid}.old.seg` を消す (map と fd が閉じていれば disk が返る)。
+    pub fn trim_unlink_old(dir: &Path, hid: u16) {
+        let _ = std::fs::remove_file(old_path(dir, hid));
+    }
+
+    /// 残す長さ (ms、 0 = 全部残す)。
+    pub fn keep_ms(&self) -> u64 {
+        self.keep_ms.load(Ordering::Relaxed)
+    }
+
+    pub fn set_keep_ms(&self, ms: u64) {
+        self.keep_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// entry の file の disk の上の大きさ (割り当てた block)。
+    pub fn disk_allocated(&self) -> u64 {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(entry_path(&self.dir, self.hid)).map(|m| m.blocks() * 512).unwrap_or(0)
+        }
+        #[cfg(not(unix))]
+        {
+            0
+        }
+    }
+
     /// 全部の valid な entry の数 (VOID を除く) と、 時刻の分からない entry の数 (試験・測り用)。
     pub fn counts(&self) -> (u64, u64) {
         self.drain();
@@ -1710,6 +1875,44 @@ pub struct Histories {
     owned: Mutex<Vec<Arc<HistCol>>>,
     /// きれいに閉じなかった後に開いた: WAL の再生の後に cell と突き合わせる (`Engine::settle_history_at_open`)
     pub repair: AtomicBool,
+    /// 紐ごとの読み手の印 (詰め直しで列を入れ替えた後、 前の列を読む読み手が居なくなるのを待つ)。 宣言した紐だけ作り、 落とさない
+    pins: OnceLock<Box<[OnceLock<Box<PinSet>>]>>,
+    /// 詰め直しは 1 本ずつ
+    pub trim_lock: Mutex<()>,
+}
+
+/// 紐 1 本の読み手の印: 世代 (入れ替えるたびに 1 つ進む) の偶奇ごとの数 (thread ごとの line に分ける)。
+struct PinSet {
+    epoch: AtomicU32,
+    n: [Box<[Pad<AtomicU32>]>; 2],
+}
+
+impl PinSet {
+    fn new() -> Self {
+        let mk = || (0..STRIPES).map(|_| Pad(AtomicU32::new(0))).collect::<Box<[_]>>();
+        PinSet { epoch: AtomicU32::new(0), n: [mk(), mk()] }
+    }
+}
+
+/// 読み手が掴んだ列 ([`Histories::pin`])。 持つ間、 詰め直しは前の列を捨てない。
+pub struct HistPin<'a> {
+    col: &'a HistCol,
+    n: &'a AtomicU32,
+}
+
+impl std::ops::Deref for HistPin<'_> {
+    type Target = HistCol;
+    #[inline]
+    fn deref(&self) -> &HistCol {
+        self.col
+    }
+}
+
+impl Drop for HistPin<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.n.fetch_sub(1, Ordering::Release);
+    }
 }
 
 impl Drop for Histories {
@@ -1722,7 +1925,14 @@ impl Drop for Histories {
 
 impl Default for Histories {
     fn default() -> Self {
-        Histories { any: AtomicBool::new(false), table: OnceLock::new(), owned: Mutex::new(Vec::new()), repair: AtomicBool::new(false) }
+        Histories {
+            any: AtomicBool::new(false),
+            table: OnceLock::new(),
+            owned: Mutex::new(Vec::new()),
+            repair: AtomicBool::new(false),
+            pins: OnceLock::new(),
+            trim_lock: Mutex::new(()),
+        }
     }
 }
 
@@ -1744,6 +1954,72 @@ impl Histories {
 
     pub fn any(&self) -> bool {
         self.any.load(Ordering::Acquire)
+    }
+
+    /// 読み手 (と WAL の無い書き手) の掴み方: 列を掴む間、 詰め直しは前の列を捨てない。 世代を読み → 世代の数を上げ → 世代を読み直し、
+    /// 変わっていれば下げてやり直す。 変わっていなければ、 入れ替えた側はこの数を見てから前の列を捨てる。
+    #[inline]
+    pub fn pin(&self, hid: usize) -> Option<HistPin<'_>> {
+        if !self.any.load(Ordering::Acquire) {
+            return None;
+        }
+        self.pin_slow(hid)
+    }
+
+    #[cold]
+    fn pin_slow(&self, hid: usize) -> Option<HistPin<'_>> {
+        let t = self.table.get()?;
+        let ps = self.pins.get()?.get(hid)?.get()?;
+        let s = stripe();
+        loop {
+            let g = ps.epoch.load(Ordering::SeqCst);
+            let n = &ps.n[(g & 1) as usize][s];
+            n.fetch_add(1, Ordering::SeqCst);
+            if ps.epoch.load(Ordering::SeqCst) == g {
+                let p = t.get(hid)?.load(Ordering::SeqCst);
+                if p.is_null() {
+                    n.fetch_sub(1, Ordering::Release);
+                    return None;
+                }
+                // SAFETY: 印を持つ間、 詰め直しは列を捨てない (`retire`)。 入れ替えていない列は `owned` が持つ
+                return Some(HistPin { col: unsafe { &*p }, n });
+            }
+            n.fetch_sub(1, Ordering::Release);
+        }
+    }
+
+    /// 詰め直し: 紐 `hid` の列を `col` に入れ替える (書き手を止めた所で呼ぶ)。 前の列の係を止め、 (前の列, 前の世代の偶奇) を返す。
+    pub fn replace(&self, hid: usize, col: HistCol) -> Option<(Arc<HistCol>, u32)> {
+        let t = self.table.get()?;
+        let ps = self.pins.get()?.get(hid)?.get()?;
+        let a = Arc::new(col);
+        let p = Arc::as_ptr(&a) as *mut HistCol;
+        let old = {
+            let mut owned = self.owned.lock().unwrap_or_else(|p| p.into_inner());
+            let cur = t[hid].load(Ordering::SeqCst);
+            let old = owned.iter().find(|c| std::ptr::eq(Arc::as_ptr(c), cur)).cloned()?;
+            owned.push(a.clone());
+            old
+        };
+        Self::start_linker(&a);
+        t[hid].store(p, Ordering::SeqCst);
+        let g = ps.epoch.fetch_add(1, Ordering::SeqCst);
+        Self::stop_linker(&old);
+        Some((old, g & 1))
+    }
+
+    /// 入れ替えた前の列の読み手が居なくなるのを待つ (前の世代の数が 0)。
+    pub fn wait_readers(&self, hid: usize, parity: u32) {
+        let Some(ps) = self.pins.get().and_then(|p| p.get(hid)).and_then(|p| p.get()) else { return };
+        while ps.n[parity as usize].iter().any(|c| c.load(Ordering::SeqCst) != 0) {
+            std::thread::sleep(std::time::Duration::from_micros(50));
+        }
+    }
+
+    /// 入れ替えた前の列を捨てる (読み手と書き手が居なくなった後)。 map と fd が閉じる。
+    pub fn retire(&self, old: Arc<HistCol>) {
+        self.owned.lock().unwrap_or_else(|p| p.into_inner()).retain(|c| !Arc::ptr_eq(c, &old));
+        drop(old);
     }
 
     /// 切り分け用: 案 E のまま係を止める / 動かす、 周期 (µs) と動き出す遅れ (件) を変える。
@@ -1799,6 +2075,8 @@ impl Histories {
         }
         let p = Arc::as_ptr(&a) as *mut HistCol;
         self.owned.lock().unwrap_or_else(|p| p.into_inner()).push(a);
+        let ps = self.pins.get_or_init(|| (0..=u16::MAX as usize).map(|_| OnceLock::new()).collect());
+        ps[hid].get_or_init(|| Box::new(PinSet::new()));
         let t = self.table.get_or_init(|| (0..=u16::MAX as usize).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect());
         t[hid].store(p, Ordering::Release);
         self.any.store(true, Ordering::Release);
@@ -1835,8 +2113,8 @@ impl Histories {
     }
 
     /// 宣言した列を全部。
-    pub fn cols(&self) -> Vec<&HistCol> {
-        self.declared().into_iter().filter_map(|h| self.get(h as usize)).collect()
+    pub fn cols(&self) -> Vec<HistPin<'_>> {
+        self.declared().into_iter().filter_map(|h| self.pin(h as usize)).collect()
     }
 }
 
