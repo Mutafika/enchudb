@@ -1,0 +1,17 @@
+[
+ {"name": "T1 地平を確定の線で抑えない", "file": "crates/enchudb-engine/src/engine_history.rs", "find": "let h = t.min(old.settled());", "replace": "let h = t;"},
+ {"name": "T2 土台を足さない", "file": "crates/enchudb-engine/src/history.rs", "find": "into.note_raw(slot, e.eid, Some(f.value), h, flag::BASE)?;", "replace": "let _ = (&into, f.value);"},
+ {"name": "T3 土台を前の住人 (場所の 1 人目) だけに", "file": "crates/enchudb-engine/src/history.rs", "find": "                let (_, first) = self.first_of(idx, e);\n                cur = self.at(first.jump);\n                n += 1;", "replace": "                let _ = self.first_of(idx, e);\n                cur = None;\n                n += 1;"},
+ {"name": "T4 地平ちょうどの entry も写す (土台と重なる)", "file": "crates/enchudb-engine/src/history.rs", "find": "                    && e.time > h\n", "replace": "                    && e.time >= h\n"},
+ {"name": "T5 書き手を止めて末尾を写さない", "file": "crates/enchudb-engine/src/engine_history.rs", "find": "r.stall_entries = old.trim_copy(&new, q, l, h, slot_of).map_err(io)?;", "replace": "let _ = (q, l);"},
+ {"name": "T6 遅れて足された entry を写さない", "file": "crates/enchudb-engine/src/engine_history.rs", "find": "let late = prev.trim_copy(&cur, l, prev.len(), h, slot_of);", "replace": "let late: std::io::Result<u64> = Ok(0);"},
+ {"name": "T7 前の書き手を待たない", "file": "crates/enchudb-engine/src/engine_history.rs", "find": "        prev.wait_writers();\n", "replace": "\n"},
+ {"name": "T8 時計を引き継がない", "file": "crates/enchudb-engine/src/history.rs", "find": "        self.clock.fetch_max(old.clock(), Ordering::AcqRel);\n", "replace": "\n"},
+ {"name": "T9 詰め直した列の再生を地平で落とさない", "file": "crates/enchudb-engine/src/engine_history.rs", "find": "if h.trimmed() && extra & flag::OBSERVED == 0 && time <= h.horizon() {", "replace": "if false {"},
+ {"name": "T10 詰め直しの印を header に置かない", "file": "crates/enchudb-engine/src/history.rs", "find": "u32::from(self.trimmed.load(Ordering::Relaxed)).to_le_bytes()", "replace": "0u32.to_le_bytes()"},
+ {"name": "T11 HIK1 を読まない", "file": "crates/enchudb-engine/src/engine.rs", "find": "                        if let Some(d) = hist.iter_mut().find(|d| d.0 == h) {\n                            d.2 = keep;", "replace": "                        if let Some(d) = hist.iter_mut().find(|d| d.0 == h && false) {\n                            d.2 = keep;"},
+ {"name": "T12 読み手の印の世代を読み直さない", "file": "crates/enchudb-engine/src/history.rs", "find": "            if ps.epoch.load(Ordering::SeqCst) == g {", "replace": "            if true {"},
+ {"name": "T13 確定の線を止めない", "file": "crates/enchudb-engine/src/engine_history.rs", "find": "            new.trim_hold();\n", "replace": "\n"},
+ {"name": "T14 写しで外した entry も写す", "file": "crates/enchudb-engine/src/history.rs", "find": "                    && e.flags & flag::VOID == 0\n                    && e.time > h\n", "replace": "                    && e.time > h\n"},
+ {"name": "T15 消えた行の印 (DELETE) を写さない", "file": "crates/enchudb-engine/src/history.rs", "find": "into.note_raw(slot, e.eid, v, e.time, e.flags & (flag::OBSERVED | flag::DELETE))?;", "replace": "into.note_raw(slot, e.eid, v, e.time, e.flags & flag::OBSERVED)?;"}
+]

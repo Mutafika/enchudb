@@ -1328,3 +1328,23 @@ fn trim_then_crash_replays_only_after_the_horizon() {
         .collect();
     assert!(left.is_empty(), "残った file: {left:?}");
 }
+
+/// 詰め直しの地平は確定の線より先に出ない: 先の時刻を渡しても地平は今まで。 今の時点の読みは答え、 後の書き込みは地平より後に並ぶ。
+#[test]
+fn trim_to_the_future_stops_at_the_settled_line() {
+    let s = Scratch::new("trimfuture");
+    let db = s.db();
+    let eng = create(&db, false);
+    let e = eng.entity_in("t").unwrap();
+    eng.tie_to(e, V, 1u32);
+    eng.tie_to(e, V, 2u32);
+    let now = eng.history_clock(V).unwrap();
+    let r = eng.history_trim_to(V, u64::MAX >> 2).unwrap().expect("trimmed");
+    assert_eq!(r.horizon, now, "地平が確定の線を越えた");
+    assert_eq!(eng.value_at(e, V, now).unwrap().value, Some(2));
+    eng.tie_to(e, V, 3u32);
+    let h = eng.history(e, V).unwrap();
+    let vals: Vec<(Option<u64>, bool, bool)> = h.iter().map(|c| (c.value, c.base, c.observed)).collect();
+    assert_eq!(vals, vec![(Some(2), true, false), (Some(3), false, false)], "{h:?}");
+    assert_eq!(eng.value_at(e, V, eng.history_clock(V).unwrap()).unwrap().value, Some(3));
+}

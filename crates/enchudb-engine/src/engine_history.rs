@@ -488,6 +488,11 @@ impl Engine {
         Ok((n, obs, eb, hb))
     }
 
+    /// 列 `himo` の地平 (`history::pack` した時刻): これより前の時点の読みは `TooOld`。
+    pub fn history_horizon(&self, himo: &str) -> Result<u64, HistError> {
+        Ok(self.hist_col(himo)?.horizon())
+    }
+
     /// 列 `himo` の残す長さ (ms、 0 = 全部残す) を決めて宣言に置く。 古い entry を捨てるのは [`Self::history_trim`] /
     /// [`Self::history_maintain`] (置いただけでは捨てない)。
     pub fn history_set_keep(&self, himo: &str, keep_ms: u64) -> Result<(), HistError> {
