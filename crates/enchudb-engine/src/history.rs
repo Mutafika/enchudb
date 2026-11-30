@@ -190,7 +190,7 @@ impl Heads {
     /// unix の外 (Windows など) は履歴を持てない (heads の予約と貼りに mmap を使う)。 宣言は断る。
     #[cfg(not(unix))]
     fn reserve(_want: u32) -> io::Result<Heads> {
-        Err(io::Error::new(io::ErrorKind::Unsupported, "history needs a unix target (mmap for the heads)"))
+        Err(io::Error::new(io::ErrorKind::Unsupported, "history is not supported on this platform (it needs a unix target)"))
     }
 
     /// 予約した場所の数。
@@ -262,7 +262,7 @@ impl Heads {
 
     #[cfg(not(unix))]
     fn persist(&self, _path: &Path, _stamp: u64) -> io::Result<()> {
-        Err(io::Error::new(io::ErrorKind::Unsupported, "history needs a unix target"))
+        Err(io::Error::new(io::ErrorKind::Unsupported, "history is not supported on this platform (it needs a unix target)"))
     }
 
     /// file に置く (きれいに閉じる時、 書き手の居ない所で)。 header に印 `stamp`。 page の倍数に詰める。

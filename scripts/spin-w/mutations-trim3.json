@@ -1,0 +1,14 @@
+[
+ {
+  "name": "T15 消えた行の印 (DELETE) を写さない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "into.note_raw(slot, e.eid, v, e.time, e.flags & (flag::OBSERVED | flag::DELETE))?;",
+  "replace": "into.note_raw(slot, e.eid, v, e.time, e.flags & flag::OBSERVED)?;"
+ },
+ {
+  "name": "D1 繋ぎ直しで外す entry を表に出さない (VOID を書かない)",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "o[idx as usize] = [((e.flags | flag::VOID) << 24) | (e.depth & DEPTH_MASK), e.prev, e.jump];",
+  "replace": "let _ = o;"
+ }
+]

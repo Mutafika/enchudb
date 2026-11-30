@@ -71,7 +71,7 @@ pub use enchudb_engine::TouchedDelta;
 /// 差分の位置: 名前付きの位置 ([`Database::cursor_get`] / [`Database::cursor_set`]) と、 組めない位置の印
 /// ([`LiveQuery::poll_since`])。
 pub use enchudb_engine::{Cursor, Truncated, CURSOR_ANSWER, CURSOR_CHANGEFEED};
-use enchudb_oplog::EntityId;
+pub use enchudb_oplog::EntityId;
 use std::sync::Arc;
 
 // 0.8.7: schema sidecar 拡張子。 `{db_path}.schema` で永続化。
@@ -1723,16 +1723,22 @@ impl<'a> TableBuilder<'a> {
         self
     }
 
-    /// 列に履歴を持たせる ([`Engine::declare_history`]、 スピン 案 W の試作): 書き込み・外す・行の削除を、 行ごとに (時刻, 値) で
-    /// 残す。 読みは engine の `value_at` / `history` / `pull_at`。
+    /// 列に履歴を持たせる (row-level history、 試作): 書き込み・外す・行の削除を、 行ごとに (時刻, 値) で残す。 読みは
+    /// [`Table::for_system_time_as_of`] / [`Table::for_system_time_between`] / [`Table::for_system_time_from_to`] /
+    /// [`Table::for_system_time_all`] (SQL:2011 の `FOR SYSTEM_TIME`)。 時刻は UNIX epoch からの ms。
     ///
     /// ```ignore
-    /// db.table("t").number("id").number("score").primary_key("id").history("score").build()?;
+    /// db.table("t").number("id").number("score").primary_key("id").history("id").history("score").build()?;
     /// ```
     ///
+    /// - 履歴の始まり (地平 = horizon) は `build()` で宣言した時。 その時に値のある行は、 その時の値から残る。 それより前の時点を問うと
+    ///   [`TemporalError::BeforeHorizon`]
+    /// - WAL は要らない (WAL 付き / 無しどちらでも時刻は壁時計の ms、 開き直しても残る)。 WAL の無い書き込みの時刻は 壁時計の ms と
+    ///   列の時計 + 1 の大きい方 (同じ ms に 2 回書くと、 時計が壁時計より少し先に出る)
+    /// - 消した行を過去の答え (`where_eq`) から主キーで引き直すなら、 主キーの列にも `.history()` を付ける (消した行の今の値は無い)
     /// - 足すだけ (書かない build は宣言を外さない。 外すのは engine の `drop_history` = 履歴を捨てる)
-    /// - Leaf の列・sync する DB には付けられない。 WAL の無い session (`Database::open` / build phase) の書き込みは engine の時計
-    ///   (壁時計の ms と列の時計の大きい方) で残る
+    /// - 付けられない列 (`build()` が `SchemaError::BadValue` を返す): Leaf の列、 sync する DB (`enable_sync`)、 語を回収する DB の
+    ///   Tag の列、 packed / memory の DB、 readonly で開いた DB、 unix の外 (Windows / wasm)
     pub fn history(mut self, col: &str) -> Self {
         self.history.push(col.to_string());
         self
@@ -7352,7 +7358,7 @@ impl<'a> Query<'a> {
 /// 時点の読みが答えられない理由。
 #[derive(Debug)]
 pub enum TemporalError {
-    /// 列に履歴が無い (`.history(col)` を宣言していない)
+    /// 列はあるが履歴が無い (`.history(col)` を宣言していない)。 列そのものが無ければ `Schema(SchemaError::UnknownColumn)`
     NoHistory(String),
     /// 時点が残した履歴の始まり (宣言の時刻 / 残す長さで捨てた所) より前。 `horizon_ms` 以後なら答えられる
     BeforeHorizon { horizon_ms: u64 },
@@ -7390,9 +7396,11 @@ pub struct RowVersion {
     pub sys_end_ms: Option<u64>,
     /// 行を消した版
     pub deleted: bool,
-    /// 始まりが残した履歴の始まり (宣言の時刻 / 残す長さで捨てた所): 本当にこの値になったのはそれより前
+    /// 始まりが履歴の始まり: 宣言した時に既に値のあった行の最初の版、 または残す長さで古い版を捨てた後の最初の版。 本当にこの値に
+    /// なったのはそれより前 (表示は 「X 以前から」)
     pub from_horizon: bool,
-    /// 始まりの時刻が 「遅くとも」 (電源断の後に揃えた版: 本当の変更はそれより前)
+    /// 始まりの時刻が 「遅くとも」: 電源断の後に開き直した時、 WAL に載らなかった書き込みを今の値に揃えた版。 本当の変更はそれより前
+    /// (表示は 「遅くとも X」)。 普段の書き込みでは立たない
     pub uncertain: bool,
 }
 
@@ -7406,7 +7414,11 @@ fn ms_of_hist_time(t: u64) -> u64 {
 }
 
 impl<'a> Table<'a> {
-    /// SQL:2011 `FOR SYSTEM_TIME AS OF ms`: 時点 `ms` (壁時計の ms、 その ms の中の変更を含む) の値を読む。
+    /// SQL:2011 `FOR SYSTEM_TIME AS OF ms`: 時点 `ms` (UNIX epoch からの ms = `std::time::SystemTime::now()` と同じ時計) の値を読む。
+    ///
+    /// - その ms の中の変更を含む: 時刻を取ってすぐ書くと、 書き込みは同じ ms に入って `as_of(その ms)` に見える。 「この書き込みの前」
+    ///   を残すなら、 時刻を取った後に次の ms まで待つか、 `ms - 1` を問う
+    /// - 今 (確定の線) より先を問うと今の値。 書いている途中の書き込みは、 [`Table::history_now_ms`] 以下の時点なら後から変わらない
     ///
     /// ```ignore
     /// let then = t.for_system_time_as_of(ms);
@@ -7418,24 +7430,43 @@ impl<'a> Table<'a> {
     }
 
     /// SQL:2011 `FOR SYSTEM_TIME BETWEEN from_ms AND to_ms`: 期間が [from_ms, to_ms] (両端を含む) に重なる版。
-    pub fn for_system_time_between(&self, from_ms: u64, to_ms: u64) -> SystemTime<'a> {
-        SystemTime { db: self.db, table: self.inner, from_ms, to_ms: Some(to_ms), to_inclusive: true }
+    pub fn for_system_time_between(&self, from_ms: u64, to_ms: u64) -> SystemTimeRange<'a> {
+        SystemTimeRange { db: self.db, table: self.inner, from_ms, to_ms: Some(to_ms), to_inclusive: true }
     }
 
     /// SQL:2011 `FOR SYSTEM_TIME FROM from_ms TO to_ms`: 期間が [from_ms, to_ms) (終わりを含まない) に重なる版。
-    pub fn for_system_time_from_to(&self, from_ms: u64, to_ms: u64) -> SystemTime<'a> {
-        SystemTime { db: self.db, table: self.inner, from_ms, to_ms: Some(to_ms), to_inclusive: false }
+    pub fn for_system_time_from_to(&self, from_ms: u64, to_ms: u64) -> SystemTimeRange<'a> {
+        SystemTimeRange { db: self.db, table: self.inner, from_ms, to_ms: Some(to_ms), to_inclusive: false }
     }
 
     /// SQL:2011 `FOR SYSTEM_TIME ALL`: 残した版を全部。
-    pub fn for_system_time_all(&self) -> SystemTime<'a> {
-        SystemTime { db: self.db, table: self.inner, from_ms: 0, to_ms: None, to_inclusive: true }
+    pub fn for_system_time_all(&self) -> SystemTimeRange<'a> {
+        SystemTimeRange { db: self.db, table: self.inner, from_ms: 0, to_ms: None, to_inclusive: true }
     }
 
-    /// 列 `col` の履歴を残す長さ (ms、 0 = 全部残す)。 宣言に残る。 古い版を捨てるのは [`Database::trim_history`]。
+    /// 列 `col` の履歴を残す長さ (ms、 0 = 全部残す)。 宣言に残る (開き直しても効く)。 決めただけでは捨てない: 捨てるのは
+    /// [`Table::trim_history`] (今すぐ) か [`Database::trim_history`] (溜まった列だけ)。
     pub fn keep_history(&self, col: &str, keep_ms: u64) -> Result<(), TemporalError> {
         let cd = hist_col(self.inner, col)?;
         self.db.eng.history_set_keep(&cd.himo_name, keep_ms).map_err(|e| hist_err(col, e))
+    }
+
+    /// 列 `col` の古い版を今すぐ捨てる: 今 − 残す長さ より前の版を、 その時点の値 1 つ (`from_horizon` の版) に畳む。 残す長さが
+    /// 0 なら何もしない (false)。 捨てる間も書き手・読み手は動ける (書き手が止まるのは末尾を写す数 ms)。
+    pub fn trim_history(&self, col: &str) -> Result<bool, TemporalError> {
+        let cd = hist_col(self.inner, col)?;
+        match self.db.eng.history_trim(&cd.himo_name) {
+            Ok(r) => Ok(r.is_some()),
+            Err(e) => Err(TemporalError::Schema(SchemaError::Io(e))),
+        }
+    }
+
+    /// 列 `col` の履歴の今 (ms): この時点以下の `as_of` の答えは後から変わらない (書いている途中の書き込みは入らない)。 アプリが
+    /// 「今」 を控えて後で問う時はこれを使う (壁時計は同じ ms に書いた分だけ遅れうる)。
+    pub fn history_now_ms(&self, col: &str) -> Result<u64, TemporalError> {
+        let cd = hist_col(self.inner, col)?;
+        let t = self.db.eng.history_clock(&cd.himo_name).map_err(|e| hist_err(col, e))?;
+        Ok(ms_of_hist_time(t))
     }
 
     /// 列 `col` の履歴の始まり (ms): これより前の時点は [`TemporalError::BeforeHorizon`]。
@@ -7447,7 +7478,8 @@ impl<'a> Table<'a> {
 }
 
 impl Database {
-    /// 残す長さ ([`Table::keep_history`]) を決めた列の古い版を捨てる (残す長さの 1/4 ほど溜まった列だけ)。 捨てた列の名前。
+    /// 残す長さ ([`Table::keep_history`]) を決めた列のうち、 残す長さの 1/4 ほど溜まった列の古い版を捨てる (毎回全部を書き直さない:
+    /// 定期に呼ぶ)。 捨てた列の名前 (`表.列`)。 決めてすぐは溜まっていないので空。 今すぐ捨てるのは [`Table::trim_history`]。
     pub fn trim_history(&self) -> Vec<String> {
         self.eng.history_maintain().into_iter().map(|(n, _)| n).collect()
     }
@@ -7499,7 +7531,8 @@ impl<'a> AsOf<'a> {
         cols.iter().map(|c| self.get(eid, c)).collect()
     }
 
-    /// その時点に列 `col` が `val` だった行 (順不同)。
+    /// その時点に列 `col` が `val` だった行 (順不同)。 消した行も入る: 主キーで引き直すなら主キーの列にも `.history()` を付けて
+    /// `get(eid, "id")` で読む。
     pub fn where_eq<V: Into<Value>>(&self, col: &str, val: V) -> Result<Vec<EntityId>, TemporalError> {
         let cd = hist_col(self.table, col)?;
         let eng = self.db.engine();
@@ -7522,7 +7555,7 @@ impl<'a> AsOf<'a> {
 }
 
 /// [`Table::for_system_time_between`] / `from_to` / `all` の期間。
-pub struct SystemTime<'a> {
+pub struct SystemTimeRange<'a> {
     db: &'a Database,
     table: &'a TableInner,
     from_ms: u64,
@@ -7530,8 +7563,10 @@ pub struct SystemTime<'a> {
     to_inclusive: bool,
 }
 
-impl<'a> SystemTime<'a> {
-    /// 行 `eid` の列 `col` の版のうち、 期間に重なる物 (古い順)。 「誰がいつ何に変えたか」 は版の並び。
+impl<'a> SystemTimeRange<'a> {
+    /// 行 `eid` の列 `col` の版のうち、 期間に重なる物 (古い順): 「いつ何に変わったか」。 **誰が** 変えたかは残さない (変えた人を
+    /// 残すなら、 `changed_by` のような列を作って `.history()` を付け、 同じ commit で書く)。 同じ ms に 2 回変わると、 前の版は長さ 0
+    /// (`sys_start_ms == sys_end_ms`) になる。
     pub fn versions(&self, eid: EntityId, col: &str) -> Result<Vec<RowVersion>, TemporalError> {
         let cd = hist_col(self.table, col)?;
         let eng = self.db.engine();

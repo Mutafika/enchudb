@@ -29,7 +29,11 @@
 > **ユーザに問う物 (11-30 の残す長さから)**: (4) 1 行あたりの回数で残す (地平が行ごとに違う) を作るか、 (5) 詰め直しを裏で自動に回すか
 > (今は `history_maintain` を呼んだ時だけ)、 (6) 書き手が写すより速く書く列の止まり (305 ms) を線にするか。 下の 「残す長さ」 の節。
 >
-> (7) デッキを file に置くか (下の 「開き直した後の値段」: 薦めは中身を置かず、 見ている値の並びだけ置いて開いた後に裏で 1 回なめて作る)。
+> (7) デッキを file に置くか (下の 「開き直した後の値段」: 薦めは中身を置かず、 見ている値の並びだけ置いて開いた後に裏で 1 回なめて作る)、
+> (8) 版に 「誰が」 (書いた peer / session / アプリの印) を持たせるか、 (9) 公開 API の rustdoc の言葉 (今は日本語) と README / docs への載せ方
+> (下の 「素朴な使い手の試し」)。
+>
+> (7 の元の書き) デッキを file に置くか (下の 「開き直した後の値段」: 薦めは中身を置かず、 見ている値の並びだけ置いて開いた後に裏で 1 回なめて作る)。
 >
 > **前に問うた物**: (1) 書き手 8 本の取り合いを直す形 (11-30: 線にしない、 既知の値段) (書き手ごとの場所の塊 + 時刻の順に繋ぎ直す係 / WAL に積む所で場所を決める /
 > 今のまま)、 (2) 値 10 種 (束 10 万) のデッキの線、 (3) 1 行 50 回の段の宣言した列の書き込み (乱れた行 93〜148 ns) の線。
@@ -858,12 +862,12 @@ cachegrind で数えた (`spin_w_ir`: 行 1 万、 列 1 本、 WAL 付き、 �
   写しが繋ぐ lock を 4096 件ずつ持つ間の待ちと見る。 前は 65536 件ずつで 170〜193 ms)
 - 時点 t の 1 行は詰め直しの後も変わらない (hops 同じ、 新しい file も位置の順)
 
-**試験** (`spin_w_history`、 23 本): 模型との比較に詰め直しを混ぜる (`model_random_with_trims`、 種 6 つ、 開き直しも混ぜる)・
+**試験** (`spin_w_history`、 crashsim なしで 20 本、 crashsim 込みで 24 本 (この時点)): 模型との比較に詰め直しを混ぜる (`model_random_with_trims`、 種 6 つ、 開き直しも混ぜる)・
 書き手 (WAL あり / なし) と読み手が動く間に詰め直す (読み手の時点の答えが変わらない、 書き手が止まらずに書ける、 前の file が残らない、
 disk が減る)・詰め直した後に閉じずに落ちる (WAL の再生が地平以前を足さない)・残す長さが開き直しの後も効く / 決めない DB に HIK1 が
 無い。 6 回続けて回して落ちない。 engine の試験は全部で 1152 本が通り、 `issue955_settled_records_concurrent` の 1 本が落ちる (前提の
 assert 「ack していない組が ring の端で割れた周がある (0)」。 この変更の前の commit (6225916) でも同じに落ちる: 時間に頼る前提で、
-履歴とは関係しない)。 crashsim の build の `spin_w_history` 24 本も通る。 変異はまだ足していない。
+履歴とは関係しない)。 crashsim の build の `spin_w_history` 24 本も通る。 変異は下の 「詰め直しの変異」。
 
 ### 問い (ユーザが決める)
 
@@ -912,3 +916,74 @@ assert 「ack していない組が ring の端で割れた周がある (0)」�
   中身は置かない。 見ている値の並び (数十 byte) だけを `tables` か file に置き、 開いた後に裏で 1 回なめて全部まとめて作る**
   (今の `history_observe` と同じ 1 回の走査。 最初の問いは作り終えるのを待つか、 作り終えるまでは 1 行ずつの読みで答える)。
   これなら開く時間は変わらず、 最初のデッキは開いてから 0.3〜3 s 後には揃う。 問い 7
+
+## 詰め直しの変異 (2026-11-30、 `mutations-trim.json` → `mutate-trim1.txt`、 `-trim2` / `-trim3`)
+
+command は `cargo test --release -p enchudb-engine --features crashsim --test spin_w_history`。 1 回目は 15 個のうち 14 個を回したところで
+時間切れ (T15 が回っていない)。
+
+| 変異 | 1 回目 | 試験を足した後 |
+|---|---|---|
+| T1 地平を確定の線で抑えない | 生き残り | **殺** (`trim_to_the_future_stops_at_the_settled_line`) |
+| T2 土台を足さない / T3 土台を場所の 1 人目だけに / T5 止めて末尾を写さない / T6 遅れた entry を写さない / T9 詰め直した列の再生を地平で落とさない / T10 印を header に置かない / T11 HIK1 を読まない / T13 確定の線を止めない / T14 外した entry も写す | 殺 | |
+| T4 地平ちょうどの entry も写す | 生き残り | **ほぼ同値** (地平ちょうどの entry は土台と同じ時刻・同じ値で重複落としが外す。 違いは同じ行に同じ時刻の別の値が 2 つある時だけ) |
+| T7 入れ替えの前に始めた書き手を待たない | 生き残り | 競り合いの窓 (WAL の空きを待って門を出た書き手が要る)。 試験に出せていない |
+| T8 時計を引き継がない | 生き残り | **ほぼ同値** (新しい列は繋ぐ時に entry の時刻の最大まで時計を上げる。 時計 = 書いた時刻の最大なので同じ) |
+| T12 読み手の印の世代を読み直さない | 生き残り | 競り合いの窓 (入れ替えと読み手の掴みの間)。 試験に出せていない |
+| T15 消えた行の印 (DELETE) を写さない | (回っていない) → 生き残り | **殺** (`trim_keeps_the_delete_mark`) |
+| D1 繋ぎ直しで外す entry を表に出さない | 生き残り | **殺** (`crash_relink_voids_rewrites`) |
+| D2 位置の順の書きで prev を書かない | 殺 | |
+
+合わせて 17 個: 殺 13 / ほぼ同値 2 (T4 / T8) / 競り合いの窓 2 (T7 / T12)。 T7 / T12 を試験に出すには、 入れ替えの間に止まる口 (crashsim の hook) が要る。 残った競り合いとして置く。
+
+## schema の時点の読み (2026-11-30、 332b031 + この後、 `crates/enchudb-schema/tests/spin_w_temporal.rs`)
+
+時刻はアプリの壁時計の ms (UNIX epoch)。 HLC を詰めた数は見せない。 名前は SQL:2011 の system-versioned table の問いに揃えた
+(新しい名前は作らない):
+
+| SQL:2011 | schema |
+|---|---|
+| `SELECT … FROM t FOR SYSTEM_TIME AS OF ts WHERE id = ?` | `t.for_system_time_as_of(ms).get(eid, col)` / `get_many` |
+| `SELECT … FOR SYSTEM_TIME AS OF ts WHERE col = v` / `COUNT(*)` | `…as_of(ms).where_eq(col, v)` / `count_eq` |
+| `FOR SYSTEM_TIME BETWEEN t1 AND t2` (両端を含む) | `t.for_system_time_between(t1, t2).versions(eid, col)` |
+| `FOR SYSTEM_TIME FROM t1 TO t2` (終わりを含まない) | `t.for_system_time_from_to(t1, t2).versions(eid, col)` |
+| `FOR SYSTEM_TIME ALL` | `t.for_system_time_all().versions(eid, col)` |
+| 履歴の行の期間の列 (`SysStart` / `SysEnd`) | `RowVersion { value, sys_start_ms, sys_end_ms, deleted, from_horizon, uncertain }` |
+
+- AS OF ms は 「その ms の終わり」 (その ms の中の変更を含む)。 地平より前は `TemporalError::BeforeHorizon { horizon_ms }`、 履歴の無い列は
+  `NoHistory`
+- 残す長さ: `Table::keep_history(col, ms)` / `Table::trim_history(col)` (今すぐ) / `Database::trim_history()` (溜まった列だけ)。
+  今 (確定の線) は `Table::history_now_ms(col)`、 始まりは `history_starts_at(col)`
+- SQL:2011 と違う所: 版は列ごと (SQL は行ごと。 行の版は列の版を時刻で合わせる)。 地平より前は空でなく誤り (捨てた / 宣言の前なので
+  「無かった」 とは言えない)
+
+## 素朴な使い手の試し (2026-11-30、 `naive-user-gaps.md`、 `crates/enchudb-schema/examples/history_audit.rs` / `history_aggregate.rs`)
+
+別の agent (この session の文脈を持たない) に、 README・docs/・rustdoc (公開の物の `///` と署名) だけで 2 本の例を書かせた (CLAUDE.md は
+repo に無い: 読めと言われた物が無い、 が 1 つ目の穴)。 2 本とも動いた。 詰まった所 18 個 (詳しくは `naive-user-gaps.md`):
+
+| # | 穴 | 対応 |
+|---|---|---|
+| 1 | README / docs/ / glossary に履歴が無い。 CLAUDE.md が無い | 問い 9 (README / docs に載せるのは試作を出す時) |
+| 2 | rustdoc が日本語で、 「スピン 案 W」 「地平」 「確定の線」 など内の言葉 | schema の公開の doc から内の名前を外した。 言葉は問い 9 |
+| 3 | `TableBuilder::history` の doc が engine の読み (`value_at` 等) を指す | **直した** (`for_system_time_*` を指す) |
+| 4 | WAL が要るか書いていない | **直した** (要らない、 どちらも壁時計の ms、 開き直しても残る) |
+| 5 | ms が UNIX epoch か書いていない | **直した** |
+| 6 | schema に 「履歴の今」 が無い | **足した** `Table::history_now_ms` |
+| 7 | `enchudb_schema::SystemTime` が `std::time::SystemTime` とぶつかる (glob import で compile 誤り) | **直した** (`SystemTimeRange` に改名) |
+| 8 | 時刻を取ってすぐ書くと同じ ms に入って AS OF に見える、 長さ 0 の版 | **doc に書いた** |
+| 9 | `versions` の doc が 「誰が」 と言うが版に書き手が無い | doc から外し、 `changed_by` の列を勧める。 版に書き手を持たせるかは問い 8 |
+| 10 | 消した行を過去の答えから主キーで引くには主キーにも `.history()` が要る | **doc に書いた** |
+| 11 | `EntityId` が `enchudb_schema` から見えない | **直した** (`pub use`) |
+| 12 | `Value` の種類と、 `Null` が出る時が無い | 未 (`Value` は履歴の外の型。 履歴の読みは `None` = 値なし、 `Null` は出ない、 を `RowVersion` に書いた) |
+| 13 | `from_horizon` / `uncertain` がいつ立つか | **doc に書いた** |
+| 14 | 履歴の始まりが `build()` の時と書いていない | **doc に書いた** |
+| 15 | 無い列は `Schema(UnknownColumn)`、 履歴の無い列は `NoHistory` | **doc に書いた** |
+| 16 | `trim_history` が最初は空・今すぐ捨てる手が無い | **足した** `Table::trim_history(col)`、 doc に書いた |
+| 17 | 付けられない列の書き方が engine と schema で違う | **直した** (schema の doc に全部、 誤りは `build()` の `BadValue`) |
+| 18 | `docs/architecture.md` が 「1 file = 1 DB」 のまま、 切れた link | 未 (master の doc。 試作の枝では触らない) |
+
+断りの言葉 (宣言の無い列に付けた時など) も見直した: `declare_history` の誤りが内の言葉 (himo / slots / heads) を使っていた → 「column」 と
+理由 (Leaf は行ごとに値を持たない / 語を回収する DB では古い値が別の語に読める / 履歴は DB の隣の file に置くので packed / memory は
+持てない / sync はまだ履歴を運ばない / readonly) に。 unix の外は 「history is not supported on this platform」。 `enable_sync` /
+`enable_vocab_reclaim` の断り (宣言した後) は前から理由を言っていた。

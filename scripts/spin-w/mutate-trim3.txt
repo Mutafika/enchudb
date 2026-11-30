@@ -1,0 +1,5 @@
+baseline: pass 98 秒 → 1 run の上限 323 秒
+  killed 119s            T15 消えた行の印 (DELETE) を写さない
+  killed 81s             D1 繋ぎ直しで外す entry を表に出さない (VOID を書かない)
+killed 2 / survived 0 / その他 0
+EXIT 0

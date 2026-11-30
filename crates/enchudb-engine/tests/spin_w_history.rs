@@ -1348,3 +1348,55 @@ fn trim_to_the_future_stops_at_the_settled_line() {
     assert_eq!(vals, vec![(Some(2), true, false), (Some(3), false, false)], "{h:?}");
     assert_eq!(eng.value_at(e, V, eng.history_clock(V).unwrap()).unwrap().value, Some(3));
 }
+
+/// 詰め直しは地平より後の 「行を消した」 印を写す: 消した版は詰め直しの後も `deleted`。
+#[test]
+fn trim_keeps_the_delete_mark() {
+    let s = Scratch::new("trimdel");
+    let db = s.db();
+    let eng = create(&db, false);
+    let a = eng.entity_in("t").unwrap();
+    eng.tie_to(a, V, 1u32);
+    let mid = eng.history_clock(V).unwrap();
+    eng.tie_to(a, V, 2u32);
+    eng.try_delete(a).unwrap();
+    eng.history_trim_to(V, mid).unwrap().expect("trimmed");
+    let h = eng.history(a, V).unwrap();
+    let got: Vec<(Option<u64>, bool, bool)> = h.iter().map(|c| (c.value, c.base, c.deleted)).collect();
+    assert_eq!(got, vec![(Some(1), true, false), (Some(2), false, false), (None, false, true)], "{h:?}");
+}
+
+/// 落ちた後の繋ぎ直しは値の変わらない entry (書き直し) を外す (`VOID`): 数えた entry の数は変更の数。
+#[test]
+fn crash_relink_voids_rewrites() {
+    if let Ok(dir) = std::env::var("SPINW_REWRITE_CHILD") {
+        let eng = reopen(Path::new(&dir));
+        let a = eng.entity_in("t").unwrap();
+        eng.tie_to(a, V, 1u32);
+        eng.tie_to(a, V, 1u32);
+        eng.tie_to(a, V, 2u32);
+        eng.tie_to(a, V, 2u32);
+        eng.tie_to(a, V, 3u32);
+        std::fs::write(Path::new(&dir).join("row.txt"), a.to_string()).unwrap();
+        std::process::abort();
+    }
+    let s = Scratch::new("rewritecrash");
+    let p = s.db();
+    drop(create(&p, false));
+    let st = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "crash_relink_voids_rewrites", "--nocapture", "--test-threads", "1"])
+        .env("SPINW_REWRITE_CHILD", p.to_str().unwrap())
+        .status()
+        .unwrap();
+    assert!(!st.success(), "前提: 子が落ちた");
+    let a: EntityId = std::fs::read_to_string(p.join("row.txt")).unwrap().parse().unwrap();
+    let eng = reopen(&p);
+    assert_eq!(eng.history_heads_loaded(V), Ok(false), "前提: 繋ぎ直した");
+    let vals: Vec<Option<u64>> = eng.history(a, V).unwrap().iter().map(|c| c.value).collect();
+    assert_eq!(vals, vec![Some(1), Some(2), Some(3)]);
+    let (n, observed, _, _) = eng.history_stats(V).unwrap();
+    assert_eq!((n, observed), (3, 0), "書き直しの entry が外れていない");
+    let t = eng.history_clock(V).unwrap();
+    assert_eq!(eng.pull_at(V, 3, t).unwrap(), vec![a]);
+    assert!(eng.pull_at(V, 1, t).unwrap().is_empty());
+}

@@ -84,31 +84,31 @@ impl Engine {
     ///   packed / memory の DB・readonly
     /// - 宣言は `{db}/tables` (`HIS1`、 ANS1 の後ろ) に保存する。 置き場は `{db}/hist/NNNN.seg` と `NNNN.head.seg`
     pub fn declare_history(&self, himo: &str) -> Result<bool, String> {
-        let id = self.himo_id(himo).ok_or_else(|| format!("declare_history: unknown himo '{himo}'"))?;
+        let id = self.himo_id(himo).ok_or_else(|| format!("declare_history: unknown column '{himo}'"))?;
         if self.hist.get(id).is_some() {
             return Ok(false);
         }
         if self.is_readonly() {
-            return Err("declare_history: the engine is readonly".into());
+            return Err("declare_history: the DB is open readonly; history can only be declared by a writer".into());
         }
         if self.sync_tables_on() || self.sync_tables_enabled() {
-            return Err("declare_history: a sync-enabled DB cannot declare history (not in this prototype)".into());
+            return Err("declare_history: this DB syncs tables between peers (enable_sync), and history does not sync yet".into());
         }
         match self.value_types[id] {
-            ValueType::Leaf => return Err(format!("declare_history: '{himo}' is a Leaf himo (slots are reused)")),
+            ValueType::Leaf => return Err(format!("declare_history: '{himo}' is a Leaf column; Leaf values are not kept per row, so they cannot keep history")),
             ValueType::Tag if self.vocab.reclaim_enabled() => {
-                return Err(format!("declare_history: '{himo}' is a Tag himo of a DB that reclaims words (ids are reused)"));
+                return Err(format!("declare_history: '{himo}' is a Tag column of a DB that reclaims unused words; old values would read back as other words"));
             }
             _ => {}
         }
         let Some(t) = self.hist_table_of(id as u16) else {
-            return Err(format!("declare_history: '{himo}' does not belong to a table"));
+            return Err(format!("declare_history: '{himo}' does not belong to a table (history is per table row)"));
         };
         if t.is_reserved() {
-            return Err(format!("declare_history: '{himo}' belongs to a reserved table"));
+            return Err(format!("declare_history: '{himo}' belongs to a reserved (internal) table"));
         }
         let Backing::Segments(set) = &self.backing else {
-            return Err("declare_history: a packed / memory DB cannot hold history segments".into());
+            return Err("declare_history: history is kept in files next to the DB; a packed or in-memory DB cannot keep history".into());
         };
         let horizon = match self.oplog.as_ref() {
             Some(w) => history::pack(w.mint_hlc()),
