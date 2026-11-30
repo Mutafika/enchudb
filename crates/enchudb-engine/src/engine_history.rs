@@ -84,6 +84,13 @@ impl Engine {
     ///   packed / memory の DB・readonly
     /// - 宣言は `{db}/tables` (`HIS1`、 ANS1 の後ろ) に保存する。 置き場は `{db}/hist/NNNN.seg` と `NNNN.head.seg`
     pub fn declare_history(&self, himo: &str) -> Result<bool, String> {
+        self.declare_history_with_sections(himo, history::DEFAULT_SECTION_SHIFT)
+    }
+
+    /// [`Self::declare_history`] の、 区間の大きさ (entry 2^`shift` 件、 `history::MIN_SECTION_SHIFT` 以上) を決める版 (試験・測り用。
+    /// 古い履歴は区間ごと捨てる)。
+    #[doc(hidden)]
+    pub fn declare_history_with_sections(&self, himo: &str, shift: u32) -> Result<bool, String> {
         let id = self.himo_id(himo).ok_or_else(|| format!("declare_history: unknown column '{himo}'"))?;
         if self.hist.get(id).is_some() {
             return Ok(false);
@@ -120,7 +127,7 @@ impl Engine {
                 history::pack(Hlc { wall: ms, logical: 0, peer: 0 })
             }
         };
-        let col = HistCol::create(set.dir(), id as u16, horizon, self.max_entities()).map_err(|e| format!("declare_history: {e}"))?;
+        let col = HistCol::create_with(set.dir(), id as u16, horizon, self.max_entities(), shift).map_err(|e| format!("declare_history: {e}"))?;
         {
             // 列の書き手を止める (レビュー 1 回目の 5: 前は書き手と並んで走り、 走査の後・登録の前の書き込みを落とした)。 止めている間に
             // 宣言の時の値を入れて登録する。 止める前に 「履歴なし」 を見て止まった書き手は、 cell を書いた後に見直して足す (`live_set`)
@@ -150,9 +157,7 @@ impl Engine {
         }
         self.try_persist_tables();
         if let Backing::Segments(set) = &self.backing {
-            for p in HistCol::paths(set.dir(), id as u16) {
-                let _ = std::fs::remove_file(&p);
-            }
+            HistCol::remove_files(set.dir(), id as u16);
         }
         Ok(true)
     }
@@ -164,7 +169,7 @@ impl Engine {
 
     /// `{db}/tables` に書く宣言 (紐, 地平)。
     pub(super) fn hist_decls_raw(&self) -> Vec<HistDecl> {
-        self.hist.cols().into_iter().map(|c| (c.hid, c.horizon(), c.keep_ms())).collect()
+        self.hist.cols().into_iter().map(|c| (c.hid, c.declared_horizon())).collect()
     }
 
     /// 開く時 (`{db}/tables` を読んだ後、 WAL の再生の前): 列の file を開く。 きれいに閉じなかった後は鎖を entry から繋ぎ直し
@@ -172,17 +177,16 @@ impl Engine {
     pub(super) fn restore_history(&self, decls: Vec<HistDecl>, readonly: bool) {
         let Backing::Segments(set) = &self.backing else { return };
         let unclean = self.himo_reg.rebuilt_on_load || self.generations().session_dirty();
-        for (h, horizon, keep) in decls {
+        for (h, horizon) in decls {
             if self.himos.get(h as usize).is_none() {
                 eprintln!("warning: dropped a stored history declaration (himo {h}): no such himo");
                 continue;
             }
             match HistCol::open(set.dir(), h, self.max_entities(), readonly) {
                 Ok(c) => {
-                    if c.horizon() != horizon {
+                    if c.declared_horizon() != horizon {
                         eprintln!("warning: history of himo {h}: the horizon in the file differs from the declaration");
                     }
-                    c.set_keep_ms(keep);
                     let c = self.hist.insert(c);
                     // 書き手で開いた: heads の file を外す (閉じる時に置き直す。 レビュー 1 回目の 2)
                     if !readonly {
@@ -423,6 +427,22 @@ impl Engine {
         Ok(())
     }
 
+    /// 試験用 (crashsim の build だけ): 列 `himo` の次の `delete_history_before` を途中で落とす (1 = 土台の一時の file の後・付け替えの
+    /// 前、 2 = 付け替えの後・区間を消す前、 3 = 区間を 1 つ消した後)。
+    #[cfg(feature = "crashsim")]
+    #[doc(hidden)]
+    pub fn history_test_abort_drop_at(&self, himo: &str, at: u8) -> Result<(), HistError> {
+        self.hist_col(himo)?.test_abort_drop_at(at);
+        Ok(())
+    }
+
+    /// 列 `himo` の区間の大きさ (entry の数) と、 残した最初の位置 (試験・測り用)。
+    #[doc(hidden)]
+    pub fn history_sections(&self, himo: &str) -> Result<(u32, u32), HistError> {
+        let h = self.hist_col(himo)?;
+        Ok((h.section_entries(), h.boundary()))
+    }
+
     /// heads に予約した場所の数 (2^32 = 全部。 小さければ OS が大きな予約を断って予約し直した)。
     #[doc(hidden)]
     pub fn history_heads_reserved(&self, himo: &str) -> Result<u64, HistError> {
@@ -507,155 +527,25 @@ impl Engine {
         Ok(self.hist_col(himo)?.horizon())
     }
 
-    /// 列 `himo` の残す長さ (ms、 0 = 全部残す) を決めて宣言に置く。 古い entry を捨てるのは [`Self::history_trim`] /
-    /// [`Self::history_maintain`] (置いただけでは捨てない)。
-    pub fn history_set_keep(&self, himo: &str, keep_ms: u64) -> Result<(), HistError> {
-        self.hist_col(himo)?.set_keep_ms(keep_ms);
-        self.try_persist_tables();
-        Ok(())
-    }
-
-    /// 列 `himo` を残す長さ (`history_set_keep`) で詰め直す: 今 − 残す長さ より古い entry を捨てる。 残す長さが 0 なら何もしない (None)。
-    pub fn history_trim(&self, himo: &str) -> Result<Option<TrimReport>, String> {
-        let keep = self.hist_col(himo).map_err(|e| format!("history_trim: {e:?}"))?.keep_ms();
-        if keep == 0 {
-            return Ok(None);
-        }
-        self.history_trim_to(himo, history::pack(Hlc { wall: now_ms().saturating_sub(keep), logical: 0, peer: 0 }))
-    }
-
-    /// 残す長さを決めた列のうち、 地平が 今 − 残す長さ × 1.25 より古い列を詰め直す (1 回で残す長さの 1/4 ほどを捨てる: 毎回全部を
-    /// 書き直さない)。 詰め直した列の報告。
-    pub fn history_maintain(&self) -> Vec<(String, TrimReport)> {
-        let mut out = Vec::new();
-        for hid in self.hist.declared() {
-            let name = self.himo_name_at(hid as usize).unwrap_or_default().to_string();
-            let Some(c) = self.hist.pin(hid as usize) else { continue };
-            let keep = c.keep_ms();
-            let horizon_ms = history::unpack(c.horizon()).wall;
-            drop(c);
-            if keep == 0 || horizon_ms + keep + keep / 4 >= now_ms() {
-                continue;
-            }
-            match self.history_trim(&name) {
-                Ok(Some(r)) => out.push((name, r)),
-                Ok(None) => {}
-                Err(e) => eprintln!("warning: history of {name}: trim failed: {e}"),
-            }
-        }
-        out
-    }
-
-    /// 列 `himo` の時点 `t` (`history::pack`) より古い entry を捨てる (詰め直し)。 新しい地平は `t` と確定の線の小さい方: 各行の
-    /// 地平の時点の値を土台 (`BASE`) にし、 地平より新しい entry だけを新しい file に写して入れ替える。 地平より前を問うと `TooOld`。
-    ///
-    /// 1. 書き手を止めずに、 前の列の鎖から土台を作り、 繋いだ所までを写して書き出す
-    /// 2. 列の書き手を止めて (`write_guard`)、 残りの末尾を写し、 file の名前を付け替えて列を入れ替える
-    /// 3. 書き手を放した後、 前の列を読む読み手と、 入れ替えの前に始めた書き手 (WAL の無い書き手は止める前に entry を足す) が居なく
-    ///    なるのを待ち、 遅れて足された entry を写す。 その間は新しい列の確定の線を止める。 前の列を捨てる (disk が返る)
-    pub fn history_trim_to(&self, himo: &str, t: u64) -> Result<Option<TrimReport>, String> {
-        let id = self.himo_id(himo).ok_or_else(|| format!("history_trim: unknown himo '{himo}'"))?;
+    /// 列 `himo` の時点 `t` (`history::pack`) より古い履歴を区間ごと捨てる (MariaDB の `DELETE HISTORY … BEFORE SYSTEM_TIME`)。
+    /// いつ・どれだけ捨てるか (何日分・1 行あたり何回) はアプリが決めて呼ぶ。 entry の時刻が全部 min(t, 確定の線) 以下の区間だけを
+    /// 捨てる (区間は既定 2^20 件)。 新しい地平は捨てた entry の時刻の最大 (≤ t): それより前の時点は `TooOld`。 捨てる区間が無ければ
+    /// None。 書き手は止めない。
+    pub fn delete_history_before(&self, himo: &str, t: u64) -> Result<Option<history::DropReport>, String> {
+        let id = self.himo_id(himo).ok_or_else(|| format!("delete_history_before: unknown column '{himo}'"))?;
         if self.is_readonly() {
-            return Err("history_trim: the engine is readonly".into());
+            return Err("delete_history_before: the DB is open readonly".into());
         }
-        let Backing::Segments(set) = &self.backing else {
-            return Err("history_trim: a packed / memory DB has no history".into());
-        };
         let _one = self.hist.trim_lock.lock().unwrap_or_else(|p| p.into_inner());
-        let old = self.hist.pin(id).ok_or_else(|| format!("history_trim: '{himo}' has no history"))?;
-        if old.heads_stale() {
-            return Err("history_trim: heads are not rebuilt".into());
+        // 列は engine の寿命の間生きる (`Histories::owned`)。 掴まない (掴むと自分を待つ)
+        let h = self.hist.get(id).ok_or_else(|| format!("delete_history_before: '{himo}' has no history"))?;
+        if h.heads_stale() {
+            return Err("delete_history_before: heads are not rebuilt".into());
         }
-        let h = t.min(old.settled());
-        if h <= old.horizon() {
-            return Ok(None);
-        }
-        let slot_of = |eid: u32| self.generations().split(eid).0;
-        let mut r = TrimReport { horizon: h, entries_before: old.len(), bytes_before: old.disk_allocated(), ..Default::default() };
-        let io = |e: std::io::Error| format!("history_trim: {e}");
-        let new = HistCol::create_trim(set.dir(), id as u16, h, self.max_entities()).map_err(io)?;
-        let t0 = std::time::Instant::now();
-        let (mut q, bases) = old.trim_bases(&new, h, slot_of).map_err(io)?;
-        r.bases = bases;
-        // 作る間に足された末尾を、 書き手を止めずに追いかける (止めて写す分を小さくする)。 繋いだ所までを写す
-        let chase = std::time::Instant::now();
-        loop {
-            old.catch_up();
-            let upto = old.linked_upto();
-            // 残りが小さくなるまで (書き手が写すより速く書き続ける時は 2 秒で打ち切り、 残りを止めて写す)
-            if upto.saturating_sub(q) < 4096 || chase.elapsed() > std::time::Duration::from_secs(2) {
-                break;
-            }
-            r.chase_rounds += 1;
-            old.trim_copy(&new, q, upto, h, slot_of).map_err(io)?;
-            q = upto;
-            new.catch_up();
-        }
-        new.catch_up();
-        new.write_out(true).map_err(io)?;
-        r.build_ms = t0.elapsed().as_secs_f64() * 1e3;
-        let t1 = std::time::Instant::now();
-        let (prev, parity, l) = {
-            let _w = self.himos[id].write_guard();
-            let l = old.len();
-            r.stall_entries = old.trim_copy(&new, q, l, h, slot_of).map_err(io)?;
-            new.catch_up();
-            new.trim_adopt(&old);
-            new.write_out(false).map_err(io)?;
-            new.trim_install(&old).map_err(io)?;
-            new.trim_hold();
-            let (prev, parity) = self.hist.replace(id, new).ok_or("history_trim: the declaration went away")?;
-            (prev, parity, l)
-        };
-        r.stall_ms = t1.elapsed().as_secs_f64() * 1e3;
-        drop(old);
-        let t2 = std::time::Instant::now();
-        self.hist.wait_readers(id, parity);
-        prev.wait_writers();
-        {
-            let cur = self.hist.pin(id).ok_or("history_trim: the declaration went away")?;
-            let late = prev.trim_copy(&cur, l, prev.len(), h, slot_of);
-            cur.trim_release();
-            late.map_err(io)?;
-            cur.catch_up();
-            cur.write_out(false).map_err(io)?;
-            r.entries_after = cur.len();
-        }
-        self.hist.retire(prev);
-        HistCol::trim_unlink_old(set.dir(), id as u16);
-        if let Some(cur) = self.hist.pin(id) {
-            r.bytes_after = cur.disk_allocated();
-        }
-        r.tail_ms = t2.elapsed().as_secs_f64() * 1e3;
-        self.try_persist_tables();
-        Ok(Some(r))
+        h.drop_before(t, || self.hist.quiesce(id)).map_err(|e| format!("delete_history_before: {e}"))
     }
 }
-
-/// 詰め直し ([`Engine::history_trim_to`]) の報告。
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct TrimReport {
-    /// 新しい地平
-    pub horizon: u64,
-    pub entries_before: u32,
-    pub entries_after: u32,
-    /// 足した土台の数
-    pub bases: u64,
-    /// entry の file の disk の上の大きさ (割り当てた block)
-    pub bytes_before: u64,
-    pub bytes_after: u64,
-    /// 書き手を止めずに作った時間
-    pub build_ms: f64,
-    /// 書き手を止めた時間 (止めるのを待つ間を含む)
-    pub stall_ms: f64,
-    /// 放した後の待ちと遅れた entry の写し
-    pub tail_ms: f64,
-    /// 書き手を止めずに末尾を追いかけた回数
-    pub chase_rounds: u32,
-    /// 書き手を止めて写した entry の数
-    pub stall_entries: u64,
-}
-
+#[allow(dead_code)]
 fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }

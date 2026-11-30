@@ -364,8 +364,6 @@ pub struct SegmentMap {
     /// 1 回だけ。 保持する fd は process 全体で `fd_budget()` (soft limit の半分) まで。
     /// 超えた分は `None` (都度 open)。 それでも EMFILE なら `raise_fd_limit` して 1 回 retry。
     file: Option<File>,
-    /// スピン 案 W の試作: file を別の名前に移した (履歴の列の詰め直し)。 開き直す時はこちら (`path` は開いた時の名前のまま)
-    moved: std::sync::Mutex<Option<PathBuf>>,
 }
 
 unsafe impl Send for SegmentMap {}
@@ -494,23 +492,12 @@ impl SegmentMap {
             defers_alloc,
             touched: OnceLock::new(),
             file,
-            moved: std::sync::Mutex::new(None),
         })
     }
 
     fn reopen(&self) -> io::Result<File> {
         enchudb_oplog::io_point("segment.reopen")?;
-        OpenOptions::new().read(true).write(!self.readonly).open(self.live_path())
-    }
-
-    /// 今の file の名前 (移していなければ開いた時の名前)。
-    fn live_path(&self) -> PathBuf {
-        self.moved.lock().unwrap_or_else(|p| p.into_inner()).clone().unwrap_or_else(|| self.path.clone())
-    }
-
-    /// スピン 案 W の試作: file を `to` に移した (呼び手が rename / link した後)。 以後の開き直しは `to`。
-    pub fn moved_to(&self, to: PathBuf) {
-        *self.moved.lock().unwrap_or_else(|p| p.into_inner()) = Some(to);
+        OpenOptions::new().read(true).write(!self.readonly).open(&self.path)
     }
 
     /// commit を `end` まで伸ばす: **伸びた分 [cur..end) だけ** file-backed で貼る
@@ -793,7 +780,7 @@ impl SegmentMap {
 
     /// ファイルの現在長 (= 物理消費の上限、 apparent)。 observability 用。
     pub fn file_len(&self) -> io::Result<u64> {
-        Ok(std::fs::metadata(self.live_path())?.len())
+        Ok(std::fs::metadata(&self.path)?.len())
     }
 
     /// #167: テスト用。 巨大な値で 「空きが足りない」 を決定的に作る。
@@ -807,7 +794,7 @@ impl SegmentMap {
 
     pub fn free_bytes(&self) -> io::Result<u64> {
         use std::os::unix::io::AsRawFd;
-        let file = OpenOptions::new().read(true).open(self.live_path())?;
+        let file = OpenOptions::new().read(true).open(&self.path)?;
         free_bytes_for_fd(file.as_raw_fd())
     }
 

@@ -55,6 +55,11 @@ impl Rng {
 
 /// 表 t (列 v = 履歴あり、 w = 履歴なし) を作り、 WAL 付きにして v に履歴を宣言する。
 fn create(db: &Path, versions: bool) -> Arc<Engine> {
+    create_sections(db, versions, None)
+}
+
+/// [`create`] の、 履歴の区間の大きさ (entry 2^shift 件) を決める版 (古い区間を捨てる試験)。
+fn create_sections(db: &Path, versions: bool, shift: Option<u32>) -> Arc<Engine> {
     let p = db.to_str().unwrap();
     let mut eng = if versions { Engine::create_with_cell_version(p, 4096).unwrap() } else { Engine::create_with_capacity(p, 4096).unwrap() };
     eng.define_table("t", ROWS).unwrap();
@@ -63,7 +68,10 @@ fn create(db: &Path, versions: bool) -> Arc<Engine> {
     eng.flush().unwrap();
     eng.persist_tables().unwrap();
     let eng = Engine::concurrentize_with_oplog(eng, CAP).unwrap();
-    assert_eq!(eng.declare_history(V), Ok(true));
+    match shift {
+        Some(k) => assert_eq!(eng.declare_history_with_sections(V, k), Ok(true)),
+        None => assert_eq!(eng.declare_history(V), Ok(true)),
+    }
     assert_eq!(eng.declare_history(V), Ok(false));
     eng
 }
@@ -76,6 +84,8 @@ fn reopen(db: &Path) -> Arc<Engine> {
 #[derive(Default, Clone)]
 struct Model {
     horizon: u64,
+    /// 古い区間を捨てた (履歴は模型の並びの後ろの部分。 最初は土台のことがある)
+    trimmed: bool,
     /// identity → 変更の並び
     cards: BTreeMap<EntityId, Vec<(u64, Option<u64>)>>,
     /// 生きている行
@@ -107,7 +117,7 @@ fn record(eng: &Engine, m: &mut Model, e: EntityId, new: Option<u64>) {
     m.last_changed.insert(e, m.cur(e) != new);
     if m.cur(e) == new {
         // 変更でない書き込み: 書き手は足して、 繋ぐ時に落とすので時計は進みうる (戻らない)
-        assert!(clock >= last, "時計が戻った");
+        assert!(clock >= last, "時計が戻った ({clock} < {last}, 地平 {})", m.horizon);
         if clock > last {
             m.rewrites.push((e, clock, new));
         }
@@ -123,11 +133,19 @@ fn check(eng: &Engine, m: &Model, rng: &mut Rng) {
     for (&e, card) in &m.cards {
         let h = eng.history(e, V).unwrap();
         let got: Vec<(u64, Option<u64>)> = h.iter().map(|c| (c.time, c.value)).collect();
-        assert_eq!(got, *card, "identity {e:#x} の変更の一覧");
+        // 古い区間を捨てた後: 残した版は模型の並びの後ろ (最初の版は土台 = 捨てた中の最新のことがある)。 回の数は通しの数のまま
+        let off = card.len().checked_sub(got.len()).unwrap_or_else(|| panic!("identity {e:#x}: 模型より版が多い {h:?} / {card:?}"));
+        assert!(m.trimmed || off == 0, "捨てていないのに版が欠けた (identity {e:#x})");
+        assert_eq!(got, card[off..], "identity {e:#x} の変更の一覧 (捨てた後は後ろの部分)");
         for (i, c) in h.iter().enumerate() {
-            assert_eq!(c.seq, i as u32, "更新の回数");
+            assert_eq!(c.seq, (off + i) as u32, "更新の回数 (identity {e:#x}, {h:?})");
             assert!(!c.observed, "時刻の分からない entry がある (identity {e:#x}): {h:?}");
-            assert_eq!(eng.value_at_seq(e, V, i as u32).unwrap().map(|x| (x.time, x.value)), Some(card[i]), "{i} 回目");
+            assert!(!c.base || i == 0, "土台は最初の版だけ");
+            assert!(!c.base || c.time <= m.horizon, "土台は地平以前");
+            assert_eq!(eng.value_at_seq(e, V, (off + i) as u32).unwrap().map(|x| (x.time, x.value)), Some(card[off + i]), "{i} 回目");
+        }
+        for j in 0..off {
+            assert_eq!(eng.value_at_seq(e, V, j as u32).unwrap(), None, "捨てた回 {j}");
         }
         assert_eq!(eng.value_at_seq(e, V, card.len() as u32).unwrap(), None);
         for &(t, _) in card {
@@ -176,18 +194,6 @@ fn check(eng: &Engine, m: &Model, rng: &mut Rng) {
     }
 }
 
-/// 模型を詰め直す: 地平 `h` より前の変更を、 `h` の時点の値 (あれば) 1 つに畳む。
-fn trim_model(m: &mut Model, h: u64) {
-    m.horizon = h;
-    for card in m.cards.values_mut() {
-        let at = card.iter().rev().find(|x| x.0 <= h).and_then(|x| x.1);
-        card.retain(|x| x.0 > h);
-        if let Some(v) = at {
-            card.insert(0, (h, Some(v)));
-        }
-    }
-}
-
 /// random な操作を `n` 回。 時々閉じて開き直す (`trim` なら時々詰め直す)。
 fn run(seed: u64, n: usize, versions: bool) {
     run_with(seed, n, versions, false)
@@ -196,7 +202,8 @@ fn run(seed: u64, n: usize, versions: bool) {
 fn run_with(seed: u64, n: usize, versions: bool, trim: bool) {
     let s = Scratch::new(&format!("model_{seed}_{versions}_{trim}"));
     let db = s.db();
-    let mut eng = create(&db, versions);
+    // 捨てる試験は区間を 16 件に (1500 回の操作で区間がいくつもできる)
+    let mut eng = create_sections(&db, versions, trim.then_some(4));
     let mut m = Model { horizon: eng.history_clock(V).unwrap(), ..Default::default() };
     let mut rng = Rng(seed | 1);
     let mut reused = 0;
@@ -252,18 +259,18 @@ fn run_with(seed: u64, n: usize, versions: bool, trim: bool) {
             }
             89..=94 => check(&eng, &m, &mut rng),
             95..=97 if trim => {
-                // 詰め直す: 地平を今までの変更の時刻のどれか (か今) に
+                // 古い区間を捨てる: 今までの変更の時刻のどれか (か今) より古い区間
                 let t = if m.times.is_empty() || rng.below(4) == 0 {
                     eng.history_clock(V).unwrap()
                 } else {
                     m.times[rng.below(m.times.len() as u64) as usize]
                 };
-                if let Some(r) = eng.history_trim_to(V, t).unwrap() {
-                    assert!(r.horizon <= t && r.horizon > m.horizon, "新しい地平 {} (t {t}, 前 {})", r.horizon, m.horizon);
-                    trim_model(&mut m, r.horizon);
+                if let Some(r) = eng.delete_history_before(V, t).unwrap() {
+                    assert!(r.horizon <= t && r.horizon >= m.horizon, "新しい地平 {} (t {t}, 前 {})", r.horizon, m.horizon);
+                    assert!(r.sections > 0 && r.entries > 0);
+                    m.horizon = r.horizon;
+                    m.trimmed = true;
                     trims += 1;
-                } else {
-                    assert!(t <= m.horizon, "詰め直さなかった (t {t} > 地平 {})", m.horizon);
                 }
                 check(&eng, &m, &mut rng);
             }
@@ -285,7 +292,13 @@ fn run_with(seed: u64, n: usize, versions: bool, trim: bool) {
     assert!(!trim || trims > 0, "前提: 詰め直した");
     let (n_entries, observed, _, _) = eng.history_stats(V).unwrap();
     assert_eq!(observed, 0);
-    assert_eq!(n_entries as usize, m.cards.values().map(|c| c.len()).sum::<usize>());
+    let total = m.cards.values().map(|c| c.len()).sum::<usize>();
+    if m.trimmed {
+        // 捨てた区間の entry は数えない (土台は entry でない)
+        assert!((n_entries as usize) < total, "{n_entries} / {total}");
+    } else {
+        assert_eq!(n_entries as usize, total);
+    }
 }
 
 /// 残す長さ: 詰め直し (地平より古い変更を地平の時点の値に畳む) を混ぜても模型と合う。 開き直しも混ぜる (地平は `{db}/tables` と
@@ -1156,12 +1169,19 @@ mod power_loss {
     }
 }
 
-/// 書き手 (WAL あり / なし) と読み手が動く間に詰め直す: 終わった後、 各行の最新 = cell、 地平より前は TooOld、 鎖の時刻は地平以上で増え、
-/// 前の file (`.old` / `.trim`) は残らず、 disk が減る。 書き手は詰め直しの間に止まらずに書ける。
+/// `hist/` の file の名前。
+fn hist_files(db: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(db.join("hist")).unwrap().map(|d| d.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    v.sort();
+    v
+}
+
+/// 書き手 (WAL あり / なし) と読み手が動く間に古い区間を捨てる: 書き手は止まらず書け、 読み手の時点の答えは変わらず、 終わった後は
+/// 各行の最新 = cell、 地平より前は TooOld、 地平の時点の答えは捨てる前と同じ、 捨てた区間の file は消え、 disk が減る。
 #[test]
-fn trim_while_writers_and_readers_run() {
+fn drop_while_writers_and_readers_run() {
     for (round, wal) in [(0u64, true), (1, false), (2, true), (3, false)] {
-        let s = Scratch::new(&format!("trimrace{round}"));
+        let s = Scratch::new(&format!("droprace{round}"));
         let p = s.db();
         let mut eng = Engine::create_with_capacity(p.to_str().unwrap(), 65_536).unwrap();
         eng.define_table("t", 30_000).unwrap();
@@ -1170,8 +1190,8 @@ fn trim_while_writers_and_readers_run() {
         eng.persist_tables().unwrap();
         let rows: Vec<EntityId> = (0..20_000).map(|_| eng.entity_in("t").unwrap()).collect();
         let eng = if wal { Engine::concurrentize_with_oplog(eng, CAP).unwrap() } else { Arc::new(eng) };
-        eng.declare_history(V).unwrap();
-        // 前の分: 1 行 10 回ほど
+        eng.declare_history_with_sections(V, 12).unwrap();
+        // 前の分: 1 行 10 回ほど (区間 4096 件 × 約 50)
         let mut r = Rng(round + 17);
         for _ in 0..200_000 {
             let e = rows[r.below(rows.len() as u64) as usize];
@@ -1179,6 +1199,8 @@ fn trim_while_writers_and_readers_run() {
         }
         let mid = eng.history_clock(V).unwrap();
         let before: Vec<Option<u64>> = rows.iter().map(|&e| eng.value_at(e, V, mid).unwrap().value).collect();
+        let deck_before: Vec<BTreeSet<EntityId>> = (0..VALUES).map(|v| eng.pull_at(V, v, mid).unwrap().into_iter().collect()).collect();
+        let files_before = hist_files(&p);
         std::thread::sleep(std::time::Duration::from_millis(3));
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let writes = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -1191,12 +1213,10 @@ fn trim_while_writers_and_readers_run() {
                         let e = rows[r.below(rows.len() as u64) as usize];
                         eng.tie_to(e, V, r.below(VALUES) as u32);
                         writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        std::thread::sleep(std::time::Duration::from_micros(20));
                     }
                 })
             })
             .collect();
-        // 読み手: 詰め直しの前の時点 (地平より後) の答えは変わらない
         let (eng2, rows2, stop2, before2) = (eng.clone(), rows.clone(), stop.clone(), before.clone());
         hs.push(std::thread::spawn(move || {
             let mut r = Rng(round + 5);
@@ -1208,162 +1228,285 @@ fn trim_while_writers_and_readers_run() {
         }));
         std::thread::sleep(std::time::Duration::from_millis(20));
         let w0 = writes.load(std::sync::atomic::Ordering::Relaxed);
-        let rep = eng.history_trim_to(V, mid).unwrap().expect("詰め直した");
+        let rep = eng.delete_history_before(V, mid).unwrap().expect("捨てた");
+        std::thread::sleep(std::time::Duration::from_millis(5));
         let w1 = writes.load(std::sync::atomic::Ordering::Relaxed);
-        assert!(w1 > w0, "詰め直しの間に書けなかった");
-        assert_eq!(rep.horizon, mid);
+        assert!(w1 > w0, "捨てる間に書けなかった");
+        assert!(rep.horizon <= mid && rep.sections > 10, "{rep:?}");
         std::thread::sleep(std::time::Duration::from_millis(20));
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         hs.into_iter().for_each(|h| h.join().unwrap());
-        assert!(rep.entries_after < rep.entries_before, "{rep:?}");
-        assert!(rep.bytes_after < rep.bytes_before, "{rep:?}");
+        assert!(rep.bytes_freed > 0, "{rep:?}");
+        let hz = rep.horizon;
         for (i, &e) in rows.iter().enumerate() {
             let h = eng.history(e, V).unwrap();
             assert_eq!(h.last().and_then(|c| c.value), eng.get(e, V), "row {e:#x}: 最新と cell ({h:?})");
-            assert!(h.iter().all(|c| c.time >= mid), "row {e:#x}: 地平より前の entry");
             for w in h.windows(2) {
                 assert!(w[0].time < w[1].time, "row {e:#x}: 時刻の順 {h:?}");
+                assert_eq!(w[0].seq + 1, w[1].seq, "row {e:#x}: 回の数 {h:?}");
             }
-            assert!(matches!(eng.value_at(e, V, mid - 1), Err(HistError::TooOld { .. })));
-            assert_eq!(eng.value_at(e, V, mid).unwrap().value, before[i], "row {e:#x}: 地平の時点の値");
+            assert!(h.iter().skip(1).all(|c| !c.base));
+            assert!(matches!(eng.value_at(e, V, hz - 1), Err(HistError::TooOld { .. })));
+            assert_eq!(eng.value_at(e, V, mid).unwrap().value, before[i], "row {e:#x}: 時点 mid の値");
         }
-        let left: Vec<String> = std::fs::read_dir(p.join("hist"))
-            .unwrap()
-            .map(|d| d.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|n| n.contains(".old") || n.contains(".trim"))
-            .collect();
-        assert!(left.is_empty(), "残った file: {left:?}");
+        // 時点 mid のデッキも捨てる前と同じ (土台から作り直す)
+        for v in 0..VALUES {
+            let got: BTreeSet<EntityId> = eng.pull_at(V, v, mid).unwrap().into_iter().collect();
+            assert_eq!(got, deck_before[v as usize], "時点 mid に v = {v} だった行");
+        }
+        let after = hist_files(&p);
+        assert!(after.iter().any(|n| n.ends_with(".base")), "土台の file が無い: {after:?}");
+        let secs_before = files_before.iter().filter(|n| n.ends_with(".sec")).count();
+        let secs_after_old: Vec<&String> = after.iter().filter(|n| n.ends_with(".sec") && files_before.contains(n)).collect();
+        assert_eq!(secs_after_old.len(), secs_before - rep.sections as usize, "捨てた区間の file が残った: {after:?}");
+        // 開き直しても同じ
+        if wal {
+            drop(eng);
+            let eng = reopen(&p);
+            for (i, &e) in rows.iter().enumerate().step_by(97) {
+                assert_eq!(eng.value_at(e, V, mid).unwrap().value, before[i]);
+                assert!(matches!(eng.value_at(e, V, hz - 1), Err(HistError::TooOld { .. })));
+            }
+        }
     }
 }
 
-/// 残す長さは `{db}/tables` (`HIK1`) に残り、 開き直した後の `history_trim` が使う。 残す長さを決めない DB の `tables` に HIK1 は無い。
+/// 古い区間を捨てた後に閉じずに落ちる (WAL 付き): 開き直すと、 WAL の再生は地平以前の書き込みを足さず (土台か残した区間に入っている)、
+/// 地平より後の書き込みは残り、 各行の最新 = cell、 地平の時点の答えは捨てる前と同じ。
 #[test]
-fn keep_length_survives_reopen() {
-    let s = Scratch::new("keep");
-    let db = s.db();
-    let eng = create(&db, false);
-    let e = eng.entity_in("t").unwrap();
-    eng.tie_to(e, V, 1u32);
-    let tables = || std::fs::read(db.join("tables")).unwrap();
-    let has = |b: &[u8], m: &[u8]| b.windows(4).any(|w| w == m);
-    assert!(has(&tables(), b"HIS1") && !has(&tables(), b"HIK1"));
-    assert_eq!(eng.history_trim(V), Ok(None), "残す長さが無いのに詰め直した");
-    eng.history_set_keep(V, 1).unwrap();
-    assert!(has(&tables(), b"HIK1"));
-    std::thread::sleep(std::time::Duration::from_millis(5));
-    eng.tie_to(e, V, 2u32);
-    let t2 = eng.history_clock(V).unwrap();
-    drop(eng);
-    let eng = reopen(&db);
-    std::thread::sleep(std::time::Duration::from_millis(5));
-    let r = eng.history_trim(V).unwrap().expect("残す長さで詰め直す");
-    // 地平は 今 − 残す長さ と確定の線 (= 最後の変更) の小さい方
-    assert!(r.horizon >= t2, "地平 {} は最後の変更 {t2} 以後", r.horizon);
-    let h = eng.history(e, V).unwrap();
-    assert_eq!(h.len(), 1, "{h:?}");
-    assert!(h[0].base && h[0].value == Some(2));
-    assert!(matches!(eng.value_at(e, V, r.horizon - 1), Err(HistError::TooOld { .. })));
-    drop(eng);
-    let eng = reopen(&db);
-    assert_eq!(eng.history(e, V).unwrap().len(), 1);
-    assert_eq!(eng.value_at(e, V, r.horizon).unwrap().value, Some(2));
-    assert!(eng.history_maintain().is_empty() || eng.history(e, V).unwrap().len() == 1);
-}
-
-/// 詰め直した後に閉じずに落ちる (WAL 付き): 開き直すと、 WAL の再生は地平以前の書き込みを足さず (土台に入っている)、 地平より後の書き込みは
-/// 残り、 各行の最新 = cell、 前の file は残らない。
-#[test]
-fn trim_then_crash_replays_only_after_the_horizon() {
-    if let Ok(dir) = std::env::var("SPINW_TRIMCRASH_CHILD") {
+fn drop_then_crash_replays_only_after_the_horizon() {
+    if let Ok(dir) = std::env::var("SPINW_DROPCRASH_CHILD") {
         let eng = reopen(Path::new(&dir));
         let rows: Vec<EntityId> = (0..ROWS).map(|_| eng.entity_in("t").unwrap()).collect();
-        for k in 0..6u32 {
+        for k in 0..12u32 {
             for &e in &rows {
                 eng.tie_to(e, V, k % VALUES as u32);
             }
         }
         let mid = eng.history_clock(V).unwrap();
+        let want: Vec<String> = rows.iter().map(|&e| format!("{}:{}", e, eng.value_at(e, V, mid).unwrap().value.unwrap())).collect();
         for k in 1..4u32 {
             for &e in &rows {
                 eng.tie_to(e, V, k);
             }
         }
-        let r = eng.history_trim_to(V, mid).unwrap().unwrap();
+        let r = eng.delete_history_before(V, mid).unwrap().unwrap();
         for &e in &rows[..4] {
             eng.tie_to(e, V, 4u32);
         }
-        std::fs::write(Path::new(&dir).join("horizon.txt"), format!("{} {}", r.horizon, rows.iter().map(|e| e.to_string()).collect::<Vec<_>>().join(","))).unwrap();
+        std::fs::write(Path::new(&dir).join("want.txt"), format!("{} {mid} {}", r.horizon, want.join(","))).unwrap();
         std::process::abort();
     }
-    let s = Scratch::new("trimcrash");
+    let s = Scratch::new("dropcrash");
     let p = s.db();
-    drop(create(&p, false));
+    drop(create_sections(&p, false, Some(4)));
     let st = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "trim_then_crash_replays_only_after_the_horizon", "--nocapture", "--test-threads", "1"])
-        .env("SPINW_TRIMCRASH_CHILD", p.to_str().unwrap())
+        .args(["--exact", "drop_then_crash_replays_only_after_the_horizon", "--nocapture", "--test-threads", "1"])
+        .env("SPINW_DROPCRASH_CHILD", p.to_str().unwrap())
         .status()
         .unwrap();
     assert!(!st.success(), "前提: 子が落ちた");
-    let txt = std::fs::read_to_string(p.join("horizon.txt")).unwrap();
-    let (hz, rows) = txt.split_once(' ').unwrap();
-    let hz: u64 = hz.parse().unwrap();
-    let rows: Vec<EntityId> = rows.split(',').map(|x| x.parse().unwrap()).collect();
-    let eng = reopen(&p);
-    for (i, &e) in rows.iter().enumerate() {
-        let h = eng.history(e, V).unwrap();
-        assert!(h.iter().all(|c| c.time >= hz), "row {e:#x}: 地平より前の entry ({h:?})");
-        assert!(h[0].base, "row {e:#x}: 最初は土台 ({h:?})");
-        let want = if i < 4 { 4 } else { 3 };
-        assert_eq!(eng.get(e, V), Some(want));
-        assert_eq!(h.last().unwrap().value, Some(want), "row {e:#x}: {h:?}");
-        let vals: Vec<Option<u64>> = h.iter().filter(|c| !c.base).map(|c| c.value).collect();
-        let expect: Vec<Option<u64>> = if i < 4 { vec![Some(1), Some(2), Some(3), Some(4)] } else { vec![Some(1), Some(2), Some(3)] };
-        assert_eq!(vals, expect, "row {e:#x}: 地平の後の変更 ({h:?})");
-        assert!(matches!(eng.value_at(e, V, hz - 1), Err(HistError::TooOld { .. })));
-    }
-    let left: Vec<String> = std::fs::read_dir(p.join("hist"))
+    let txt = std::fs::read_to_string(p.join("want.txt")).unwrap();
+    let mut it = txt.split(' ');
+    let hz: u64 = it.next().unwrap().parse().unwrap();
+    let mid: u64 = it.next().unwrap().parse().unwrap();
+    let want: Vec<(EntityId, u64)> = it
+        .next()
         .unwrap()
-        .map(|d| d.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|n| n.contains(".old") || n.contains(".trim"))
+        .split(',')
+        .map(|x| {
+            let (a, b) = x.split_once(':').unwrap();
+            (a.parse().unwrap(), b.parse().unwrap())
+        })
         .collect();
-    assert!(left.is_empty(), "残った file: {left:?}");
+    let eng = reopen(&p);
+    assert_eq!(eng.history_heads_loaded(V), Ok(false), "前提: 落ちた後");
+    for (i, &(e, at_mid)) in want.iter().enumerate() {
+        let h = eng.history(e, V).unwrap();
+        let w = if i < 4 { 4 } else { 3 };
+        assert_eq!(eng.get(e, V), Some(w));
+        assert_eq!(h.last().unwrap().value, Some(w), "row {e:#x}: {h:?}");
+        for x in h.windows(2) {
+            assert!(x[0].time < x[1].time && x[0].seq + 1 == x[1].seq, "row {e:#x}: {h:?}");
+            assert_ne!(x[0].value, x[1].value, "row {e:#x}: 重複 {h:?}");
+        }
+        assert!(h.iter().all(|c| !c.observed), "row {e:#x}: 遅くとも の entry {h:?}");
+        let tail: Vec<Option<u64>> = h.iter().rev().take(if i < 4 { 4 } else { 3 }).rev().map(|c| c.value).collect();
+        let expect: Vec<Option<u64>> = if i < 4 { vec![Some(1), Some(2), Some(3), Some(4)] } else { vec![Some(1), Some(2), Some(3)] };
+        assert_eq!(tail, expect, "row {e:#x}: 地平の後の変更 ({h:?})");
+        assert!(matches!(eng.value_at(e, V, hz - 1), Err(HistError::TooOld { .. })));
+        assert_eq!(eng.value_at(e, V, mid).unwrap().value, Some(at_mid), "row {e:#x}: 時点 mid");
+    }
 }
 
-/// 詰め直しの地平は確定の線より先に出ない: 先の時刻を渡しても地平は今まで。 今の時点の読みは答え、 後の書き込みは地平より後に並ぶ。
+/// 古い区間を捨てる途中で落ちる (crashsim の口): 1 = 土台の一時の file を書いた後・付け替えの前 (前のまま)、 2 = 付け替えの後・区間を
+/// 消す前、 3 = 区間を 1 つ消した後 (どちらも捨てた後の形: 開く時に境より前の区間の file を消す)。 どの像でも、 答えられる時点の答えは
+/// 捨てる前と同じ。
 #[test]
-fn trim_to_the_future_stops_at_the_settled_line() {
-    let s = Scratch::new("trimfuture");
+#[cfg(feature = "crashsim")]
+fn crash_in_the_middle_of_dropping() {
+    if let Ok(dir) = std::env::var("SPINW_DROPMID_CHILD") {
+        let at: u8 = std::env::var("SPINW_DROPMID_AT").unwrap().parse().unwrap();
+        let eng = reopen(Path::new(&dir));
+        let rows: Vec<EntityId> = (0..ROWS).map(|_| eng.entity_in("t").unwrap()).collect();
+        let mut times = Vec::new();
+        for k in 0..20u32 {
+            for &e in &rows {
+                eng.tie_to(e, V, (k * 7 + e as u32) % VALUES as u32);
+            }
+            times.push(eng.history_clock(V).unwrap());
+        }
+        // 答えを控える (どの時点も)
+        let mut lines = Vec::new();
+        for &t in &times {
+            for &e in &rows {
+                lines.push(format!("{e} {t} {}", eng.value_at(e, V, t).unwrap().value.map_or(-1, |v| v as i64)));
+            }
+        }
+        std::fs::write(Path::new(&dir).join("answers.txt"), lines.join("\n")).unwrap();
+        // 書き出してから落とす (WAL の再生に頼らない像も作る)
+        eng.history_test_abort_drop_at(V, at).unwrap();
+        let _ = eng.delete_history_before(V, times[12]);
+        unreachable!("落ちなかった");
+    }
+    for at in [1u8, 2, 3] {
+        let s = Scratch::new(&format!("dropmid{at}"));
+        let p = s.db();
+        drop(create_sections(&p, false, Some(4)));
+        let st = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "crash_in_the_middle_of_dropping", "--nocapture", "--test-threads", "1"])
+            .env("SPINW_DROPMID_CHILD", p.to_str().unwrap())
+            .env("SPINW_DROPMID_AT", at.to_string())
+            .status()
+            .unwrap();
+        assert!(!st.success(), "前提: 子が落ちた ({at})");
+        let files = hist_files(&p);
+        let eng = reopen(&p);
+        let (_, boundary) = eng.history_sections(V).unwrap();
+        let hz = eng.history_horizon(V).unwrap();
+        if at == 1 {
+            assert_eq!(boundary, 0, "付け替えの前に落ちたのに捨てた ({files:?})");
+        } else {
+            assert!(boundary > 0, "付け替えの後に落ちたのに捨てていない ({files:?})");
+        }
+        let left = hist_files(&p);
+        assert!(!left.iter().any(|n| n.ends_with(".tmp")), "一時の file が残った: {left:?}");
+        let n_sec_below = left
+            .iter()
+            .filter_map(|n| n.strip_prefix(&format!("{:04}.", eng.himo_id(V).unwrap()))?.strip_suffix(".sec")?.parse::<u32>().ok())
+            .filter(|&k| (k << 4) < boundary)
+            .count();
+        assert_eq!(n_sec_below, 0, "境より前の区間の file が残った: {left:?}");
+        let answers = std::fs::read_to_string(p.join("answers.txt")).unwrap();
+        let mut checked = 0;
+        for line in answers.lines() {
+            let mut it = line.split(' ');
+            let e: EntityId = it.next().unwrap().parse().unwrap();
+            let t: u64 = it.next().unwrap().parse().unwrap();
+            let v: i64 = it.next().unwrap().parse().unwrap();
+            match eng.value_at(e, V, t) {
+                Ok(a) => {
+                    assert_eq!(a.value.map_or(-1, |x| x as i64), v, "({at}) row {e:#x} 時点 {t}");
+                    checked += 1;
+                }
+                Err(HistError::TooOld { .. }) => assert!(t < hz, "({at}) 地平 {hz} 以後の {t} が TooOld"),
+                Err(x) => panic!("{x:?}"),
+            }
+        }
+        assert!(checked > 0);
+        // 最新 = cell
+        for line in answers.lines().take(ROWS as usize) {
+            let e: EntityId = line.split(' ').next().unwrap().parse().unwrap();
+            assert_eq!(eng.history(e, V).unwrap().last().and_then(|c| c.value), eng.get(e, V));
+        }
+    }
+}
+
+/// 捨てる地平は確定の線より先に出ない: 先の時刻を渡しても、 確定の線より後の entry を含む区間は捨てない。 今の時点の読みは答え、 後の
+/// 書き込みは地平より後に並ぶ。
+#[test]
+fn drop_to_the_future_stops_at_the_settled_line() {
+    let s = Scratch::new("dropfuture");
     let db = s.db();
-    let eng = create(&db, false);
+    let eng = create_sections(&db, false, Some(4));
     let e = eng.entity_in("t").unwrap();
-    eng.tie_to(e, V, 1u32);
-    eng.tie_to(e, V, 2u32);
+    for k in 0..40u32 {
+        eng.tie_to(e, V, k % 3);
+    }
     let now = eng.history_clock(V).unwrap();
-    let r = eng.history_trim_to(V, u64::MAX >> 2).unwrap().expect("trimmed");
-    assert_eq!(r.horizon, now, "地平が確定の線を越えた");
-    assert_eq!(eng.value_at(e, V, now).unwrap().value, Some(2));
-    eng.tie_to(e, V, 3u32);
+    let r = eng.delete_history_before(V, u64::MAX >> 2).unwrap().expect("捨てた");
+    assert!(r.horizon <= now, "地平が確定の線を越えた");
+    assert_eq!(eng.value_at(e, V, now).unwrap().value, Some(39 % 3));
+    eng.tie_to(e, V, 7u32);
     let h = eng.history(e, V).unwrap();
-    let vals: Vec<(Option<u64>, bool, bool)> = h.iter().map(|c| (c.value, c.base, c.observed)).collect();
-    assert_eq!(vals, vec![(Some(2), true, false), (Some(3), false, false)], "{h:?}");
-    assert_eq!(eng.value_at(e, V, eng.history_clock(V).unwrap()).unwrap().value, Some(3));
+    assert_eq!(h.last().map(|c| (c.value, c.observed)), Some((Some(7), false)), "{h:?}");
+    assert!(h.last().unwrap().time > r.horizon);
+    assert_eq!(eng.value_at(e, V, eng.history_clock(V).unwrap()).unwrap().value, Some(7));
 }
 
-/// 詰め直しは地平より後の 「行を消した」 印を写す: 消した版は詰め直しの後も `deleted`。
+/// 捨てた後も 「行を消した」 版は残る (地平より後)。 消した行の土台 (捨てた中の最新が値なし) は持たない: 地平の後の時点は値なし。
 #[test]
-fn trim_keeps_the_delete_mark() {
-    let s = Scratch::new("trimdel");
+fn drop_keeps_the_delete_mark() {
+    let s = Scratch::new("dropdel");
     let db = s.db();
-    let eng = create(&db, false);
+    let eng = create_sections(&db, false, Some(4));
     let a = eng.entity_in("t").unwrap();
+    let b = eng.entity_in("t").unwrap();
+    for k in 0..40u32 {
+        eng.tie_to(b, V, k % 3);
+    }
     eng.tie_to(a, V, 1u32);
-    let mid = eng.history_clock(V).unwrap();
-    eng.tie_to(a, V, 2u32);
     eng.try_delete(a).unwrap();
-    eng.history_trim_to(V, mid).unwrap().expect("trimmed");
-    let h = eng.history(a, V).unwrap();
-    let got: Vec<(Option<u64>, bool, bool)> = h.iter().map(|c| (c.value, c.base, c.deleted)).collect();
-    assert_eq!(got, vec![(Some(1), true, false), (Some(2), false, false), (None, false, true)], "{h:?}");
+    for k in 0..40u32 {
+        eng.tie_to(b, V, k % 3 + 3);
+    }
+    let mid = eng.history_clock(V).unwrap();
+    eng.tie_to(b, V, 9u32);
+    let c = eng.entity_in("t").unwrap();
+    eng.tie_to(c, V, 2u32);
+    eng.try_delete(c).unwrap();
+    eng.delete_history_before(V, mid).unwrap().expect("捨てた");
+    // a は全部捨てた区間: 値なしの土台は持たない
+    assert!(eng.history(a, V).unwrap().is_empty());
+    assert_eq!(eng.value_at(a, V, mid).unwrap().value, None);
+    // c は残した区間で消した
+    let h = eng.history(c, V).unwrap();
+    let got: Vec<(Option<u64>, bool)> = h.iter().map(|x| (x.value, x.deleted)).collect();
+    assert_eq!(got, vec![(Some(2), false), (None, true)], "{h:?}");
+}
+
+/// 捨てた後の file: 区間 (`.sec`) は境より後だけ、 土台 (`.base`) が 1 つ、 `{db}/tables` は宣言 (HIS1) だけ (残す長さ HIK1 は無い)。
+/// 開き直しても境・地平・土台は同じ。
+#[test]
+fn drop_survives_reopen() {
+    let s = Scratch::new("dropreopen");
+    let db = s.db();
+    let eng = create_sections(&db, false, Some(4));
+    let rows: Vec<EntityId> = (0..ROWS).map(|_| eng.entity_in("t").unwrap()).collect();
+    for k in 0..10u32 {
+        for &e in &rows {
+            eng.tie_to(e, V, k % VALUES as u32);
+        }
+    }
+    let mid = eng.history_clock(V).unwrap();
+    for &e in &rows {
+        eng.tie_to(e, V, 4u32);
+    }
+    let r = eng.delete_history_before(V, mid).unwrap().expect("捨てた");
+    let (_, b0) = eng.history_sections(V).unwrap();
+    type Hist = Vec<Vec<(u64, Option<u64>, u32, bool)>>;
+    let h0: Hist =
+        rows.iter().map(|&e| eng.history(e, V).unwrap().iter().map(|c| (c.time, c.value, c.seq, c.base)).collect()).collect();
+    drop(eng);
+    let tables = std::fs::read(db.join("tables")).unwrap();
+    assert!(tables.windows(4).any(|w| w == b"HIS1") && !tables.windows(4).any(|w| w == b"HIK1"));
+    let eng = reopen(&db);
+    assert_eq!(eng.history_sections(V).unwrap().1, b0);
+    assert_eq!(eng.history_horizon(V).unwrap(), r.horizon);
+    let h1: Hist =
+        rows.iter().map(|&e| eng.history(e, V).unwrap().iter().map(|c| (c.time, c.value, c.seq, c.base)).collect()).collect();
+    assert_eq!(h0, h1);
+    assert!(h1.iter().all(|h| h[0].3), "最初の版は土台");
 }
 
 /// 落ちた後の繋ぎ直しは値の変わらない entry (書き直し) を外す (`VOID`): 数えた entry の数は変更の数。
@@ -1400,3 +1543,4 @@ fn crash_relink_voids_rewrites() {
     assert_eq!(eng.pull_at(V, 3, t).unwrap(), vec![a]);
     assert!(eng.pull_at(V, 1, t).unwrap().is_empty());
 }
+

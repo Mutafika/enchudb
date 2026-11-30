@@ -1,13 +1,14 @@
-//! スピン 案 W の残す長さ (詰め直し) の測り: 古い entry を捨てた後の disk、 捨てる間の書き手の止まり、 地平より前の答え (TooOld)。
+//! スピン 案 W の古い履歴を捨てる (`delete_history_before`、 区間ごと) の測り: 捨てた後の disk、 捨てる間の書き手の止まり、 捨てる時に
+//! disk へ書いた量、 地平より前の答え (TooOld)、 時点 t の 1 行 / デッキが捨てる前と同じか。
 //!
-//! `spin_w_trim <dir> [rows] [changes] [--walless] [--fast-writer]`。 既定は行 100 万、 1 行あたり 10 回の変更 (entry 約 1100 万)。
-//! 詰め直しの間の書き手は既定で 1 回ごとに 50 µs 休む (約 2 万回/秒。 `--fast-writer` で休まない = 書き手が写すより速く書く時)。
+//! `spin_w_trim <dir> [rows] [changes] [--walless] [--fast-writer] [--shift N]`。 既定は行 100 万、 1 行あたり 10 回の変更 (entry 約
+//! 1100 万)、 区間 2^20 件。 捨てる間の書き手は既定で 1 回ごとに 50 µs 休む (`--fast-writer` で休まない = 全速)。
 //!
 //! 1. 行ごとに `changes` 回書き (回ごとに時計を控える)、 静めてから disk (entry の file の割り当てた block) と時点 t の 1 行の読みを測る
 //! 2. 書き手 1 本 + 読み手 1 本を動かしたまま、 半分 (回 changes/2 の時点) より前を捨てる。 書き手の 1 回の時間の最大・1 ms を越えた
 //!    回数・書けた数 (前 1 秒 / 詰め直しの間 / 後 1 秒)、 読み手の 1 回の最大
 //! 3. 捨てた後の disk、 地平より前は TooOld か、 地平の時点の答えが捨てる前と同じか、 時点 t の 1 行の読み
-//! 4. 続けて 1/10 ずつ 3 回捨てる (残す長さで定期に捨てる時の 1 回の値段)
+//! 4. 続けて 1/10 ずつ 3 回捨てる (アプリが定期に捨てる時の 1 回の値段)
 use enchudb_engine::history::HistError;
 use enchudb_engine::{Engine, ValueType};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
@@ -60,6 +61,14 @@ fn read_ns(eng: &Engine, rows: &[u64], t: u64, n: usize) -> f64 {
     v[v.len() / 2]
 }
 
+/// process が disk に書いた byte (Linux の /proc。 無い OS では 0)。
+fn io_written() -> u64 {
+    std::fs::read_to_string("/proc/self/io")
+        .ok()
+        .and_then(|s| s.lines().find(|l| l.starts_with("write_bytes:")).and_then(|l| l.split_whitespace().nth(1)?.parse().ok()))
+        .unwrap_or(0)
+}
+
 /// 段ごとの書き手の数: (書けた数, 1 回の最大 ns, 1 ms を越えた回数)。
 #[derive(Default)]
 struct Phase {
@@ -72,7 +81,13 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let walless = args.iter().any(|a| a == "--walless");
     let fast = args.iter().any(|a| a == "--fast-writer");
-    let pos: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
+    let shift: u32 = args.iter().position(|a| a == "--shift").and_then(|i| args.get(i + 1)?.parse().ok()).unwrap_or(20);
+    let pos: Vec<&String> = args
+        .iter()
+        .enumerate()
+        .filter(|(i, a)| !a.starts_with("--") && (*i == 0 || args[i - 1] != "--shift"))
+        .map(|(_, a)| a)
+        .collect();
     let dir = std::path::PathBuf::from(pos.first().map(|s| s.as_str()).unwrap_or("/tmp/spin_w_trim"));
     let rows_n: u32 = pos.get(1).and_then(|s| s.parse().ok()).unwrap_or(1_000_000);
     let changes: usize = pos.get(2).and_then(|s| s.parse().ok()).unwrap_or(10);
@@ -88,8 +103,8 @@ fn main() {
     for (i, &e) in rows.iter().enumerate() {
         eng.tie_to_by_id(e, hid, (i % 1000) as u32);
     }
-    eng.declare_history("t.h").unwrap();
-    println!("# spin_w_trim rows={rows_n} changes={changes} wal={} fast_writer={fast}", !walless);
+    eng.declare_history_with_sections("t.h", shift).unwrap();
+    println!("# spin_w_trim rows={rows_n} changes={changes} wal={} fast_writer={fast} section=2^{shift}", !walless);
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let mut marks = Vec::new();
     let a = Instant::now();
@@ -120,6 +135,20 @@ fn main() {
     let h_mark = marks[changes / 2 - 1];
     let sample: Vec<u64> = (0..100_000).map(|i| rows[(i * 7919) % rows.len()]).collect();
     let want: Vec<Option<u64>> = sample.iter().map(|&e| eng.value_at(e, "t.h", h_mark).unwrap().value).collect();
+    let want_late: Vec<Option<u64>> = sample.iter().map(|&e| eng.value_at(e, "t.h", t_late).unwrap().value).collect();
+    let mut decks_before: Vec<Vec<u64>> = [7u64, 500, 999]
+        .iter()
+        .map(|&v| {
+            let mut d = eng.pull_at("t.h", v, h_mark).unwrap();
+            d.sort_unstable();
+            d
+        })
+        .collect();
+    decks_before.extend([7u64, 500].iter().map(|&v| {
+        let mut d = eng.pull_at("t.h", v, t_late).unwrap();
+        d.sort_unstable();
+        d
+    }));
 
     // 書き手 1 本 + 読み手 1 本を動かしたまま捨てる
     let phases: Arc<[Phase; 3]> = Arc::new(Default::default());
@@ -162,7 +191,9 @@ fn main() {
     std::thread::sleep(Duration::from_secs(1));
     phase.store(1, Ordering::Relaxed);
     let a = Instant::now();
-    let rep = eng.history_trim_to("t.h", h_mark).unwrap().expect("trimmed");
+    let io0 = io_written();
+    let rep = eng.delete_history_before("t.h", h_mark).unwrap().expect("dropped");
+    let io1 = io_written();
     let trim_s = a.elapsed().as_secs_f64();
     phase.store(2, Ordering::Relaxed);
     std::thread::sleep(Duration::from_secs(1));
@@ -170,16 +201,16 @@ fn main() {
     w.join().unwrap();
     rd.join().unwrap();
     println!(
-        "trim to round {}: {trim_s:.2} s (build {:.0} ms + chase {} rounds, writers stopped {:.1} ms for {} entries, after {:.1} ms), bases {}, entries {} -> {}",
+        "drop before round {}: {trim_s:.3} s (scan {:.0} ms, wait readers {:.2} ms), {} sections / {} entries dropped, bases {}, freed {}, base file {}, process wrote {} during the call (writer included)",
         changes / 2,
-        rep.build_ms,
-        rep.chase_rounds,
-        rep.stall_ms,
-        rep.stall_entries,
-        rep.tail_ms,
+        rep.scan_ms,
+        rep.wait_ms,
+        rep.sections,
+        rep.entries,
         rep.bases,
-        rep.entries_before,
-        rep.entries_after
+        mb(rep.bytes_freed),
+        mb(rep.bytes_written),
+        mb(io1 - io0)
     );
     for (i, name) in ["before (1 s)", "during trim", "after (1 s)"].iter().enumerate() {
         let p = &phases[i];
@@ -198,7 +229,28 @@ fn main() {
     println!("after: entries {n1}, entry file {} (len), hist/ {} allocated {names1:?} ({:.0}% of before)", mb(seg1), mb(du1), du1 as f64 * 100.0 / du0 as f64);
     let too_old = sample.iter().filter(|&&e| matches!(eng.value_at(e, "t.h", marks[0]), Err(HistError::TooOld { .. }))).count();
     let same = sample.iter().zip(&want).filter(|(e, w)| eng.value_at(**e, "t.h", h_mark).unwrap().value == **w).count();
-    println!("after: value_at before the horizon -> TooOld {too_old}/{}; at the horizon same as before {same}/{}", sample.len(), sample.len());
+    let same_late = sample.iter().zip(&want_late).filter(|(e, w)| eng.value_at(**e, "t.h", t_late).unwrap().value == **w).count();
+    println!(
+        "after: value_at before the horizon (round 1) -> TooOld {too_old}/{n}; at the cut (round {}) same {same}/{n}; at round {} same {same_late}/{n}",
+        changes / 2,
+        changes * 3 / 4,
+        n = sample.len()
+    );
+    let decks_after: Vec<Vec<u64>> = [(7u64, h_mark), (500, h_mark), (999, h_mark), (7, t_late), (500, t_late)]
+        .iter()
+        .map(|&(v, t)| {
+            let mut d = eng.pull_at("t.h", v, t).unwrap();
+            d.sort_unstable();
+            d
+        })
+        .collect();
+    println!(
+        "after: decks (value 7/500/999 at the cut, 7/500 at round {}) same as before: {:?} (rows {:?})",
+        changes * 3 / 4,
+        decks_before.iter().zip(&decks_after).map(|(a, b)| a == b).collect::<Vec<_>>(),
+        decks_after.iter().map(|d| d.len()).collect::<Vec<_>>()
+    );
+    println!("after: horizon at {:.0}% of the cut point's distance (dropped whole sections)", 100.0 * (rep.horizon - marks[0]) as f64 / (h_mark - marks[0]).max(1) as f64);
     let r1 = read_ns(&eng, &rows, t_late, 200_000);
     println!("after: value_at (t = round {}) {r1:.0} ns (before {r0:.0} ns)", changes * 3 / 4);
     std::thread::sleep(Duration::from_secs(5));
@@ -216,19 +268,25 @@ fn main() {
     for k in [6usize, 7, 8] {
         let m = marks[changes * k / 10 - 1];
         let a = Instant::now();
-        let rep = eng.history_trim_to("t.h", m).unwrap().expect("trimmed");
+        let io0 = io_written();
+        let rep = eng.delete_history_before("t.h", m).unwrap();
+        let io1 = io_written();
         std::thread::sleep(Duration::from_millis(200));
         let (du2, _) = du(&dir);
-        println!(
-            "trim to round {}: {:.2} s (build {:.0} ms, writers stopped {:.1} ms), entries {} -> {}, hist/ {}",
-            changes * k / 10,
-            a.elapsed().as_secs_f64(),
-            rep.build_ms,
-            rep.stall_ms,
-            rep.entries_before,
-            rep.entries_after,
-            mb(du2)
-        );
+        match rep {
+            Some(rep) => println!(
+                "drop before round {}: {:.3} s (scan {:.0} ms), {} sections / {} entries, base file {}, process wrote {}, hist/ {}",
+                changes * k / 10,
+                a.elapsed().as_secs_f64(),
+                rep.scan_ms,
+                rep.sections,
+                rep.entries,
+                mb(rep.bytes_written),
+                mb(io1 - io0),
+                mb(du2)
+            ),
+            None => println!("drop before round {}: no whole section older", changes * k / 10),
+        }
     }
     drop(eng);
     let _ = std::fs::remove_dir_all(&dir);

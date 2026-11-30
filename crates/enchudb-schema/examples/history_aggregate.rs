@@ -84,10 +84,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         other => println!("amount: {other:?}"),
     }
 
-    // Retention: keep 1 h of history; trim_history drops older versions (nothing yet here).
-    orders.keep_history("status", 3_600_000)?;
-    drop(orders); // Table borrows `db`; release it before calling Database methods
-    println!("trimmed columns: {:?}", db.trim_history());
+    // Retention is the app's call (like MariaDB's DELETE HISTORY ... BEFORE SYSTEM_TIME): e.g. once a day,
+    // drop versions older than 30 days. History is dropped in whole segments, so nothing goes yet here.
+    let month_ago = now_ms().saturating_sub(30 * 24 * 3_600_000);
+    println!("columns trimmed: {}", orders.delete_history_before(month_ago)?);
+    drop(orders);
 
     drop(db);
     std::fs::remove_dir_all(&dir)?;

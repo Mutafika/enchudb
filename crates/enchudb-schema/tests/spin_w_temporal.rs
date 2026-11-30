@@ -100,29 +100,41 @@ fn as_of_between_and_all() {
     let _ = std::fs::remove_dir_all(&path);
 }
 
-/// 残す長さ: 古い版を捨てた後、 捨てた時点は BeforeHorizon、 残した時点の答えは前と同じ。 版の最初は 「始まりが履歴の始まり」。
+/// `DELETE HISTORY … BEFORE SYSTEM_TIME`: 古い版を区間ごと捨てた後、 始まりより前は BeforeHorizon、 始まり以後の答えは前と同じ。 各行の
+/// 最初の版は `from_horizon` (本当の時刻のまま)。
 #[test]
-fn keep_history_and_trim() {
-    let path = tmp("keep");
+fn delete_history_before() {
+    let path = tmp("delete");
     let mut db = Database::create(&path).unwrap();
-    db.table("acct").number("id").number("balance").primary_key("id").history("balance").build().unwrap();
+    db.table("acct").number("id").number("balance").primary_key("id").build().unwrap();
+    // 区間を小さく (16 件) して宣言する (schema の `.history()` は既定の大きさ: entry 100 万件ほど)
+    db.engine().declare_history_with_sections("acct.balance", 4).unwrap();
     let t = db.get_table("acct").unwrap();
-    let a = t.insert().set("id", 1).set("balance", 100).commit().unwrap();
-    let t0 = tick();
-    t.entity(a).set("balance", 80).commit().unwrap();
-    let t1 = tick();
-    assert!(db.trim_history().is_empty(), "残す長さを決めていないのに捨てた");
-    t.keep_history("balance", 1).unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(5));
-    t.entity(a).set("balance", 60).commit().unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(5));
-    assert_eq!(db.trim_history(), vec!["acct.balance".to_string()]);
-    assert!(matches!(t.for_system_time_as_of(t0).get(a, "balance"), Err(TemporalError::BeforeHorizon { horizon_ms }) if horizon_ms > t1));
-    let vs: Vec<RowVersion> = t.for_system_time_all().versions(a, "balance").unwrap();
-    assert_eq!(vs.len(), 1, "{vs:?}");
-    assert!(vs[0].from_horizon);
-    assert_eq!(vs[0].value, Some(Value::Number(60)));
-    assert_eq!(t.for_system_time_as_of(now_ms()).get(a, "balance").unwrap(), Some(Value::Number(60)));
+    let rows: Vec<u64> = (0..4).map(|i| t.insert().set("id", i).set("balance", 100).commit().unwrap()).collect();
+    let mut marks = Vec::new();
+    for k in 0..12i64 {
+        for &e in &rows {
+            t.entity(e).set("balance", 100 + k * 10 + (e as i64 % 3)).commit().unwrap();
+        }
+        marks.push(tick());
+    }
+    let before: Vec<Vec<Option<Value>>> = marks.iter().map(|&m| rows.iter().map(|&e| t.for_system_time_as_of(m).get(e, "balance").unwrap()).collect()).collect();
+    assert_eq!(t.delete_history_before(marks[6]).unwrap(), 1);
+    let starts = t.history_starts_at("balance").unwrap();
+    assert!(starts <= marks[6], "始まり {starts} は ms {} 以前", marks[6]);
+    for (i, &m) in marks.iter().enumerate() {
+        for (j, &e) in rows.iter().enumerate() {
+            match t.for_system_time_as_of(m).get(e, "balance") {
+                Ok(v) => assert_eq!(v, before[i][j], "時点 {i} 行 {j}"),
+                Err(TemporalError::BeforeHorizon { horizon_ms }) => assert!(m < horizon_ms && horizon_ms == starts),
+                Err(x) => panic!("{x}"),
+            }
+        }
+    }
+    let vs: Vec<RowVersion> = t.for_system_time_all().versions(rows[0], "balance").unwrap();
+    assert!(vs[0].from_horizon && vs.iter().skip(1).all(|v| !v.from_horizon), "{vs:?}");
+    assert!(vs.len() < 13, "古い版が残った: {vs:?}");
+    assert_eq!(vs.last().unwrap().value, Some(Value::Number(100 + 110)));
     drop(t);
     drop(db);
     let _ = std::fs::remove_dir_all(&path);

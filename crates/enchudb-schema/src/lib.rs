@@ -7360,7 +7360,7 @@ impl<'a> Query<'a> {
 pub enum TemporalError {
     /// 列はあるが履歴が無い (`.history(col)` を宣言していない)。 列そのものが無ければ `Schema(SchemaError::UnknownColumn)`
     NoHistory(String),
-    /// 時点が残した履歴の始まり (宣言の時刻 / 残す長さで捨てた所) より前。 `horizon_ms` 以後なら答えられる
+    /// 時点が残した履歴の始まり (宣言の時刻 / `delete_history_before` で捨てた所) より前。 `horizon_ms` 以後なら答えられる
     BeforeHorizon { horizon_ms: u64 },
     Schema(SchemaError),
 }
@@ -7396,8 +7396,9 @@ pub struct RowVersion {
     pub sys_end_ms: Option<u64>,
     /// 行を消した版
     pub deleted: bool,
-    /// 始まりが履歴の始まり: 宣言した時に既に値のあった行の最初の版、 または残す長さで古い版を捨てた後の最初の版。 本当にこの値に
-    /// なったのはそれより前 (表示は 「X 以前から」)
+    /// この版より前の版は無い / 捨てた: 宣言した時に既に値のあった行の最初の版 (`sys_start_ms` は宣言の時: 本当にこの値になったのは
+    /// それより前、 表示は 「X 以前から」)、 または [`Table::delete_history_before`] で古い版を捨てた後の最初の版 (`sys_start_ms` は
+    /// この値になった本当の時刻)
     pub from_horizon: bool,
     /// 始まりの時刻が 「遅くとも」: 電源断の後に開き直した時、 WAL に載らなかった書き込みを今の値に揃えた版。 本当の変更はそれより前
     /// (表示は 「遅くとも X」)。 普段の書き込みでは立たない
@@ -7444,21 +7445,23 @@ impl<'a> Table<'a> {
         SystemTimeRange { db: self.db, table: self.inner, from_ms: 0, to_ms: None, to_inclusive: true }
     }
 
-    /// 列 `col` の履歴を残す長さ (ms、 0 = 全部残す)。 宣言に残る (開き直しても効く)。 決めただけでは捨てない: 捨てるのは
-    /// [`Table::trim_history`] (今すぐ) か [`Database::trim_history`] (溜まった列だけ)。
-    pub fn keep_history(&self, col: &str, keep_ms: u64) -> Result<(), TemporalError> {
-        let cd = hist_col(self.inner, col)?;
-        self.db.eng.history_set_keep(&cd.himo_name, keep_ms).map_err(|e| hist_err(col, e))
-    }
-
-    /// 列 `col` の古い版を今すぐ捨てる: 今 − 残す長さ より前の版を、 その時点の値 1 つ (`from_horizon` の版) に畳む。 残す長さが
-    /// 0 なら何もしない (false)。 捨てる間も書き手・読み手は動ける (書き手が止まるのは末尾を写す数 ms)。
-    pub fn trim_history(&self, col: &str) -> Result<bool, TemporalError> {
-        let cd = hist_col(self.inner, col)?;
-        match self.db.eng.history_trim(&cd.himo_name) {
-            Ok(r) => Ok(r.is_some()),
-            Err(e) => Err(TemporalError::Schema(SchemaError::Io(e))),
+    /// SQL (MariaDB) の `DELETE HISTORY FROM t BEFORE SYSTEM_TIME ms`: 表の履歴を持つ列の、 時点 `ms` より古い版を捨てる。 いつ・どれだけ
+    /// 捨てるか (何日分を残すか) はアプリが決めて定期に呼ぶ。 履歴は区間 (既定 entry 100 万件ほど) ごとに捨てるので、 `ms` より少し古い
+    /// 版は残りうる: 捨てた後の履歴の始まりは [`Table::history_starts_at`]。 捨てた後も、 始まり以後の時点の答えは変わらない (始まりの
+    /// 時点の値は残す: 各行の最初の版は `from_horizon`)。 書き込みは止めない。 捨てた列の数。
+    pub fn delete_history_before(&self, ms: u64) -> Result<usize, TemporalError> {
+        let mut n = 0;
+        for c in &self.inner.cols {
+            if !self.db.eng.history_declarations().contains(&c.himo_name) {
+                continue;
+            }
+            match self.db.eng.delete_history_before(&c.himo_name, hist_time_of_ms(ms)) {
+                Ok(Some(_)) => n += 1,
+                Ok(None) => {}
+                Err(e) => return Err(TemporalError::Schema(SchemaError::Io(e))),
+            }
         }
+        Ok(n)
     }
 
     /// 列 `col` の履歴の今 (ms): この時点以下の `as_of` の答えは後から変わらない (書いている途中の書き込みは入らない)。 アプリが
@@ -7474,14 +7477,6 @@ impl<'a> Table<'a> {
         let cd = hist_col(self.inner, col)?;
         let h = self.db.eng.history_horizon(&cd.himo_name).map_err(|e| hist_err(col, e))?;
         Ok(ms_of_hist_time(h))
-    }
-}
-
-impl Database {
-    /// 残す長さ ([`Table::keep_history`]) を決めた列のうち、 残す長さの 1/4 ほど溜まった列の古い版を捨てる (毎回全部を書き直さない:
-    /// 定期に呼ぶ)。 捨てた列の名前 (`表.列`)。 決めてすぐは溜まっていないので空。 今すぐ捨てるのは [`Table::trim_history`]。
-    pub fn trim_history(&self) -> Vec<String> {
-        self.eng.history_maintain().into_iter().map(|(n, _)| n).collect()
     }
 }
 
