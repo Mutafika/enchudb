@@ -1457,6 +1457,16 @@ impl HistCol {
         self.test_abort_drop.store(at, Ordering::Relaxed);
     }
 
+    /// 試験用: 書きかけを 1 つ持ったまま / 放す (確定の線を止める)。
+    #[cfg(feature = "crashsim")]
+    pub fn test_hold_write(&self, on: bool) {
+        if on {
+            self.inflight[0].fetch_add(1, Ordering::AcqRel);
+        } else {
+            self.inflight[0].fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
     #[cfg(feature = "crashsim")]
     fn test_abort_point(&self, at: u8) {
         if self.test_abort_drop.load(Ordering::Relaxed) == at {

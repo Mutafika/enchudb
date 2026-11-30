@@ -1,0 +1,20 @@
+[
+ {
+  "name": "S9 捨てる時刻を確定の線で抑えない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "let limit = t.min(self.settled());",
+  "replace": "let limit = t;"
+ },
+ {
+  "name": "S13 繋ぎ直しで土台の値を前の値にしない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "let mut last_value: Option<u64> = base.map(|b| b.value);",
+  "replace": "let mut last_value: Option<u64> = None;"
+ },
+ {
+  "name": "S17 時刻の戻る entry の前の値を土台から取らない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "None => self.base_of(eid).filter(|b| b.time <= time).map_or(ABSENT, |b| b.value),",
+  "replace": "None => ABSENT,"
+ }
+]

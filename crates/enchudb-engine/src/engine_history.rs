@@ -436,6 +436,14 @@ impl Engine {
         Ok(())
     }
 
+    /// 試験用 (crashsim の build だけ): 列 `himo` の書きかけを 1 つ持ったまま (`on`) / 放す。 持つ間は確定の線が進まない。
+    #[cfg(feature = "crashsim")]
+    #[doc(hidden)]
+    pub fn history_test_hold_write(&self, himo: &str, on: bool) -> Result<(), HistError> {
+        self.hist_col(himo)?.test_hold_write(on);
+        Ok(())
+    }
+
     /// 列 `himo` の区間の大きさ (entry の数) と、 残した最初の位置 (試験・測り用)。
     #[doc(hidden)]
     pub fn history_sections(&self, himo: &str) -> Result<(u32, u32), HistError> {

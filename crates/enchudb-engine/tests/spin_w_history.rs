@@ -1544,3 +1544,80 @@ fn crash_relink_voids_rewrites() {
     assert!(eng.pull_at(V, 1, t).unwrap().is_empty());
 }
 
+
+/// 書きかけがある間は確定の線が止まる: 捨てるのは確定の線以下の entry だけの区間 (先の時刻を渡しても、 書きかけの後に書いた entry の
+/// 区間は捨てない)。
+#[test]
+#[cfg(feature = "crashsim")]
+fn drop_stops_at_the_settled_line_while_a_write_is_in_flight() {
+    let s = Scratch::new("dropinflight");
+    let db = s.db();
+    let eng = create_sections(&db, false, Some(4));
+    let e = eng.entity_in("t").unwrap();
+    for k in 0..40u32 {
+        eng.tie_to(e, V, k % 3);
+    }
+    let settled = eng.history_clock(V).unwrap();
+    eng.history_test_hold_write(V, true).unwrap();
+    for k in 0..40u32 {
+        eng.tie_to(e, V, k % 3 + 3);
+    }
+    assert_eq!(eng.history_clock(V).unwrap(), settled, "前提: 確定の線が止まっている");
+    let r = eng.delete_history_before(V, u64::MAX >> 2).unwrap().expect("捨てた");
+    assert!(r.horizon <= settled, "確定の線 {settled} より後の entry の区間を捨てた (地平 {})", r.horizon);
+    eng.history_test_hold_write(V, false).unwrap();
+    let now = eng.history_clock(V).unwrap();
+    let h = eng.history(e, V).unwrap();
+    // 書きかけの後の 40 回は全部残る
+    assert!(h.iter().filter(|c| c.time > settled).count() >= 39, "{h:?}");
+    assert_eq!(eng.value_at(e, V, now).unwrap().value, Some(39 % 3 + 3));
+}
+
+/// 捨てた後に、 土台と同じ値の書き直し + 新しい値 (行 a) と、 値を外す (行 b) を書いて閉じずに落ちる: 開き直すと、 繋ぎ直しは土台の値を
+/// 前の値として続け (b の外しを 「最初の値なし」 として落とさない)、 WAL の再生の書き直しは土台と同じ値なので足さない。
+#[test]
+fn drop_then_crash_keeps_rewrites_and_removals() {
+    if let Ok(dir) = std::env::var("SPINW_DROPREWRITE_CHILD") {
+        let eng = reopen(Path::new(&dir));
+        let a = eng.entity_in("t").unwrap();
+        let b = eng.entity_in("t").unwrap();
+        eng.tie_to(a, V, 1u32);
+        eng.tie_to(b, V, 2u32);
+        let rows: Vec<EntityId> = (0..ROWS - 2).map(|_| eng.entity_in("t").unwrap()).collect();
+        for k in 0..12u32 {
+            for &e in &rows {
+                eng.tie_to(e, V, k % VALUES as u32);
+            }
+        }
+        let mid = eng.history_clock(V).unwrap();
+        for &e in &rows {
+            eng.tie_to(e, V, 4u32);
+        }
+        let r = eng.delete_history_before(V, mid).unwrap().unwrap();
+        assert!(eng.history(a, V).unwrap()[0].base && eng.history(b, V).unwrap()[0].base, "前提: a と b の前は捨てた");
+        eng.tie_to(a, V, 1u32); // 土台と同じ値の書き直し
+        eng.tie_to(a, V, 3u32);
+        eng.untie(b, V);
+        std::fs::write(Path::new(&dir).join("rows.txt"), format!("{a} {b} {}", r.horizon)).unwrap();
+        std::process::abort();
+    }
+    let s = Scratch::new("droprewrite");
+    let p = s.db();
+    drop(create_sections(&p, false, Some(4)));
+    let st = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "drop_then_crash_keeps_rewrites_and_removals", "--nocapture", "--test-threads", "1"])
+        .env("SPINW_DROPREWRITE_CHILD", p.to_str().unwrap())
+        .status()
+        .unwrap();
+    assert!(!st.success(), "前提: 子が落ちた");
+    let txt = std::fs::read_to_string(p.join("rows.txt")).unwrap();
+    let v: Vec<u64> = txt.split(' ').map(|x| x.parse().unwrap()).collect();
+    let (a, b) = (v[0], v[1]);
+    let eng = reopen(&p);
+    assert_eq!(eng.history_heads_loaded(V), Ok(false), "前提: 繋ぎ直した");
+    let ha: Vec<(Option<u64>, bool, bool)> = eng.history(a, V).unwrap().iter().map(|c| (c.value, c.base, c.observed)).collect();
+    assert_eq!(ha, vec![(Some(1), true, false), (Some(3), false, false)], "行 a");
+    let hb: Vec<(Option<u64>, bool, bool)> = eng.history(b, V).unwrap().iter().map(|c| (c.value, c.base, c.observed)).collect();
+    assert_eq!(hb, vec![(Some(2), true, false), (None, false, false)], "行 b");
+    assert_eq!(eng.get(b, V), None);
+}

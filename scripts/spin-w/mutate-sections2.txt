@@ -1,0 +1,6 @@
+baseline: pass 55 秒 → 1 run の上限 195 秒
+  killed 82s             S9 捨てる時刻を確定の線で抑えない
+  killed 93s             S13 繋ぎ直しで土台の値を前の値にしない
+  SURVIVED 72s           S17 時刻の戻る entry の前の値を土台から取らない
+killed 2 / survived 1 / その他 0
+  生き残り: S17 時刻の戻る entry の前の値を土台から取らない
