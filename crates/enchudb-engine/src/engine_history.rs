@@ -193,11 +193,15 @@ impl Engine {
                     if readonly && c.heads_stale() {
                         eprintln!("warning: history of himo {h}: heads were not stored at the last close; readonly reads see no history");
                     }
+                    let a = std::time::Instant::now();
                     if (unclean || c.heads_stale())
                         && !readonly
                         && let Err(e) = c.relink(|eid| self.generations().split(eid).0)
                     {
                         eprintln!("warning: history of himo {h}: relink failed: {e}");
+                    }
+                    if std::env::var_os("ENCHU_HIST_TIMING").is_some() {
+                        eprintln!("[hist timing] restore relink {:.0} ms", a.elapsed().as_secs_f64() * 1e3);
                     }
                 }
                 Err(e) => eprintln!("warning: dropped a stored history declaration (himo {h}): {e}"),
@@ -215,16 +219,26 @@ impl Engine {
             return;
         }
         let repair = self.hist.repair.swap(false, std::sync::atomic::Ordering::AcqRel);
+        let timing = std::env::var_os("ENCHU_HIST_TIMING").is_some();
         for h in self.hist.cols() {
             // 再生で足した entry を繋ぐ
+            let a = std::time::Instant::now();
             h.catch_up();
+            let b = std::time::Instant::now();
             if repair {
                 self.reconcile_history(&h);
             }
-            if h.needs_relink()
+            let c = std::time::Instant::now();
+            let relink = h.needs_relink();
+            if relink
                 && let Err(e) = h.relink(|eid| self.generations().split(eid).0)
             {
                 eprintln!("warning: history of himo {}: relink failed: {e}", h.hid);
+            }
+            if timing {
+                let ms = |x: std::time::Instant, y: std::time::Instant| (y - x).as_secs_f64() * 1e3;
+                let d = std::time::Instant::now();
+                eprintln!("[hist timing] settle: catch_up {:.0} ms, reconcile {:.0} ms, relink again ({relink}) {:.0} ms", ms(a, b), ms(b, c), ms(c, d));
             }
         }
     }

@@ -1548,11 +1548,29 @@ impl HistCol {
         }
         let mut rewritten = 0;
         let mut clock = self.horizon;
+        // 糸は先に memory に出し (位置 → (flags | 深さ, prev, jump))、 終わりに位置の順に 1 回で書く。 場所の順に書くと file の中を
+        // 飛び回って書き、 file が汚れ page の上限 (Linux の dirty_background_ratio) を越える大きさだと、 書き出された page をすぐ
+        // また汚して同じ page を何十回も書く (entry 5000 万 = 1.6 GB で 712 s、 43 GB を書いた)
+        let mut out: Vec<[u32; 3]> = vec![[0; 3]; top as usize];
         for group in all.chunk_by(|a, b| a.0 == b.0) {
             let mut items: Vec<(u32, u64, u32)> = group.iter().map(|&(_, eid, t, idx)| (eid, t, idx)).collect();
             clock = items.iter().fold(clock, |c, x| c.max(x.1));
-            rewritten += self.link_slot(group[0].0, &mut items)?;
+            rewritten += self.link_slot_into(group[0].0, &mut items, Some(&mut out))?;
         }
+        drop(all);
+        for (idx, &[fd, prev, jump]) in out.iter().enumerate() {
+            if fd == 0 {
+                continue;
+            }
+            let p = self.ptr(idx as u32);
+            unsafe {
+                std::ptr::write(p.add(8) as *mut u32, prev);
+                std::ptr::write(p.add(12) as *mut u32, jump);
+            }
+            self.flags_cell(idx as u32).store(fd, Ordering::Release);
+            self.entries.mark_dirty(HEADER + idx * ENTRY, ENTRY);
+        }
+        self.top.fetch_max(clock, Ordering::AcqRel);
         self.len.store(top.max(self.len()), Ordering::Release);
         self.linked_upto.store(upto.unwrap_or(self.len()), Ordering::Release);
         self.clock.fetch_max(clock, Ordering::AcqRel);
@@ -1601,6 +1619,11 @@ impl HistCol {
     /// 場所 `slot` の entry (`items`: (eid, 時刻, 位置)、 並びは問わない) で、 その場所の鎖と heads を作り直す: identity を最初の
     /// 時刻の順に、 identity の中は時刻の順に並べ、 同じ時刻の entry は 1 つにする (残りは `VOID`)。 繋いだ entry の数。
     fn link_slot(&self, slot: u32, items: &mut [(u32, u64, u32)]) -> io::Result<usize> {
+        self.link_slot_into(slot, items, None)
+    }
+
+    /// [`Self::link_slot`]。 `out` があれば entry に書かずに `out[位置]` = (flags | 深さ, prev, jump) に出す (呼び手が位置の順に書く)。
+    fn link_slot_into(&self, slot: u32, items: &mut [(u32, u64, u32)], mut out: Option<&mut Vec<[u32; 3]>>) -> io::Result<usize> {
         let mut first_time: HashMap<u32, u64> = HashMap::new();
         for &(eid, t, _) in items.iter() {
             let f = first_time.entry(eid).or_insert(t);
@@ -1621,14 +1644,19 @@ impl HistCol {
             while i < items.len() && items[i].0 == eid {
                 let (_, t, idx) = items[i];
                 i += 1;
-                if last_time == Some(t) && self.valid(idx).map(|x| x.value) == last_value {
-                    self.mark_void(idx); // 同じ時刻・同じ値 = 同じ書き込み
-                    continue;
-                }
                 let mut e = self.valid(idx).expect("拾った entry");
-                // 値の変わらない entry (書き手は書き直しも足す) と、 identity の最初の 「値なし」 は変更ではない
-                if e.flags & flag::BASE == 0 && (Some(e.value) == last_value || (last_value.is_none() && e.value == ABSENT)) {
-                    self.mark_void(idx);
+                // 同じ時刻・同じ値 = 同じ書き込み。 値の変わらない entry (書き手は書き直しも足す) と、 identity の最初の 「値なし」 は
+                // 変更ではない
+                if (last_time == Some(t) && Some(e.value) == last_value)
+                    || (e.flags & flag::BASE == 0 && (Some(e.value) == last_value || (last_value.is_none() && e.value == ABSENT)))
+                {
+                    match out.as_deref_mut() {
+                        Some(o) => {
+                            o[idx as usize] = [((e.flags | flag::VOID) << 24) | (e.depth & DEPTH_MASK), e.prev, e.jump];
+                            self.voided.store(true, Ordering::Release);
+                        }
+                        None => self.mark_void(idx),
+                    }
                     continue;
                 }
                 last_time = Some(t);
@@ -1647,7 +1675,10 @@ impl HistCol {
                 e.depth = depth;
                 e.prev = prev;
                 e.jump = jump;
-                self.write(idx, &e);
+                match out.as_deref_mut() {
+                    Some(o) => o[idx as usize] = [(e.flags << 24) | (e.depth & DEPTH_MASK), prev, jump],
+                    None => self.write(idx, &e),
+                }
                 last_entry = Some(e);
                 chain.push(idx);
                 info.insert(idx + 1, (depth, jump));

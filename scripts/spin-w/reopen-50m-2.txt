@@ -1,0 +1,18 @@
+# spin_w_reopen entries 50949760 (1632 MB), written in 56.1 s; t = middle
+close (clean): 56 ms
+heads file 32 MB
+clean open (cold): 4 ms, heads loaded Ok(true)
+  after clean open: first value_at 4684.3 µs, then median 37895 ns / p99 2330684 ns; first deck (1 value, 1002 rows) 1968 ms, again 29 µs; 10 more values at once 3065 ms
+  close: 102 ms
+clean open (warm): 3 ms, heads loaded Ok(true)
+  after clean open: first value_at 70.4 µs, then median 4383 ns / p99 42970 ns; first deck (1 value, 1002 rows) 1451 ms, again 31 µs; 10 more values at once 3410 ms
+  close: 142 ms
+[hist timing] restore relink 26080 ms
+[hist timing] settle: catch_up 0 ms, reconcile 750 ms, relink again (false) 0 ms
+open after crash (cold): 27806 ms (relinks the chains), heads loaded Ok(false)
+  after crash open: first value_at 7.1 µs, then median 2105 ns / p99 3672 ns; first deck (1 value, 1002 rows) 1360 ms, again 22 µs; 10 more values at once 3140 ms
+[hist timing] restore relink 26232 ms
+[hist timing] settle: catch_up 0 ms, reconcile 884 ms, relink again (false) 0 ms
+open after crash (warm): 28096 ms (relinks the chains), heads loaded Ok(false)
+  after crash open: first value_at 21.0 µs, then median 1911 ns / p99 13343 ns; first deck (1 value, 1002 rows) 1412 ms, again 29 µs; 10 more values at once 3389 ms
+DONE

@@ -98,6 +98,17 @@ fn main() {
         eng.tie_to(e, "t.h", 1u32);
         std::process::abort();
     }
+    if args.first().map(|s| s.as_str()) == Some("--crash-open") {
+        // 切り分け用: 残した DB (`SPINW_KEEP=1` で作った物) を落として開くだけ。 行は最初の行 (eid は作った時の物を引数で)
+        let dir = &args[1];
+        let st = std::process::Command::new(std::env::current_exe().unwrap()).args(["--crash-child", dir, &args[2]]).status().unwrap();
+        assert!(!st.success());
+        let a = Instant::now();
+        let eng = Engine::open_concurrent_with_oplog(dir, CAP).unwrap();
+        println!("open after crash: {:.0} ms", ms(a));
+        drop(eng);
+        return;
+    }
     let dir = args.first().cloned().unwrap_or_else(|| "/tmp/spin_w_reopen".into());
     let millions: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(10);
     let _ = std::fs::remove_dir_all(&dir);
@@ -141,6 +152,10 @@ fn main() {
         .sum::<u64>() as f64
         / 1e6;
     println!("heads file {heads_mb:.0} MB");
+    if std::env::var_os("SPINW_KEEP").is_some() {
+        println!("kept {dir} (first row {})", rows[0]);
+        return;
+    }
 
     for cold in [true, false] {
         let dropped = cold && drop_cache(Path::new(&dir));
