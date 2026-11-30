@@ -1,0 +1,14 @@
+# spin_w_trim rows=1000000 changes=10 wal=true
+write 10000000 changes: 11.1 s
+before: entries 10990007, entry file 352.0 MB (len), hist/ 352.1 MB allocated ["0000.seg"]
+before: value_at (t = round 7) 543 ns
+trim to round 5: 5.56 s (build 5037 ms, writers stopped 253.3 ms, after 253.9 ms), bases 1000000, entries 11811887 -> 9688599
+  writer before (1 s): 811883 writes/s, max 32.82 ms, >1 ms 15 times; reader max 4.72 ms
+  writer during trim: 571683 writes/s, max 253.32 ms, >1 ms 44 times; reader max 192.88 ms
+  writer after (1 s): 643765 writes/s, max 6.11 ms, >1 ms 6 times; reader max 2.33 ms
+after: entries 10622329, entry file 339.9 MB (len), hist/ 340.0 MB allocated ["0000.seg"] (97% of before)
+after: value_at before the horizon -> TooOld 100000/100000; at the horizon same as before 100000/100000
+after: value_at (t = round 7) 1184 ns (before 543 ns)
+trim to round 6: 2.76 s (build 2398 ms, writers stopped 1.2 ms), entries 10623272 -> 9623307, hist/ 308.0 MB
+trim to round 7: 2.60 s (build 2240 ms, writers stopped 1.4 ms), entries 9623307 -> 8624350, hist/ 276.0 MB
+trim to round 8: 2.13 s (build 1782 ms, writers stopped 1.3 ms), entries 8624350 -> 7625396, hist/ 244.1 MB

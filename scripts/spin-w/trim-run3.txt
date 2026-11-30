@@ -1,0 +1,17 @@
+# spin_w_trim rows=1000000 changes=10 wal=true fast_writer=false
+write 10000000 changes: 11.2 s
+before: hops per read 3.8 (floor 2.9), dependent random read 200 ns
+before: entries 10990007, entry file 352.0 MB (len), hist/ 352.1 MB allocated ["0000.seg"]
+before: value_at (t = round 7) 623 ns
+trim to round 5: 2.72 s (build 2542 ms + chase 2 rounds, writers stopped 3.9 ms for 6432 entries, after 172.9 ms), bases 1000000, entries 11008285 -> 6023441
+  writer before (1 s): 8285 writes/s, max 4.47 ms, >1 ms 4 times; reader max 2.92 ms
+  writer during trim: 7939 writes/s, max 4.00 ms, >1 ms 9 times; reader max 36.32 ms
+  writer after (1 s): 8149 writes/s, max 1.24 ms, >1 ms 1 times; reader max 0.49 ms
+after: entries 6033017, entry file 193.1 MB (len), hist/ 193.1 MB allocated ["0000.seg"] (55% of before)
+after: value_at before the horizon -> TooOld 100000/100000; at the horizon same as before 100000/100000
+after: value_at (t = round 7) 591 ns (before 623 ns)
+after + 5 s: value_at (t = round 7) 630 ns
+after: hops per read 3.8 (floor 2.9), dependent random read 164 ns
+trim to round 6: 1.60 s (build 1291 ms, writers stopped 1.2 ms), entries 6033024 -> 5033995, hist/ 161.2 MB
+trim to round 7: 1.42 s (build 1128 ms, writers stopped 1.2 ms), entries 5033995 -> 4035038, hist/ 129.2 MB
+trim to round 8: 1.16 s (build 879 ms, writers stopped 1.3 ms), entries 4035038 -> 3036084, hist/ 97.3 MB

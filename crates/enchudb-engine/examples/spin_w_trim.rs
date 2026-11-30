@@ -1,6 +1,7 @@
 //! スピン 案 W の残す長さ (詰め直し) の測り: 古い entry を捨てた後の disk、 捨てる間の書き手の止まり、 地平より前の答え (TooOld)。
 //!
-//! `spin_w_trim <dir> [rows] [changes] [--walless]`。 既定は行 100 万、 1 行あたり 10 回の変更 (entry 約 1100 万)。
+//! `spin_w_trim <dir> [rows] [changes] [--walless] [--fast-writer]`。 既定は行 100 万、 1 行あたり 10 回の変更 (entry 約 1100 万)。
+//! 詰め直しの間の書き手は既定で 1 回ごとに 50 µs 休む (約 2 万回/秒。 `--fast-writer` で休まない = 書き手が写すより速く書く時)。
 //!
 //! 1. 行ごとに `changes` 回書き (回ごとに時計を控える)、 静めてから disk (entry の file の割り当てた block) と時点 t の 1 行の読みを測る
 //! 2. 書き手 1 本 + 読み手 1 本を動かしたまま、 半分 (回 changes/2 の時点) より前を捨てる。 書き手の 1 回の時間の最大・1 ms を越えた
@@ -70,6 +71,7 @@ struct Phase {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let walless = args.iter().any(|a| a == "--walless");
+    let fast = args.iter().any(|a| a == "--fast-writer");
     let pos: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
     let dir = std::path::PathBuf::from(pos.first().map(|s| s.as_str()).unwrap_or("/tmp/spin_w_trim"));
     let rows_n: u32 = pos.get(1).and_then(|s| s.parse().ok()).unwrap_or(1_000_000);
@@ -87,7 +89,7 @@ fn main() {
         eng.tie_to_by_id(e, hid, (i % 1000) as u32);
     }
     eng.declare_history("t.h").unwrap();
-    println!("# spin_w_trim rows={rows_n} changes={changes} wal={}", !walless);
+    println!("# spin_w_trim rows={rows_n} changes={changes} wal={} fast_writer={fast}", !walless);
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let mut marks = Vec::new();
     let a = Instant::now();
@@ -104,6 +106,13 @@ fn main() {
     let (du0, names0) = du(&dir);
     let t_late = marks[changes * 3 / 4];
     let r0 = read_ns(&eng, &rows, t_late, 200_000);
+    #[cfg(feature = "spin-w-bench")]
+    {
+        let _ = enchudb_engine::history::probe::take();
+        let _ = read_ns(&eng, &rows, t_late, 64_000);
+        let (hops, floor, _, _) = enchudb_engine::history::probe::take();
+        println!("before: hops per read {:.1} (floor {:.1}), dependent random read {:.0} ns", hops as f64 / 64_000.0, floor as f64 / 64_000.0, eng.history_probe_dependent_reads("t.h", 200_000).unwrap());
+    }
     println!("before: entries {n0}, entry file {} (len), hist/ {} allocated {names0:?}", mb(seg0), mb(du0));
     println!("before: value_at (t = round {}) {r0:.0} ns", changes * 3 / 4);
 
@@ -132,6 +141,9 @@ fn main() {
                 if ns > 1_000_000 {
                     p.over_1ms.fetch_add(1, Ordering::Relaxed);
                 }
+                if !fast {
+                    std::thread::sleep(Duration::from_micros(50));
+                }
             }
         })
     };
@@ -158,10 +170,12 @@ fn main() {
     w.join().unwrap();
     rd.join().unwrap();
     println!(
-        "trim to round {}: {trim_s:.2} s (build {:.0} ms, writers stopped {:.1} ms, after {:.1} ms), bases {}, entries {} -> {}",
+        "trim to round {}: {trim_s:.2} s (build {:.0} ms + chase {} rounds, writers stopped {:.1} ms for {} entries, after {:.1} ms), bases {}, entries {} -> {}",
         changes / 2,
         rep.build_ms,
+        rep.chase_rounds,
         rep.stall_ms,
+        rep.stall_entries,
         rep.tail_ms,
         rep.bases,
         rep.entries_before,
@@ -187,6 +201,16 @@ fn main() {
     println!("after: value_at before the horizon -> TooOld {too_old}/{}; at the horizon same as before {same}/{}", sample.len(), sample.len());
     let r1 = read_ns(&eng, &rows, t_late, 200_000);
     println!("after: value_at (t = round {}) {r1:.0} ns (before {r0:.0} ns)", changes * 3 / 4);
+    std::thread::sleep(Duration::from_secs(5));
+    let r2 = read_ns(&eng, &rows, t_late, 200_000);
+    println!("after + 5 s: value_at (t = round {}) {r2:.0} ns", changes * 3 / 4);
+    #[cfg(feature = "spin-w-bench")]
+    {
+        let _ = enchudb_engine::history::probe::take();
+        let _ = read_ns(&eng, &rows, t_late, 64_000);
+        let (hops, floor, _, _) = enchudb_engine::history::probe::take();
+        println!("after: hops per read {:.1} (floor {:.1}), dependent random read {:.0} ns", hops as f64 / 64_000.0, floor as f64 / 64_000.0, eng.history_probe_dependent_reads("t.h", 200_000).unwrap());
+    }
 
     // 続けて 1/10 ずつ
     for k in [6usize, 7, 8] {

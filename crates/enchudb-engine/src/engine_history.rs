@@ -559,12 +559,15 @@ impl Engine {
         let (mut q, bases) = old.trim_bases(&new, h, slot_of).map_err(io)?;
         r.bases = bases;
         // 作る間に足された末尾を、 書き手を止めずに追いかける (止めて写す分を小さくする)。 繋いだ所までを写す
-        for _ in 0..8 {
+        let chase = std::time::Instant::now();
+        loop {
             old.catch_up();
             let upto = old.linked_upto();
-            if upto.saturating_sub(q) < 4096 {
+            // 残りが小さくなるまで (書き手が写すより速く書き続ける時は 2 秒で打ち切り、 残りを止めて写す)
+            if upto.saturating_sub(q) < 4096 || chase.elapsed() > std::time::Duration::from_secs(2) {
                 break;
             }
+            r.chase_rounds += 1;
             old.trim_copy(&new, q, upto, h, slot_of).map_err(io)?;
             q = upto;
             new.catch_up();
@@ -576,7 +579,7 @@ impl Engine {
         let (prev, parity, l) = {
             let _w = self.himos[id].write_guard();
             let l = old.len();
-            old.trim_copy(&new, q, l, h, slot_of).map_err(io)?;
+            r.stall_entries = old.trim_copy(&new, q, l, h, slot_of).map_err(io)?;
             new.catch_up();
             new.trim_adopt(&old);
             new.write_out(false).map_err(io)?;
@@ -628,6 +631,10 @@ pub struct TrimReport {
     pub stall_ms: f64,
     /// 放した後の待ちと遅れた entry の写し
     pub tail_ms: f64,
+    /// 書き手を止めずに末尾を追いかけた回数
+    pub chase_rounds: u32,
+    /// 書き手を止めて写した entry の数
+    pub stall_entries: u64,
 }
 
 fn now_ms() -> u64 {

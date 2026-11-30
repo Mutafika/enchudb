@@ -1746,7 +1746,8 @@ impl HistCol {
         let mut n = 0u64;
         let mut i = from;
         while i < to {
-            let stop = to.min(i.saturating_add(1 << 16));
+            // lock は 4096 件ごとに放す (読み手は末尾を繋ぐのに同じ lock を取る)
+            let stop = to.min(i.saturating_add(4096));
             let _one = self.apply_lock.lock().unwrap_or_else(|p| p.into_inner());
             while i < stop {
                 if let Some(e) = self.valid(i)
