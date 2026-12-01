@@ -188,24 +188,26 @@ impl Engine {
                         eprintln!("warning: history of himo {h}: the horizon in the file differs from the declaration");
                     }
                     let c = self.hist.insert(c);
-                    // 書き手で開いた: heads の file を外す (閉じる時に置き直す。 レビュー 1 回目の 2)
-                    if !readonly {
-                        let _ = std::fs::remove_file(c.unlink_heads_file());
-                    }
-                    // heads を file から戻せなかった (きれいに閉じていない / 置く前に落ちた) 時も繋ぎ直す。 readonly は繋ぎ直せない
-                    // (entry を書く) ので、 その process の読みは鎖の頭を持たない (試作の限り)
+                    // heads は きれいに閉じた時の土台 + 書き出しごとの差分の log で 「最後に書き出した印」 まで戻る。 書き手で開いた時は、
+                    // 印より後の entry を繋ぎ直す (戻せなければ全部を繋ぎ直す)。 readonly は繋ぎ直せない (entry を書く) ので、 印が末尾で
+                    // なければその process の読みは答えない
                     if readonly && c.heads_stale() {
-                        eprintln!("warning: history of himo {h}: heads were not stored at the last close; readonly reads see no history");
+                        eprintln!("warning: history of himo {h}: heads are not up to date (the writer did not close cleanly); readonly reads see no history");
                     }
                     let a = std::time::Instant::now();
-                    if (unclean || c.heads_stale())
-                        && !readonly
-                        && let Err(e) = c.relink(|eid| self.generations().split(eid).0)
-                    {
-                        eprintln!("warning: history of himo {h}: relink failed: {e}");
-                    }
-                    if std::env::var_os("ENCHU_HIST_TIMING").is_some() {
-                        eprintln!("[hist timing] restore relink {:.0} ms", a.elapsed().as_secs_f64() * 1e3);
+                    if !readonly {
+                        match c.finish_open(|eid| self.generations().split(eid).0) {
+                            Ok((n, full)) => {
+                                if std::env::var_os("ENCHU_HIST_TIMING").is_some() {
+                                    eprintln!(
+                                        "[hist timing] restore: {} {n} entries, {:.0} ms",
+                                        if full { "full relink" } else { "relink after the mark" },
+                                        a.elapsed().as_secs_f64() * 1e3
+                                    );
+                                }
+                            }
+                            Err(e) => eprintln!("warning: history of himo {h}: relink failed: {e}"),
+                        }
                     }
                 }
                 Err(e) => eprintln!("warning: dropped a stored history declaration (himo {h}): {e}"),
@@ -234,10 +236,12 @@ impl Engine {
             }
             let c = std::time::Instant::now();
             let relink = h.needs_relink();
-            if relink
-                && let Err(e) = h.relink(|eid| self.generations().split(eid).0)
-            {
-                eprintln!("warning: history of himo {}: relink failed: {e}", h.hid);
+            if relink {
+                if let Err(e) = h.relink(|eid| self.generations().split(eid).0) {
+                    eprintln!("warning: history of himo {}: relink failed: {e}", h.hid);
+                } else if let Err(e) = h.rebase() {
+                    eprintln!("warning: history of himo {}: heads not stored after relink: {e}", h.hid);
+                }
             }
             if timing {
                 let ms = |x: std::time::Instant, y: std::time::Instant| (y - x).as_secs_f64() * 1e3;
@@ -303,11 +307,12 @@ impl Engine {
         if appends.is_empty() && !h.needs_relink() {
             return;
         }
-        if h.needs_relink()
-            && let Err(e) = h.relink(|eid| self.generations().split(eid).0)
-        {
-            eprintln!("warning: history of himo {}: relink failed: {e}", h.hid);
-            return;
+        if h.needs_relink() {
+            if let Err(e) = h.relink(|eid| self.generations().split(eid).0) {
+                eprintln!("warning: history of himo {}: relink failed: {e}", h.hid);
+                return;
+            }
+            let _ = h.rebase();
         }
         for (slot, eid, value, at, deleting) in appends {
             let (time, mut extra) = match at {
@@ -442,6 +447,19 @@ impl Engine {
     pub fn history_test_hold_write(&self, himo: &str, on: bool) -> Result<(), HistError> {
         self.hist_col(himo)?.test_hold_write(on);
         Ok(())
+    }
+
+    /// 列 `himo` を書き出す (試験・測り用: 印を進める。 普段は本体の書き出しが呼ぶ)。
+    #[doc(hidden)]
+    pub fn history_checkpoint(&self, himo: &str) -> Result<(), String> {
+        self.hist_col(himo).map_err(|e| format!("{e:?}"))?.write_out(false).map_err(|e| e.to_string())
+    }
+
+    /// 列 `himo` の (書き出した印, 開く時に戻せた印 (None = 全部を繋ぎ直した), デッキの並びの数) (試験・測り用)。
+    #[doc(hidden)]
+    pub fn history_marks(&self, himo: &str) -> Result<(u32, Option<u32>, usize), HistError> {
+        let h = self.hist_col(himo)?;
+        Ok((h.checkpoint_mark(), h.restored_mark(), h.e_deck_detail().len()))
     }
 
     /// 列 `himo` の区間の大きさ (entry の数) と、 残した最初の位置 (試験・測り用)。

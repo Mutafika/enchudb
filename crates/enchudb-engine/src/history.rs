@@ -228,27 +228,28 @@ impl Heads {
     }
 
     #[cfg(not(unix))]
-    fn load(&self, _path: &Path, _stamp: u64) -> bool {
+    fn load(&self, _path: &Path, _limit: u64) -> Option<u64> {
         false
     }
 
     /// file `path` の中身を private に貼る。 header の印 `stamp` (entry の数) が合う時だけ。 貼れたら true。
     #[cfg(unix)]
-    fn load(&self, path: &Path, stamp: u64) -> bool {
+    /// きれいに閉じた時に置いた heads の file を貼る (印 = その時の entry の数、 `limit` 以下の物だけ)。 貼れたら印。
+    fn load(&self, path: &Path, limit: u64) -> Option<u64> {
         use std::os::unix::io::AsRawFd;
-        let Ok(f) = std::fs::File::open(path) else { return false };
+        let f = std::fs::File::open(path).ok()?;
         let mut h = [0u8; 24];
         if std::os::unix::fs::FileExt::read_exact_at(&f, &mut h, 0).is_err() || &h[0..4] != HEADS_MAGIC {
-            return false;
+            return None;
         }
         let got = u64::from_le_bytes(h[8..16].try_into().unwrap());
         let used = u64::from_le_bytes(h[16..24].try_into().unwrap()) as usize;
         let flen = f.metadata().map(|m| m.len() as usize).unwrap_or(0);
-        if got != stamp || used * HEAD > self.len || HEADS_HEADER + used * HEAD > flen {
-            return false;
+        if got > limit || used * HEAD > self.len || HEADS_HEADER + used * HEAD > flen {
+            return None;
         }
         if used == 0 {
-            return true;
+            return Some(got);
         }
         let ps = crate::segment_map::runtime_page_size();
         let map = ((used * HEAD).div_ceil(ps) * ps).min(flen - HEADS_HEADER);
@@ -263,10 +264,10 @@ impl Heads {
             )
         };
         if p == libc::MAP_FAILED {
-            return false;
+            return None;
         }
         self.hi.store(used as u32, Ordering::Release);
-        true
+        Some(got)
     }
 
     #[cfg(not(unix))]
@@ -483,6 +484,18 @@ pub struct HistCol {
     top: Pad<AtomicU64>,
     /// 古い区間を捨てた列 (WAL の再生が地平以前の record を足さない)
     trimmed: AtomicBool,
+    /// heads を変えた場所 (前の印から。 繋ぐ lock の下で足す)。 書き出しで差分の log に書き足す
+    head_dirty: Mutex<Vec<u32>>,
+    /// デッキの log に書き足す待ち (繋ぐ lock の下で足す)
+    deck_pending: Mutex<Vec<DeckOp>>,
+    /// 書き出した印: heads の差分の log がこの位置まで (この位置より前の entry は繋いで書き出した)
+    mark: AtomicU32,
+    /// デッキの log の印 (None = log が無い / 読めなかった)
+    deck_mark: Mutex<Option<u32>>,
+    /// 開く時に heads を戻せた印 (u64::MAX = 戻せず、 全部を繋ぎ直す)
+    restored_mark: AtomicU64,
+    /// 書き出しは 1 本ずつ (印の順)
+    ckpt_lock: Mutex<()>,
 }
 
 impl Drop for HistCol {
@@ -512,6 +525,8 @@ const LINK_CHUNK: u32 = 256;
 struct EDeck {
     diffs: Vec<Diff>,
     snaps: Vec<(usize, Vec<u32>)>,
+    /// この時刻以下の差分は最初の束に畳んだ (古い区間を捨てた時)。 これ以下の時刻の差分は足さない (繋ぎ直しで同じ物が来る)
+    floor: u64,
 }
 
 impl EDeck {
@@ -535,6 +550,9 @@ impl EDeck {
 
     /// 差分を 1 つ足す (時刻の順の位置に。 普通は末尾)。 控えより前に入ったら、 そこより後の控えを捨てる。 間隔が来たら控えを置く。
     fn push(&mut self, x: Diff, kmin: usize) {
+        if x.time <= self.floor && self.floor > 0 {
+            return;
+        }
         let key = (x.time, x.idx_in >> 1);
         let pos = if self.diffs.last().is_none_or(|y| (y.time, y.idx_in >> 1) < key) {
             self.diffs.len()
@@ -589,7 +607,30 @@ impl EDeck {
                 snaps.push((n, m));
             }
         }
-        EDeck { diffs, snaps }
+        EDeck { diffs, snaps, floor: 0 }
+    }
+
+    /// 最初の束 (位置 0 の控え、 無ければ空)。
+    fn init(&self) -> Vec<u32> {
+        match self.snaps.first() {
+            Some((0, m)) => m.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// 時刻 `h` 以下の差分を最初の束に畳む (古い区間を捨てた時: 地平 h 以後の答えは同じ)。
+    fn compact(&mut self, h: u64, kmin: usize) {
+        let k = self.diffs.partition_point(|x| x.time <= h);
+        if k == 0 {
+            self.floor = self.floor.max(h);
+            return;
+        }
+        let mut init = self.members_upto(k);
+        init.sort_unstable();
+        let rest = self.diffs.split_off(k);
+        let mut d = EDeck::from_sorted_with(init, rest, kmin);
+        d.floor = self.floor.max(h);
+        *self = d;
     }
 
     fn bytes(&self) -> usize {
@@ -603,6 +644,130 @@ fn entry_path(dir: &Path, hid: u16) -> PathBuf {
 
 fn section_path(dir: &Path, hid: u16, k: u32) -> PathBuf {
     dir.join("hist").join(format!("{hid:04}.{k:06}.sec"))
+}
+
+fn hlog_path(dir: &Path, hid: u16) -> PathBuf {
+    dir.join("hist").join(format!("{hid:04}.hlog"))
+}
+
+fn deck_path(dir: &Path, hid: u16) -> PathBuf {
+    dir.join("hist").join(format!("{hid:04}.deck"))
+}
+
+fn deck_tmp_path(dir: &Path, hid: u16) -> PathBuf {
+    dir.join("hist").join(format!("{hid:04}.deck.tmp"))
+}
+
+/// 書き足す file の 1 件の確かめ (FNV-1a 64)。 途中で切れた / 壊れた書き足しを見分ける。
+fn sum64(b: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &x in b {
+        h ^= u64::from(x);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// 書き足す file の 1 件: kind・長さ・中身・確かめ。
+fn put_record(out: &mut Vec<u8>, kind: u32, payload: &[u8]) {
+    out.extend_from_slice(&kind.to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(payload);
+    let mut c = Vec::with_capacity(8 + payload.len());
+    c.extend_from_slice(&kind.to_le_bytes());
+    c.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    c.extend_from_slice(payload);
+    out.extend_from_slice(&sum64(&c).to_le_bytes());
+}
+
+/// 書き足す file を頭から読む: (kind, 中身, この件の終わりの offset)。 途中で切れた / 確かめの合わない所で止まる。
+fn read_records(b: &[u8], from: usize) -> Vec<(u32, &[u8], usize)> {
+    let mut out = Vec::new();
+    let mut off = from;
+    while off + 8 <= b.len() {
+        let kind = u32::from_le_bytes(b[off..off + 4].try_into().unwrap());
+        let n = u32::from_le_bytes(b[off + 4..off + 8].try_into().unwrap()) as usize;
+        let end = off + 8 + n + 8;
+        if end > b.len() || sum64(&b[off..off + 8 + n]) != u64::from_le_bytes(b[off + 8 + n..end].try_into().unwrap()) {
+            break;
+        }
+        out.push((kind, &b[off + 8..off + 8 + n], end));
+        off = end;
+    }
+    out
+}
+
+/// heads の差分の log の header と 1 件 (印 from → to、 場所ごとの heads の 32 B)。
+const HLOG_MAGIC: &[u8; 4] = b"HIL1";
+const HLOG_HEADER: usize = 32;
+const HLOG_DELTA: u32 = 1;
+/// デッキの log の header と件の種類。
+const DECK_MAGIC: &[u8; 4] = b"HDK1";
+const DECK_HEADER: usize = 32;
+const DECK_OBSERVE: u32 = 1;
+const DECK_DIFFS: u32 = 2;
+const DECK_MARK: u32 = 3;
+const DECK_RESET: u32 = 4;
+
+/// デッキの log に書き足す待ちの 1 件 (繋ぐ lock の下で足す)。
+enum DeckOp {
+    /// 値 v を見始めた (その時の並び: 最初の束 + 差分 + 控えより前を捨てた時刻)
+    Observe(u64, Vec<u32>, Vec<Diff>, u64),
+    Diff(u64, Diff),
+    /// 並びを全部捨てた
+    Reset,
+}
+
+fn observe_payload(v: u64, init: &[u32], diffs: &[Diff], floor: u64) -> Vec<u8> {
+    let mut p = Vec::with_capacity(24 + init.len() * 4 + diffs.len() * 16);
+    p.extend_from_slice(&v.to_le_bytes());
+    p.extend_from_slice(&floor.to_le_bytes());
+    p.extend_from_slice(&(init.len() as u32).to_le_bytes());
+    for e in init {
+        p.extend_from_slice(&e.to_le_bytes());
+    }
+    p.extend_from_slice(&(diffs.len() as u32).to_le_bytes());
+    for x in diffs {
+        p.extend_from_slice(&x.time.to_le_bytes());
+        p.extend_from_slice(&x.idx_in.to_le_bytes());
+        p.extend_from_slice(&x.eid.to_le_bytes());
+    }
+    p
+}
+
+/// デッキの書き足し待ちを log の件に (差分は値ごとにまとめる。 順は保つ: 見始め・全部捨てたの前後で区切る)。
+fn encode_deck_ops(ops: &[DeckOp], out: &mut Vec<u8>) {
+    let mut run: Vec<(u64, Vec<Diff>)> = Vec::new();
+    let flush = |run: &mut Vec<(u64, Vec<Diff>)>, out: &mut Vec<u8>| {
+        for (v, ds) in run.drain(..) {
+            let mut p = Vec::with_capacity(12 + ds.len() * 16);
+            p.extend_from_slice(&v.to_le_bytes());
+            p.extend_from_slice(&(ds.len() as u32).to_le_bytes());
+            for x in ds {
+                p.extend_from_slice(&x.time.to_le_bytes());
+                p.extend_from_slice(&x.idx_in.to_le_bytes());
+                p.extend_from_slice(&x.eid.to_le_bytes());
+            }
+            put_record(out, DECK_DIFFS, &p);
+        }
+    };
+    for op in ops {
+        match op {
+            DeckOp::Diff(v, x) => match run.iter_mut().find(|(w, _)| w == v) {
+                Some((_, ds)) => ds.push(*x),
+                None => run.push((*v, vec![*x])),
+            },
+            DeckOp::Observe(v, init, diffs, floor) => {
+                flush(&mut run, out);
+                put_record(out, DECK_OBSERVE, &observe_payload(*v, init, diffs, *floor));
+            }
+            DeckOp::Reset => {
+                run.clear();
+                put_record(out, DECK_RESET, &[]);
+            }
+        }
+    }
+    flush(&mut run, out);
 }
 
 fn base_path(dir: &Path, hid: u16) -> PathBuf {
@@ -764,18 +929,17 @@ impl HistCol {
     pub fn create_with(dir: &Path, hid: u16, horizon: u64, slots: u32, shift: u32) -> io::Result<Self> {
         let shift = shift.clamp(MIN_SECTION_SHIFT, 31);
         std::fs::create_dir_all(dir.join("hist"))?;
-        for p in Self::paths(dir, hid) {
-            let _ = std::fs::remove_file(p);
-        }
-        for k in section_files(dir, hid) {
-            let _ = std::fs::remove_file(section_path(dir, hid, k));
-        }
+        Self::remove_files(dir, hid);
         let meta = SegmentMap::create(&entry_path(dir, hid), HEADER, HEADER)?;
         // heads は場所の全部 (u32) を予約する (NORESERVE、 触った所だけ memory)。 宣言の後に engine の枠が伸びても (`grow_entity_cap`) 足りる
         let heads = Heads::reserve(slots)?;
         let c = HistCol::new(dir, hid, meta, shift, heads, horizon, false);
         c.write_header(0);
         c.meta.flush(0, HEADER)?;
+        // heads の差分の log (土台の heads は空 = 印 0) とデッキの log (印 0)
+        c.reset_hlog(0)?;
+        c.rewrite_decks(0)?;
+        c.restored_mark.store(0, Ordering::Release);
         Ok(c)
     }
 
@@ -834,12 +998,26 @@ impl HistCol {
         let len = len.min(end).max(u64::from(boundary_sec) << shift);
         c.len.store(len as u32, Ordering::Relaxed);
         c.linked_upto.store(len as u32, Ordering::Relaxed);
-        // heads: きれいに閉じた時に置いた file (印 = entry の数) を貼る。 合わなければ開いた後に作り直す
-        if c.heads.load(&head_path(dir, hid), len) {
-            c.heads_loaded.store(true, Ordering::Release);
-        } else {
-            c.heads_stale.store(true, Ordering::Release);
+        // heads: きれいに閉じた時に置いた file (印 S) を貼り、 その後の書き出しごとの差分 (log) を当てて、 最後に書き出した印 M の heads に
+        // する。 M より後の entry は開いた後に繋ぎ直す (`finish_open`)。 戻せなければ全部を繋ぎ直す
+        let mapped = c.mapped_end().max(len as u32);
+        match c.restore_heads(len.max(u64::from(mapped))) {
+            Some(m) => {
+                c.restored_mark.store(u64::from(m), Ordering::Release);
+                c.mark.store(m, Ordering::Release);
+                if u64::from(m) == len && readonly {
+                    c.heads_loaded.store(true, Ordering::Release);
+                } else if readonly {
+                    // readonly は繋ぎ直せない (entry を書く)
+                    c.heads_stale.store(true, Ordering::Release);
+                }
+            }
+            None => c.heads_stale.store(true, Ordering::Release),
         }
+        if !readonly {
+            let _ = std::fs::remove_file(deck_tmp_path(dir, hid));
+        }
+        c.load_decks();
         // 時計は最後の entry まで (readonly でも読む)
         let n = c.len.load(Ordering::Relaxed);
         let mut top = c.horizon();
@@ -894,6 +1072,12 @@ impl HistCol {
             settled: Pad(AtomicU64::new(horizon)),
             top: Pad(AtomicU64::new(horizon)),
             trimmed: AtomicBool::new(false),
+            head_dirty: Mutex::new(Vec::new()),
+            deck_pending: Mutex::new(Vec::new()),
+            mark: AtomicU32::new(0),
+            deck_mark: Mutex::new(None),
+            restored_mark: AtomicU64::new(u64::MAX),
+            ckpt_lock: Mutex::new(()),
         }
     }
 
@@ -933,8 +1117,16 @@ impl HistCol {
     }
 
     /// 列 `hid` の file 2 本 (宣言を外す時に engine が消す。 map は engine が閉じるまで残る)。
-    pub fn paths(dir: &Path, hid: u16) -> [PathBuf; 3] {
-        [entry_path(dir, hid), head_path(dir, hid), base_path(dir, hid)]
+    pub fn paths(dir: &Path, hid: u16) -> [PathBuf; 7] {
+        [
+            entry_path(dir, hid),
+            head_path(dir, hid),
+            base_path(dir, hid),
+            hlog_path(dir, hid),
+            deck_path(dir, hid),
+            deck_tmp_path(dir, hid),
+            base_tmp_path(dir, hid),
+        ]
     }
 
     /// 列 `hid` の file を全部消す (宣言を外した時)。
@@ -995,11 +1187,6 @@ impl HistCol {
         self.settled.load(Ordering::Acquire)
     }
 
-    /// 書き手で開いた時: heads の file を外す (貼った中身は private の写しに残る)。 閉じる時に置き直す。 置いたまま書き始めると、 途中の
-    /// flush が 「きれいに閉じた」 の印を立てた後に落ちた時、 次に開く process が古い heads を印の合う物として貼る
-    pub fn unlink_heads_file(&self) -> PathBuf {
-        head_path(&self.dir, self.hid)
-    }
 
     /// 時刻の分からない entry に付ける今 (見た最大 + 1)。
     pub fn tick(&self) -> u64 {
@@ -1222,6 +1409,7 @@ impl HistCol {
             AtomicU32::from_ptr(p as *mut u32).store(if e.is_some() { link } else { NONE }, Ordering::Release);
         }
         self.heads.hi.fetch_max(slot + 1, Ordering::AcqRel);
+        self.head_dirty.lock().unwrap_or_else(|p| p.into_inner()).push(slot);
         Ok(())
     }
 
@@ -1246,7 +1434,22 @@ impl HistCol {
             return Ok(());
         }
         self.write_out(false)?;
-        self.heads.persist(&head_path(&self.dir, self.hid), u64::from(self.len()))
+        // 土台を置き直して差分の log を空に (次に開く時は土台だけを貼る)
+        let _ck = self.ckpt_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _one = self.apply_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let l = self.linked_upto.load(Ordering::Acquire);
+        if l != self.mark.load(Ordering::Acquire) {
+            return Ok(()); // 書き出しの後に繋いだ (書き手が居た): 差分の log のまま
+        }
+        self.heads.persist(&head_path(&self.dir, self.hid), u64::from(l))?;
+        self.reset_hlog(l)?;
+        // デッキの log が並びの 2 倍より大きければ書き直す
+        let size = std::fs::metadata(deck_path(&self.dir, self.hid)).map(|m| m.len()).unwrap_or(0);
+        let live: usize = self.edecks.read().unwrap_or_else(|p| p.into_inner()).values().map(|d| d.diffs.len() * 16 + 64).sum();
+        if size > 2 * live as u64 + 4096 {
+            self.rewrite_decks(l)?;
+        }
+        Ok(())
     }
 
     /// 場所 `slot` の鎖で、 identity `eid` の最新の entry (前の住人へは最初の entry の飛び糸でたどる)。
@@ -1370,12 +1573,21 @@ impl HistCol {
                 }
                 (li + 1, le.depth + 1, jump, 0)
             }
-            None => {
-                if absent {
-                    return None; // 値の無い所を外す = 変更ではない
+            None => match self.base_of(eid) {
+                // 前の entry を捨てた identity (鎖の頭が捨てた区間 / heads が捨てる前の印のまま): 土台から続ける
+                Some(b) => {
+                    if b.value == v && extra & flag::BASE == 0 {
+                        return None; // 土台と同じ値 = 変更ではない
+                    }
+                    (NONE, (b.fd & DEPTH_MASK) + 1, NONE, 0)
                 }
-                (NONE, 0, head, flag::FIRST)
-            }
+                None => {
+                    if absent {
+                        return None; // 値の無い所を外す = 変更ではない
+                    }
+                    (NONE, 0, head, flag::FIRST)
+                }
+            },
         };
         Some(Plan {
             prev,
@@ -1384,7 +1596,7 @@ impl HistCol {
             flags: flags | flag::VALID | extra,
             disordered,
             to_head: latest.is_none() || latest.is_some_and(|(li, _)| head == li + 1),
-            old: latest.map(|(_, e)| e.value).unwrap_or(ABSENT),
+            old: latest.map(|(_, e)| e.value).or_else(|| self.base_of(eid).map(|b| b.value)).unwrap_or(ABSENT),
         })
     }
 
@@ -1396,9 +1608,9 @@ impl HistCol {
 
     /// 案 E の控えの間隔の下限。
     pub fn set_e_kmin(&self, k: usize) {
+        let _one = self.apply_lock.lock().unwrap_or_else(|p| p.into_inner());
         self.e_kmin.store(k.max(1), Ordering::Release);
-        self.edecks.write().unwrap_or_else(|p| p.into_inner()).clear();
-        self.e_observed.store(false, Ordering::SeqCst);
+        self.forget_decks();
     }
 
     /// 案 E: (係の今の遅れ, 遅れの最大, 差分の並びの memory)。
@@ -1588,7 +1800,9 @@ impl HistCol {
                 if val != ABSENT
                     && let Some(d) = decks.get_mut(&val)
                 {
-                    d.push(Diff { time: e.time, idx_in: (idx << 1) | u32::from(inn), eid: e.eid }, kmin);
+                    let x = Diff { time: e.time, idx_in: (idx << 1) | u32::from(inn), eid: e.eid };
+                    d.push(x, kmin);
+                    self.deck_pending.lock().unwrap_or_else(|p| p.into_inner()).push(DeckOp::Diff(val, x));
                 }
             }
         }
@@ -1669,6 +1883,7 @@ impl HistCol {
             for x in t {
                 d.push(x, kmin);
             }
+            self.deck_pending.lock().unwrap_or_else(|p| p.into_inner()).push(DeckOp::Observe(v, d.init(), d.diffs.clone(), d.floor));
             decks.insert(v, d);
             made += 1;
         }
@@ -1794,13 +2009,312 @@ impl HistCol {
         }
     }
 
-    /// 書き出し: header に `len` を書いて entry と heads を msync (`all` = commit 済み全域)。
-    pub fn write_out(&self, all: bool) -> io::Result<()> {
+
+    // ─── 「ここまで作った」 印 (鎖とデッキを file に置き、 開く時は印より後だけを足す) ───
+
+    /// 開く時: heads の土台 (きれいに閉じた時の file、 印 S) を貼り、 差分の log を S から順に当てて最後の印 M を返す。 各差分は当てる前に
+    /// entry と突き合わせる (heads の写しと entry が違えば、 そこで止める)。 土台も log も無ければ None。
+    fn restore_heads(&self, limit: u64) -> Option<u32> {
+        let base = self.heads.load(&head_path(&self.dir, self.hid), limit);
+        let log = std::fs::read(hlog_path(&self.dir, self.hid)).ok();
+        let log = log.filter(|b| b.len() >= HLOG_HEADER && &b[0..4] == HLOG_MAGIC && u32::from_le_bytes(b[4..8].try_into().unwrap()) == u32::from(self.hid));
+        let log_base = log.as_ref().map(|b| u64::from_le_bytes(b[8..16].try_into().unwrap()));
+        // 土台: file の印。 file が無ければ空の heads (印 0) を土台にできるのは log の土台が 0 の時だけ
+        let mut m: u64 = match (base, log_base) {
+            (Some(s), _) => s,
+            (None, Some(0)) => 0,
+            (None, _) => return None,
+        };
+        let Some(b) = log else { return Some(m as u32) };
+        if log_base != Some(m) {
+            // log は別の土台の物 (土台を置き直した後に log を置き直す前に落ちた): 土台だけ
+            return Some(m as u32);
+        }
+        for (kind, pay, _) in read_records(&b, HLOG_HEADER) {
+            if kind != HLOG_DELTA || pay.len() < 8 {
+                break;
+            }
+            let from = u32::from_le_bytes(pay[0..4].try_into().unwrap());
+            let to = u32::from_le_bytes(pay[4..8].try_into().unwrap());
+            if u64::from(from) != m || u64::from(to) < m || u64::from(to) > limit || (pay.len() - 8) % (4 + HEAD) != 0 {
+                break;
+            }
+            let recs: Vec<(u32, &[u8])> = pay[8..].chunks_exact(4 + HEAD).map(|c| (u32::from_le_bytes(c[0..4].try_into().unwrap()), &c[4..])).collect();
+            // 突き合わせ: 写しの指す entry が在り、 eid・時刻・値が同じ (捨てた区間の entry は見られないので通す)
+            let ok = recs.iter().all(|&(slot, h)| {
+                let link = u32::from_le_bytes(h[0..4].try_into().unwrap());
+                if link == NONE || self.heads.slot_ptr(slot).is_none() {
+                    return self.heads.slot_ptr(slot).is_some();
+                }
+                if link - 1 < self.boundary() {
+                    return true;
+                }
+                match self.valid(link - 1) {
+                    Some(e) => {
+                        e.eid == u32::from_le_bytes(h[4..8].try_into().unwrap())
+                            && e.time == u64::from_le_bytes(h[16..24].try_into().unwrap())
+                            && e.value == u64::from_le_bytes(h[24..32].try_into().unwrap())
+                    }
+                    None => false,
+                }
+            });
+            if !ok {
+                break;
+            }
+            for (slot, h) in recs {
+                let p = self.heads.slot_ptr(slot).expect("slot");
+                unsafe {
+                    std::ptr::copy_nonoverlapping(h[4..].as_ptr(), p.add(4), HEAD - 4);
+                    AtomicU32::from_ptr(p as *mut u32).store(u32::from_le_bytes(h[0..4].try_into().unwrap()), Ordering::Release);
+                }
+                self.heads.hi.fetch_max(slot + 1, Ordering::AcqRel);
+            }
+            m = u64::from(to);
+            if std::env::var_os("ENCHU_HIST_DEBUG").is_some() {
+                eprintln!("[hist debug] delta {from} -> {to}");
+            }
+        }
+        if std::env::var_os("ENCHU_HIST_DEBUG").is_some() {
+            eprintln!("[hist debug] restore: base {base:?} log base {log_base:?} -> mark {m} (limit {limit})");
+        }
+        Some(m as u32)
+    }
+
+    /// heads の差分の log を土台 `base` で置き直す (空にする)。
+    fn reset_hlog(&self, base: u32) -> io::Result<()> {
         if self.readonly {
             return Ok(());
         }
-        // entry を先に、 header (len) を後に。 境 (掴んだ時の) より前の区間は触らない: 捨てる側は世代を進めた後に掴んだ者が境より前を
-        // 触らないとして外す
+        let mut h = vec![0u8; HLOG_HEADER];
+        h[0..4].copy_from_slice(HLOG_MAGIC);
+        h[4..8].copy_from_slice(&u32::from(self.hid).to_le_bytes());
+        h[8..16].copy_from_slice(&u64::from(base).to_le_bytes());
+        crate::db_files::write_atomic_parts(&hlog_path(&self.dir, self.hid), &[&h])
+    }
+
+    /// 開く時: デッキの log を最後の印まで読んで並びを戻す (印より後の切れた / 壊れた書き足しは捨てる)。
+    fn load_decks(&self) {
+        let path = deck_path(&self.dir, self.hid);
+        let Ok(b) = std::fs::read(&path) else { return };
+        if b.len() < DECK_HEADER || &b[0..4] != DECK_MAGIC || u32::from_le_bytes(b[4..8].try_into().unwrap()) != u32::from(self.hid) {
+            return;
+        }
+        let recs = read_records(&b, DECK_HEADER);
+        let Some(last) = recs.iter().rposition(|r| r.0 == DECK_MARK) else { return };
+        let kmin = self.e_kmin.load(Ordering::Relaxed);
+        let mut decks: HashMap<u64, EDeck, std::hash::BuildHasherDefault<U64Hash>> = HashMap::default();
+        let mut mark = 0u32;
+        let rd = |x: &[u8], o: usize| Diff {
+            time: u64::from_le_bytes(x[o..o + 8].try_into().unwrap()),
+            idx_in: u32::from_le_bytes(x[o + 8..o + 12].try_into().unwrap()),
+            eid: u32::from_le_bytes(x[o + 12..o + 16].try_into().unwrap()),
+        };
+        for (kind, pay, _) in &recs[..=last] {
+            match *kind {
+                DECK_OBSERVE => {
+                    let v = u64::from_le_bytes(pay[0..8].try_into().unwrap());
+                    let floor = u64::from_le_bytes(pay[8..16].try_into().unwrap());
+                    let ni = u32::from_le_bytes(pay[16..20].try_into().unwrap()) as usize;
+                    let init: Vec<u32> = (0..ni).map(|i| u32::from_le_bytes(pay[20 + i * 4..24 + i * 4].try_into().unwrap())).collect();
+                    let o = 20 + ni * 4;
+                    let nd = u32::from_le_bytes(pay[o..o + 4].try_into().unwrap()) as usize;
+                    let diffs: Vec<Diff> = (0..nd).map(|i| rd(pay, o + 4 + i * 16)).collect();
+                    let mut d = EDeck::from_sorted_with(init, diffs, kmin);
+                    d.floor = floor;
+                    decks.insert(v, d);
+                }
+                DECK_DIFFS => {
+                    let v = u64::from_le_bytes(pay[0..8].try_into().unwrap());
+                    let n = u32::from_le_bytes(pay[8..12].try_into().unwrap()) as usize;
+                    if let Some(d) = decks.get_mut(&v) {
+                        for i in 0..n {
+                            d.push(rd(pay, 12 + i * 16), kmin);
+                        }
+                    }
+                }
+                DECK_MARK => mark = u32::from_le_bytes(pay[0..4].try_into().unwrap()),
+                DECK_RESET => decks.clear(),
+                _ => {}
+            }
+        }
+        if !self.readonly {
+            // 最後の印より後 (書き足しの途中で落ちた) を切る
+            if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&path) {
+                let _ = f.set_len(recs[last].2 as u64);
+                let _ = f.sync_all();
+            }
+        }
+        if !decks.is_empty() {
+            self.e_observed.store(true, Ordering::SeqCst);
+        }
+        *self.edecks.write().unwrap_or_else(|p| p.into_inner()) = decks;
+        *self.deck_mark.lock().unwrap_or_else(|p| p.into_inner()) = Some(mark);
+    }
+
+    /// デッキの log を今の並び (と印 `l`) で書き直す (呼び手が繋ぐ lock を持つ / 書き手の居ない所)。 書き足し待ちは捨てる (今の並びに入っている)。
+    fn rewrite_decks(&self, l: u32) -> io::Result<u64> {
+        if self.readonly {
+            return Ok(0);
+        }
+        let mut b = vec![0u8; DECK_HEADER];
+        b[0..4].copy_from_slice(DECK_MAGIC);
+        b[4..8].copy_from_slice(&u32::from(self.hid).to_le_bytes());
+        {
+            let decks = self.edecks.read().unwrap_or_else(|p| p.into_inner());
+            let mut vs: Vec<&u64> = decks.keys().collect();
+            vs.sort_unstable();
+            for v in vs {
+                let d = &decks[v];
+                put_record(&mut b, DECK_OBSERVE, &observe_payload(*v, &d.init(), &d.diffs, d.floor));
+            }
+        }
+        put_record(&mut b, DECK_MARK, &l.to_le_bytes());
+        let tmp = deck_tmp_path(&self.dir, self.hid);
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&b)?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, deck_path(&self.dir, self.hid))?;
+        if let Ok(d) = std::fs::File::open(self.dir.join("hist")) {
+            let _ = d.sync_all();
+        }
+        self.deck_pending.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        *self.deck_mark.lock().unwrap_or_else(|p| p.into_inner()) = Some(l);
+        Ok(b.len() as u64)
+    }
+
+    /// 開いた後 (書き手、 WAL の再生の前): 戻せた印 M より後の entry を糸なしに戻し (次に繋ぐ)、 デッキの印が M より前なら間の差分を
+    /// 足す。 戻せなかった時は全部を繋ぎ直し、 土台を置き直す。 (繋ぎ直した数, 全部を繋ぎ直したか)。
+    pub fn finish_open(&self, slot_of: impl Fn(u32) -> u32) -> io::Result<(u32, bool)> {
+        if self.readonly {
+            return Ok((0, false));
+        }
+        let rm = self.restored_mark.load(Ordering::Acquire);
+        if rm == u64::MAX {
+            self.relink(&slot_of)?;
+            self.rebase()?;
+            return Ok((self.len(), true));
+        }
+        let m = rm as u32;
+        let _one = self.apply_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let from = m.max(self.boundary());
+        // 1. 印より後の entry を場所ごとに集める (書き出していない page が抜けた穴は飛ばす。 繋いでいた物は slot_of で場所を出す)
+        let end = self.mapped_end();
+        let mut top = from;
+        let mut by_slot: HashMap<u32, Vec<u32>> = HashMap::new();
+        for idx in from..end {
+            let Some(e) = self.valid(idx) else { continue };
+            top = idx + 1;
+            if e.flags & flag::VOID != 0 {
+                continue;
+            }
+            let slot = if e.flags & flag::LAZY != 0 { e.jump } else { slot_of(e.eid) };
+            by_slot.entry(slot).or_default().push(idx);
+        }
+        self.len.fetch_max(top, Ordering::AcqRel);
+        // 2. 触られた場所ごとに、 印の heads からたどれる鎖 + 印より後の entry を時刻の順に繋ぎ直す (全部を繋ぎ直す時と同じ形を場所
+        //    ごとに: 時刻の戻る entry・重複・値の変わらない entry もそこで決まる)
+        let mut slots: Vec<u32> = by_slot.keys().copied().collect();
+        slots.sort_unstable();
+        let mut clock = self.horizon();
+        for slot in slots {
+            let mut items: Vec<(u32, u64, u32)> = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            let mut res = self.at(self.head(slot));
+            while let Some((idx, e)) = res {
+                let (mut ci, mut ce) = (idx, e);
+                loop {
+                    if seen.insert(ci) && ce.flags & flag::VOID == 0 {
+                        items.push((ce.eid, ce.time, ci));
+                    }
+                    match self.at(ce.prev) {
+                        Some((pi, pe)) if !seen.contains(&pi) => {
+                            ci = pi;
+                            ce = pe;
+                        }
+                        _ => break,
+                    }
+                }
+                res = if ce.depth == 0 { self.at(ce.jump).filter(|(ji, _)| !seen.contains(ji)) } else { None };
+            }
+            for &idx in &by_slot[&slot] {
+                if seen.insert(idx)
+                    && let Some(e) = self.valid(idx)
+                {
+                    clock = clock.max(e.time);
+                    items.push((e.eid, e.time, idx));
+                }
+            }
+            self.link_slot(slot, &mut items)?;
+        }
+        self.top.fetch_max(clock, Ordering::AcqRel);
+        self.clock.fetch_max(clock, Ordering::AcqRel);
+        // header の len まで (len が最後の entry より先: 書き出していない page が抜けた穴。 裏の係が書きかけと見て待たないように飛ばす)
+        let top = top.max(self.len());
+        self.linked_upto.store(top, Ordering::Release);
+        // 3. デッキ: 印より前の所から末尾までの差分を足す (同じ差分は並びが落とす)。 log が無ければ並びは無い
+        let dm = *self.deck_mark.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(dm) = dm {
+            let vs: Vec<u64> = {
+                let mut v: Vec<u64> = self.edecks.read().unwrap_or_else(|p| p.into_inner()).keys().copied().collect();
+                v.sort_unstable();
+                v
+            };
+            if !vs.is_empty() && dm.min(from) < top {
+                let mut add = vec![Vec::new(); vs.len()];
+                self.scan_decks(&vs, dm.min(from), top, &mut add);
+                let kmin = self.e_kmin.load(Ordering::Relaxed);
+                let mut decks = self.edecks.write().unwrap_or_else(|p| p.into_inner());
+                let mut pend = self.deck_pending.lock().unwrap_or_else(|p| p.into_inner());
+                for (v, mut a) in vs.into_iter().zip(add) {
+                    a.sort_unstable_by_key(|x| (x.time, x.idx_in >> 1));
+                    if let Some(d) = decks.get_mut(&v) {
+                        for x in a {
+                            d.push(x, kmin);
+                            pend.push(DeckOp::Diff(v, x));
+                        }
+                    }
+                }
+            }
+        }
+        if top == m {
+            self.heads_loaded.store(true, Ordering::Release);
+        }
+        Ok((top - from, false))
+    }
+
+    /// 全部を繋ぎ直した後: 今の heads を土台 (印 = 繋いだ所) に置き、 差分の log とデッキの log を置き直す。
+    pub fn rebase(&self) -> io::Result<()> {
+        if self.readonly {
+            return Ok(());
+        }
+        let _ck = self.ckpt_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _one = self.apply_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let l = self.linked_upto.load(Ordering::Acquire);
+        self.flush_sections(false)?;
+        self.heads.persist(&head_path(&self.dir, self.hid), u64::from(l))?;
+        self.reset_hlog(l)?;
+        self.head_dirty.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        self.rewrite_decks(l)?;
+        self.mark.store(l, Ordering::Release);
+        Ok(())
+    }
+
+    /// 書き出した印 (この位置より前の entry の糸・heads・デッキは file にある)。
+    pub fn checkpoint_mark(&self) -> u32 {
+        self.mark.load(Ordering::Acquire)
+    }
+
+    /// 開く時に戻せた印 (None = 全部を繋ぎ直した)。
+    pub fn restored_mark(&self) -> Option<u32> {
+        let m = self.restored_mark.load(Ordering::Acquire);
+        (m != u64::MAX).then_some(m as u32)
+    }
+
+    /// 区間の file を書き出す (`all` = commit 済み全域)。 境 (掴んだ時の) より前は触らない。
+    fn flush_sections(&self, all: bool) -> io::Result<()> {
         let from = (self.boundary() >> self.shift) as usize;
         for c in self.secs[from..].iter() {
             let p = c.load(Ordering::Acquire);
@@ -1814,6 +2328,78 @@ impl HistCol {
                 m.flush_dirty()?;
             }
         }
+        Ok(())
+    }
+
+    /// 書き出し: 印 L (繋いだ所) を決めて、 entry (区間) → デッキの log (L までの書き足し + 印) → heads の差分の log (L の heads の変わった
+    /// 場所だけ + 印) → header の順に書く。 L より前の糸・heads・デッキは file に揃う (開く時は L より後だけを繋ぎ直す)。 heads の file は
+    /// msync しない (書き出しのたびに page が書き込みを止める形に戻り、 係が場所ごとに fault を払うのを避ける): 変わった場所の 32 B だけを
+    /// log に書き足す。
+    pub fn write_out(&self, all: bool) -> io::Result<()> {
+        if self.readonly {
+            return Ok(());
+        }
+        let _ck = self.ckpt_lock.lock().unwrap_or_else(|p| p.into_inner());
+        // 印 L と、 L までの heads の変わった場所・デッキの書き足しを繋ぐ lock の下で取る (係が止まっている = L の状態)
+        let (l, slots, recs, ops) = {
+            let _one = self.apply_lock.lock().unwrap_or_else(|p| p.into_inner());
+            let l = self.linked_upto.load(Ordering::Acquire);
+            let mut slots = std::mem::take(&mut *self.head_dirty.lock().unwrap_or_else(|p| p.into_inner()));
+            slots.sort_unstable();
+            slots.dedup();
+            let mut recs = Vec::with_capacity(slots.len() * (4 + HEAD));
+            for &sl in &slots {
+                if let Some(p) = self.heads.slot_ptr(sl) {
+                    recs.extend_from_slice(&sl.to_le_bytes());
+                    recs.extend_from_slice(unsafe { std::slice::from_raw_parts(p, HEAD) });
+                }
+            }
+            let ops = std::mem::take(&mut *self.deck_pending.lock().unwrap_or_else(|p| p.into_inner()));
+            (l, slots, recs, ops)
+        };
+        let res = self.write_out_inner(all, l, &recs, &ops);
+        if res.is_err() {
+            // 書けなかった分は次の書き出しに回す (印は進めない: 次の差分は前の印から)
+            let _one = self.apply_lock.lock().unwrap_or_else(|p| p.into_inner());
+            self.head_dirty.lock().unwrap_or_else(|p| p.into_inner()).extend(slots);
+            let mut p = self.deck_pending.lock().unwrap_or_else(|p| p.into_inner());
+            let later = std::mem::take(&mut *p);
+            *p = ops;
+            p.extend(later);
+        }
+        res
+    }
+
+    fn write_out_inner(&self, all: bool, l: u32, recs: &[u8], ops: &[DeckOp]) -> io::Result<()> {
+        use std::io::Write;
+        // 1. entry (L より前の糸を file に)
+        self.flush_sections(all)?;
+        // 2. デッキの書き足しと印
+        let dm = *self.deck_mark.lock().unwrap_or_else(|p| p.into_inner());
+        if !ops.is_empty() || dm != Some(l) {
+            let mut b = Vec::new();
+            encode_deck_ops(ops, &mut b);
+            put_record(&mut b, DECK_MARK, &l.to_le_bytes());
+            let mut f = std::fs::OpenOptions::new().append(true).open(deck_path(&self.dir, self.hid))?;
+            f.write_all(&b)?;
+            f.sync_data()?;
+            *self.deck_mark.lock().unwrap_or_else(|p| p.into_inner()) = Some(l);
+        }
+        // 3. heads の差分 (前の印 → L)
+        let m = self.mark.load(Ordering::Acquire);
+        if !recs.is_empty() || m != l {
+            let mut pay = Vec::with_capacity(8 + recs.len());
+            pay.extend_from_slice(&m.to_le_bytes());
+            pay.extend_from_slice(&l.to_le_bytes());
+            pay.extend_from_slice(recs);
+            let mut b = Vec::new();
+            put_record(&mut b, HLOG_DELTA, &pay);
+            let mut f = std::fs::OpenOptions::new().append(true).open(hlog_path(&self.dir, self.hid))?;
+            f.write_all(&b)?;
+            f.sync_data()?;
+            self.mark.store(l, Ordering::Release);
+        }
+        // 4. header (len)
         self.write_header(self.len());
         self.meta.flush_all()?;
         Ok(())
@@ -1821,7 +2407,10 @@ impl HistCol {
 
     pub fn has_dirty(&self) -> bool {
         let from = (self.boundary() >> self.shift) as usize;
-        self.meta.flush_pending() || self.secs[from..].iter().any(|c| {
+        self.linked_upto.load(Ordering::Acquire) != self.mark.load(Ordering::Acquire)
+            || !self.deck_pending.lock().unwrap_or_else(|p| p.into_inner()).is_empty()
+            || self.meta.flush_pending()
+            || self.secs[from..].iter().any(|c| {
             let p = c.load(Ordering::Acquire);
             p != 0 && unsafe { &*(p as *const SegmentMap) }.flush_pending()
         })
@@ -2005,6 +2594,10 @@ impl HistCol {
     fn forget_decks(&self) {
         self.edecks.write().unwrap_or_else(|p| p.into_inner()).clear();
         self.e_observed.store(false, Ordering::SeqCst);
+        // log にも 「全部捨てた」 (前の書き足し待ちは要らない)
+        let mut p = self.deck_pending.lock().unwrap_or_else(|p| p.into_inner());
+        p.clear();
+        p.push(DeckOp::Reset);
     }
 
     /// 場所 `slot` の entry (`items`: (eid, 時刻, 位置)、 並びは問わない) で、 その場所の鎖と heads を作り直す: identity を最初の
@@ -2267,8 +2860,17 @@ impl HistCol {
             self.test_abort_point(3);
         }
         // 区間の file の無い番号 (作る前に捨てた) は無い: 区間は書いた所までしか作らない
-        // 前の境で作った並びは捨てる (作り直す時は土台から)
-        self.forget_decks();
+        // デッキは捨てた区間に合わせて古い差分を最初の束に畳み (地平以後の答えは同じ)、 log を書き直す (並びの大きさ。 履歴全体を
+        // なめない)
+        {
+            let _one = self.apply_lock.lock().unwrap_or_else(|p| p.into_inner());
+            let kmin = self.e_kmin.load(Ordering::Relaxed);
+            for d in self.edecks.write().unwrap_or_else(|p| p.into_inner()).values_mut() {
+                d.compact(h, kmin);
+            }
+            let l = self.linked_upto.load(Ordering::Acquire);
+            self.rewrite_decks(l)?;
+        }
         Ok(Some(DropReport {
             horizon: h,
             sections: k - b0,

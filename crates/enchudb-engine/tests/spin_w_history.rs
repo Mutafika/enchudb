@@ -931,10 +931,10 @@ mod power_loss {
             let h = eng.history(e, V).unwrap();
             let last = h.last().and_then(|c| c.value);
             if eng.is_live(e) {
-                assert_eq!(last, cell, "identity {e:#x}: 集まりの最新と cell");
+                assert_eq!(last, cell, "identity {e:#x}: 集まりの最新と cell {h:?} marks {:?} raw {:?}", eng.history_marks(V), eng.history_raw(e, V));
                 checked += 1;
             } else {
-                assert_eq!(last, None, "identity {e:#x}: 消えた行の最新に値が残る");
+                assert_eq!(last, None, "identity {e:#x}: 消えた行の最新に値が残る {h:?} marks {:?} raw {:?} slot-live {}", eng.history_marks(V), eng.history_raw(e, V), eng.is_live(e));
             }
         }
         let (_, obs, _, _) = eng.history_stats(V).unwrap();
@@ -1133,10 +1133,10 @@ mod power_loss {
             }
             let last = h.last().and_then(|c| c.value);
             if eng.is_live(e) {
-                assert_eq!(last, eng.get(e, V), "identity {e:#x}: 集まりの最新と cell");
+                assert_eq!(last, eng.get(e, V), "identity {e:#x}: 集まりの最新と cell {h:?} marks {:?} raw {:?}", eng.history_marks(V), eng.history_raw(e, V));
                 checked += 1;
             } else {
-                assert_eq!(last, None, "identity {e:#x}: 消えた行の最新に値が残る");
+                assert_eq!(last, None, "identity {e:#x}: 消えた行の最新に値が残る {h:?} marks {:?} raw {:?} slot-live {}", eng.history_marks(V), eng.history_raw(e, V), eng.is_live(e));
             }
         }
         drop(eng);
@@ -1320,7 +1320,6 @@ fn drop_then_crash_replays_only_after_the_horizon() {
         })
         .collect();
     let eng = reopen(&p);
-    assert_eq!(eng.history_heads_loaded(V), Ok(false), "前提: 落ちた後");
     for (i, &(e, at_mid)) in want.iter().enumerate() {
         let h = eng.history(e, V).unwrap();
         let w = if i < 4 { 4 } else { 3 };
@@ -1534,7 +1533,7 @@ fn crash_relink_voids_rewrites() {
     assert!(!st.success(), "前提: 子が落ちた");
     let a: EntityId = std::fs::read_to_string(p.join("row.txt")).unwrap().parse().unwrap();
     let eng = reopen(&p);
-    assert_eq!(eng.history_heads_loaded(V), Ok(false), "前提: 繋ぎ直した");
+    // 裏の書き出しが印を末尾まで進めていれば繋ぎ直す entry は無い (それでも答えは同じ)
     let vals: Vec<Option<u64>> = eng.history(a, V).unwrap().iter().map(|c| c.value).collect();
     assert_eq!(vals, vec![Some(1), Some(2), Some(3)]);
     let (n, observed, _, _) = eng.history_stats(V).unwrap();
@@ -1614,10 +1613,195 @@ fn drop_then_crash_keeps_rewrites_and_removals() {
     let v: Vec<u64> = txt.split(' ').map(|x| x.parse().unwrap()).collect();
     let (a, b) = (v[0], v[1]);
     let eng = reopen(&p);
-    assert_eq!(eng.history_heads_loaded(V), Ok(false), "前提: 繋ぎ直した");
     let ha: Vec<(Option<u64>, bool, bool)> = eng.history(a, V).unwrap().iter().map(|c| (c.value, c.base, c.observed)).collect();
     assert_eq!(ha, vec![(Some(1), true, false), (Some(3), false, false)], "行 a");
     let hb: Vec<(Option<u64>, bool, bool)> = eng.history(b, V).unwrap().iter().map(|c| (c.value, c.base, c.observed)).collect();
     assert_eq!(hb, vec![(Some(2), true, false), (None, false, false)], "行 b");
     assert_eq!(eng.get(b, V), None);
+}
+
+/// 印 (書き出した所まで作った鎖とデッキ) の試験の道具: 子が書いて書き出して、 さらに書いて落ちる。 親は答え (時点ごとの 1 行・デッキ) を
+/// 子が控えた物と比べる。
+mod marks {
+    use super::*;
+
+    const VALS: u64 = VALUES;
+
+    /// 子: 行 ROWS、 `rounds` 回書く。 `ckpt_at` 回目の後に書き出す (印)。 値 0..VALUES のデッキを見ておく。 終わりに答えを控えて落ちる。
+    fn child(dir: &Path, rounds: u32, ckpt_at: u32, drop_at: Option<u32>) -> ! {
+        let eng = reopen(dir);
+        let rows: Vec<EntityId> = (0..ROWS).map(|_| eng.entity_in("t").unwrap()).collect();
+        let vs: Vec<u64> = (0..VALS).collect();
+        let mut times = Vec::new();
+        for k in 0..rounds {
+            for (i, &e) in rows.iter().enumerate() {
+                eng.tie_to(e, V, ((k as usize * 3 + i) % VALS as usize) as u32);
+            }
+            if k == 1 {
+                eng.history_observe(V, &vs).unwrap();
+            }
+            times.push(eng.history_clock(V).unwrap());
+            if Some(k) == drop_at {
+                eng.delete_history_before(V, times[k as usize / 2]).unwrap();
+            }
+            if k == ckpt_at {
+                eng.history_checkpoint(V).unwrap();
+            }
+        }
+        let hz = eng.history_horizon(V).unwrap();
+        let mut lines = vec![format!("{hz}")];
+        for &t in times.iter().filter(|&&t| t >= hz) {
+            for &e in &rows {
+                lines.push(format!("r {e} {t} {}", eng.value_at(e, V, t).unwrap().value.map_or(-1, |v| v as i64)));
+            }
+            for v in 0..VALS {
+                let mut d = eng.pull_at(V, v, t).unwrap();
+                d.sort_unstable();
+                lines.push(format!("d {v} {t} {}", d.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",")));
+            }
+        }
+        std::fs::write(dir.join("answers.txt"), lines.join("\n")).unwrap();
+        std::process::abort();
+    }
+
+    fn run_child(test: &str, p: &Path, rounds: u32, ckpt_at: u32, drop_at: Option<u32>) {
+        let st = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture", "--test-threads", "1"])
+            .env("SPINW_MARK_CHILD", p.to_str().unwrap())
+            .env("SPINW_MARK_ARGS", format!("{rounds} {ckpt_at} {}", drop_at.map_or(-1, i64::from)))
+            .status()
+            .unwrap();
+        assert!(!st.success(), "前提: 子が落ちた");
+    }
+
+    fn maybe_child() {
+        if let Ok(dir) = std::env::var("SPINW_MARK_CHILD") {
+            let a: Vec<i64> = std::env::var("SPINW_MARK_ARGS").unwrap().split(' ').map(|x| x.parse().unwrap()).collect();
+            child(Path::new(&dir), a[0] as u32, a[1] as u32, (a[2] >= 0).then_some(a[2] as u32));
+        }
+    }
+
+    /// 子の控えた答えと開き直した engine を比べる。
+    fn check(eng: &Engine, p: &Path) {
+        let txt = std::fs::read_to_string(p.join("answers.txt")).unwrap();
+        let mut it = txt.lines();
+        let hz: u64 = it.next().unwrap().parse().unwrap();
+        assert_eq!(eng.history_horizon(V).unwrap(), hz);
+        let mut n = 0;
+        for line in it {
+            let f: Vec<&str> = line.split(' ').collect();
+            match f[0] {
+                "r" => {
+                    let (e, t, v): (EntityId, u64, i64) = (f[1].parse().unwrap(), f[2].parse().unwrap(), f[3].parse().unwrap());
+                    assert_eq!(eng.value_at(e, V, t).unwrap().value.map_or(-1, |x| x as i64), v, "row {e:#x} 時点 {t}");
+                }
+                _ => {
+                    let (v, t): (u64, u64) = (f[1].parse().unwrap(), f[2].parse().unwrap());
+                    let want: Vec<u64> = f.get(3).filter(|s| !s.is_empty()).map_or(Vec::new(), |s| s.split(',').map(|x| x.parse().unwrap()).collect());
+                    let mut got = eng.pull_at(V, v, t).unwrap();
+                    got.sort_unstable();
+                    assert_eq!(got, want, "デッキ v = {v} 時点 {t}");
+                }
+            }
+            n += 1;
+        }
+        assert!(n > 0);
+    }
+
+    fn file(p: &Path, suffix: &str) -> PathBuf {
+        p.join("hist").join(format!("{:04}.{suffix}", 0))
+    }
+
+    /// 書き出した後に書いて落ちる: 開く時は印より後だけを繋ぎ直し (戻せた印 = 書き出した印)、 デッキは log から戻る。 答えは落ちる前と
+    /// 同じ。 その後きれいに閉じて開けば、 繋ぎ直さずに heads とデッキが戻る。
+    #[test]
+    fn crash_after_a_checkpoint_relinks_only_after_the_mark() {
+        maybe_child();
+        let s = Scratch::new("mark_crash");
+        let p = s.db();
+        drop(create_sections(&p, false, Some(6)));
+        run_child("marks::crash_after_a_checkpoint_relinks_only_after_the_mark", &p, 20, 12, None);
+        let eng = reopen(&p);
+        let (_, restored, decks) = eng.history_marks(V).unwrap();
+        let restored = restored.expect("印から戻せた");
+        assert!(restored > 0, "書き出した印が戻らない");
+        assert_eq!(decks, VALS as usize, "デッキが log から戻らない");
+        check(&eng, &p);
+        drop(eng);
+        let eng = reopen(&p);
+        assert_eq!(eng.history_heads_loaded(V), Ok(true), "きれいに閉じた後に繋ぎ直した");
+        assert_eq!(eng.history_marks(V).unwrap().2, VALS as usize);
+        check(&eng, &p);
+    }
+
+    /// 書き足しの途中で落ちた像 (中身だけ届いた): デッキの log と heads の差分の log の末尾を切る / 確かめを壊す。 前の印に戻り、 答えは同じ。
+    #[test]
+    fn torn_logs_fall_back_to_the_previous_mark() {
+        maybe_child();
+        for cut in [1usize, 7, 40] {
+            let s = Scratch::new(&format!("mark_torn{cut}"));
+            let p = s.db();
+            drop(create_sections(&p, false, Some(6)));
+            run_child("marks::torn_logs_fall_back_to_the_previous_mark", &p, 16, 10, None);
+            for f in ["deck", "hlog"] {
+                let path = file(&p, f);
+                let len = std::fs::metadata(&path).unwrap().len();
+                let f2 = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+                f2.set_len(len.saturating_sub(cut as u64).max(32)).unwrap();
+            }
+            let eng = reopen(&p);
+            check(&eng, &p);
+        }
+    }
+
+    /// 印だけ届いた像: heads の差分が指す entry が file に無い (entry の page が届かなかった)。 差分の突き合わせで外れ、 前の印 (無ければ
+    /// 全部を繋ぎ直す) に戻る。 答えは同じ。
+    #[test]
+    fn mark_without_content_is_rejected() {
+        maybe_child();
+        let s = Scratch::new("mark_nocontent");
+        let p = s.db();
+        drop(create_sections(&p, false, Some(6)));
+        run_child("marks::mark_without_content_is_rejected", &p, 16, 10, None);
+        // 最後の差分の 1 つ目の場所の写しの値を変える (= entry の file の値と合わない) → 確かめも合わせて書き直す
+        let path = file(&p, "hlog");
+        let mut b = std::fs::read(&path).unwrap();
+        let mut off = 32;
+        let mut last = None;
+        while off + 8 <= b.len() {
+            let n = u32::from_le_bytes(b[off + 4..off + 8].try_into().unwrap()) as usize;
+            if off + 8 + n + 8 > b.len() {
+                break;
+            }
+            last = Some((off, n));
+            off += 8 + n + 8;
+        }
+        let (o, n) = last.expect("差分がある");
+        assert!(n >= 8 + 36, "前提: 差分に場所がある");
+        // 写しの値 (場所 4 B + 糸 4 + eid 4 + fd 4 + jump 4 + 時刻 8 + 値 8 の値)
+        let vo = o + 8 + 8 + 4 + 24;
+        b[vo] ^= 0x55;
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for &x in &b[o..o + 8 + n] {
+            h ^= u64::from(x);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        b[o + 8 + n..o + 16 + n].copy_from_slice(&h.to_le_bytes());
+        std::fs::write(&path, &b).unwrap();
+        let eng = reopen(&p);
+        check(&eng, &p);
+    }
+
+    /// 古い区間を捨てた (デッキの古い差分を畳んで log を書き直した) 後に書いて落ちる: 開き直しの答えとデッキは同じ。
+    #[test]
+    fn decks_survive_a_drop_and_a_crash() {
+        maybe_child();
+        let s = Scratch::new("mark_drop");
+        let p = s.db();
+        drop(create_sections(&p, false, Some(5)));
+        run_child("marks::decks_survive_a_drop_and_a_crash", &p, 24, 18, Some(14));
+        let eng = reopen(&p);
+        assert!(eng.history_sections(V).unwrap().1 > 0, "前提: 捨てた");
+        check(&eng, &p);
+    }
 }
