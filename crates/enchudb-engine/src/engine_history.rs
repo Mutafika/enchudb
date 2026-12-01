@@ -459,7 +459,7 @@ impl Engine {
     #[doc(hidden)]
     pub fn history_marks(&self, himo: &str) -> Result<(u32, Option<u32>, usize), HistError> {
         let h = self.hist_col(himo)?;
-        Ok((h.checkpoint_mark(), h.restored_mark(), h.e_deck_detail().len()))
+        Ok((h.checkpoint_mark(), h.restored_mark(), h.deck_count()))
     }
 
     /// 列 `himo` の区間の大きさ (entry の数) と、 残した最初の位置 (試験・測り用)。
