@@ -1789,6 +1789,9 @@ mod marks {
         b[o + 8 + n..o + 16 + n].copy_from_slice(&h.to_le_bytes());
         std::fs::write(&path, &b).unwrap();
         let eng = reopen(&p);
+        // 差分は捨てた: 戻せた印はその差分の印より前
+        let restored = eng.history_marks(V).unwrap().1.expect("前の印に戻る");
+        assert!(restored < to, "印だけ届いた差分を当てた (戻せた印 {restored} / 差分の印 {to})");
         check(&eng, &p);
     }
 
@@ -1804,4 +1807,39 @@ mod marks {
         assert!(eng.history_sections(V).unwrap().1 > 0, "前提: 捨てた");
         check(&eng, &p);
     }
+}
+
+/// 書き出した後に、 cell を書けなかった書き込み (戻しの 「遅くとも」 の entry が足される) をして落ちる: 開く時、 印より後に 「遅くとも」 の
+/// entry のある場所は鎖ごと繋ぎ直す (遅い道)。 書き込みと戻しが両方とも鎖に入る。
+#[test]
+#[cfg(feature = "crashsim")]
+fn crash_after_a_rolled_back_write_relinks_the_slot() {
+    if let Ok(dir) = std::env::var("SPINW_ROLLBACK_CHILD") {
+        let eng = reopen(Path::new(&dir));
+        let a = eng.entity_in("t").unwrap();
+        eng.tie_to(a, V, 1u32);
+        eng.tie_to(a, V, 2u32);
+        eng.history_checkpoint(V).unwrap();
+        eng.history_test_fail_next_cell_write(V).unwrap();
+        eng.tie_to(a, V, 3u32);
+        std::fs::write(Path::new(&dir).join("row.txt"), a.to_string()).unwrap();
+        std::process::abort();
+    }
+    let s = Scratch::new("rollbackcrash");
+    let p = s.db();
+    drop(create(&p, false));
+    let st = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "crash_after_a_rolled_back_write_relinks_the_slot", "--nocapture", "--test-threads", "1"])
+        .env("SPINW_ROLLBACK_CHILD", p.to_str().unwrap())
+        .status()
+        .unwrap();
+    assert!(!st.success(), "前提: 子が落ちた");
+    let a: EntityId = std::fs::read_to_string(p.join("row.txt")).unwrap().parse().unwrap();
+    let eng = reopen(&p);
+    // WAL の再生が書き込み (3) を当て直すので cell は 3 になりうる。 鎖には書き込みと戻しが両方入り、 最新 = cell
+    let h: Vec<(Option<u64>, bool)> = eng.history(a, V).unwrap().iter().map(|c| (c.value, c.observed)).collect();
+    assert_eq!(h[..2], [(Some(1), false), (Some(2), false)], "{h:?}");
+    assert!(h.contains(&(Some(3), false)), "書けなかった書き込みが鎖に無い: {h:?}");
+    assert!(h.contains(&(Some(2), true)), "戻しの 「遅くとも」 が鎖に無い: {h:?}");
+    assert_eq!(h.last().unwrap().0, eng.get(a, V), "最新 = cell: {h:?}");
 }

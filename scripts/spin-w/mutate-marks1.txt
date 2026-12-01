@@ -1,0 +1,23 @@
+baseline: pass 104 秒 → 1 run の上限 341 秒
+  SURVIVED 82s           P1 差分の糸の先の entry を確かめない
+  SURVIVED 69s           P2 差分の from が今の印と合うかを見ない
+  killed 15s             P3 開く時に印より後の速い道を繋がない
+  killed 63s             P4 速い道の条件を外す (いつも頭に繋ぐ)
+  SURVIVED 73s           P5 遅い道 (鎖ごと) を使わない
+  killed 60s             P6 デッキの log の末尾の確かめをしない
+  killed 77s             P7 デッキの差分を log に書き足さない
+  killed 65s             P8 見始めたデッキを log に書かない
+  killed 93s             P9 畳む所を時刻 < h に
+  killed 87s             P10 畳んだ時刻以下の差分も足す
+  killed 19s             P11 heads を変えた場所を覚えない
+  killed 112s            P12 デッキの印より前の差分を足さない (印から)
+  killed 74s             P13 書けなかった差分を戻さない
+  killed 47s             P14 書き出しで entry より先に印を書く
+  killed 67s             P15 log の土台が違っても当てる
+  killed 91s             P16 捨てた後に土台を置き直さない
+  killed 99s             P17 読んでいない並びに開いた後の差分を足さない
+killed 14 / survived 3 / その他 0
+  生き残り: P1 差分の糸の先の entry を確かめない
+  生き残り: P2 差分の from が今の印と合うかを見ない
+  生き残り: P5 遅い道 (鎖ごと) を使わない
+EXIT 1
