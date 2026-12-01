@@ -1441,8 +1441,12 @@ impl HistCol {
         if l != self.mark.load(Ordering::Acquire) {
             return Ok(()); // 書き出しの後に繋いだ (書き手が居た): 差分の log のまま
         }
-        self.heads.persist(&head_path(&self.dir, self.hid), u64::from(l))?;
-        self.reset_hlog(l)?;
+        // 差分の log が heads 全体より小さければそのまま (閉じるたびに heads 全体を書かない。 開く時は土台 + 差分)
+        let hsize = std::fs::metadata(hlog_path(&self.dir, self.hid)).map(|m| m.len()).unwrap_or(0);
+        if hsize > u64::from(self.heads.hi.load(Ordering::Acquire)) * HEAD as u64 / 2 {
+            self.heads.persist(&head_path(&self.dir, self.hid), u64::from(l))?;
+            self.reset_hlog(l)?;
+        }
         // デッキの log が並びの 2 倍より大きければ書き直す
         let size = std::fs::metadata(deck_path(&self.dir, self.hid)).map(|m| m.len()).unwrap_or(0);
         let live: usize = self.edecks.read().unwrap_or_else(|p| p.into_inner()).values().map(|d| d.diffs.len() * 16 + 64).sum();
@@ -2036,36 +2040,46 @@ impl HistCol {
             }
             let from = u32::from_le_bytes(pay[0..4].try_into().unwrap());
             let to = u32::from_le_bytes(pay[4..8].try_into().unwrap());
-            if u64::from(from) != m || u64::from(to) < m || u64::from(to) > limit || (pay.len() - 8) % (4 + HEAD) != 0 {
+            if u64::from(from) != m || u64::from(to) < m || u64::from(to) > limit || (pay.len() - 8) % 8 != 0 {
                 break;
             }
-            let recs: Vec<(u32, &[u8])> = pay[8..].chunks_exact(4 + HEAD).map(|c| (u32::from_le_bytes(c[0..4].try_into().unwrap()), &c[4..])).collect();
-            // 突き合わせ: 写しの指す entry が在り、 eid・時刻・値が同じ (捨てた区間の entry は見られないので通す)
-            let ok = recs.iter().all(|&(slot, h)| {
-                let link = u32::from_le_bytes(h[0..4].try_into().unwrap());
-                if link == NONE || self.heads.slot_ptr(slot).is_none() {
-                    return self.heads.slot_ptr(slot).is_some();
+            // (場所, 糸)。 heads の写しは糸の指す entry から作る。 突き合わせ: 糸の指す entry が在って繋いである (印より前の entry は
+            // 書き出してから差分を置いた)。 無い / 繋いでいない (印だけ届いた) なら、 そこで止める
+            let mut recs: Vec<(u32, u32, Option<Entry>)> = Vec::with_capacity((pay.len() - 8) / 8);
+            let mut ok = true;
+            for c in pay[8..].chunks_exact(8) {
+                let slot = u32::from_le_bytes(c[0..4].try_into().unwrap());
+                let link = u32::from_le_bytes(c[4..8].try_into().unwrap());
+                if self.heads.slot_ptr(slot).is_none() {
+                    ok = false;
+                    break;
                 }
-                if link - 1 < self.boundary() {
-                    return true;
+                if link == NONE {
+                    recs.push((slot, NONE, None));
+                    continue;
                 }
                 match self.valid(link - 1) {
-                    Some(e) => {
-                        e.eid == u32::from_le_bytes(h[4..8].try_into().unwrap())
-                            && e.time == u64::from_le_bytes(h[16..24].try_into().unwrap())
-                            && e.value == u64::from_le_bytes(h[24..32].try_into().unwrap())
+                    Some(e) if e.flags & (flag::LAZY | flag::VOID) == 0 && link - 1 < to => recs.push((slot, link, Some(e))),
+                    _ => {
+                        ok = false;
+                        break;
                     }
-                    None => false,
                 }
-            });
+            }
             if !ok {
                 break;
             }
-            for (slot, h) in recs {
+            for (slot, link, e) in recs {
                 let p = self.heads.slot_ptr(slot).expect("slot");
                 unsafe {
-                    std::ptr::copy_nonoverlapping(h[4..].as_ptr(), p.add(4), HEAD - 4);
-                    AtomicU32::from_ptr(p as *mut u32).store(u32::from_le_bytes(h[0..4].try_into().unwrap()), Ordering::Release);
+                    if let Some(e) = e {
+                        std::ptr::write(p.add(4) as *mut u32, e.eid);
+                        std::ptr::write(p.add(8) as *mut u32, (e.flags << 24) | (e.depth & DEPTH_MASK));
+                        std::ptr::write(p.add(12) as *mut u32, e.jump);
+                        std::ptr::write(p.add(16) as *mut u64, e.time);
+                        std::ptr::write(p.add(24) as *mut u64, e.value);
+                    }
+                    AtomicU32::from_ptr(p as *mut u32).store(link, Ordering::Release);
                 }
                 self.heads.hi.fetch_max(slot + 1, Ordering::AcqRel);
             }
@@ -2219,7 +2233,42 @@ impl HistCol {
         let mut slots: Vec<u32> = by_slot.keys().copied().collect();
         slots.sort_unstable();
         let mut clock = self.horizon();
-        for slot in slots {
+        // 速い道: 場所の新しい entry がどれも印の heads の最新より後の時刻 (普通の書き込み) なら、 鎖の頭に順に繋ぐ (書き手の後の係と
+        // 同じ)。 時刻の戻る entry のある場所だけ、 鎖ごと繋ぎ直す
+        let mut slow: Vec<u32> = Vec::new();
+        let mut fast: Vec<u32> = Vec::new();
+        for &slot in &slots {
+            let head_time = self.head_copy(slot).map_or(0, |(_, e)| e.time);
+            let ok = by_slot[&slot].iter().all(|&i| self.valid(i).is_some_and(|e| e.time > head_time && e.flags & flag::OBSERVED == 0));
+            if ok {
+                fast.extend_from_slice(&by_slot[&slot]);
+            } else {
+                slow.push(slot);
+            }
+        }
+        fast.sort_unstable();
+        for idx in fast {
+            let Some(e) = self.valid(idx) else { continue };
+            clock = clock.max(e.time);
+            let raw = if e.flags & flag::LAZY != 0 {
+                e
+            } else {
+                // 繋いでいた物は糸なしに戻す (印の heads から繋ぎ直す)
+                let r = Entry {
+                    flags: flag::VALID | flag::LAZY | (e.flags & (flag::OBSERVED | flag::DELETE | flag::BASE)),
+                    depth: 0,
+                    eid: e.eid,
+                    prev: NONE,
+                    jump: slot_of(e.eid),
+                    time: e.time,
+                    value: e.value,
+                };
+                self.write_body(idx, &r);
+                r
+            };
+            self.apply_e(idx, raw)?;
+        }
+        for slot in slow {
             let mut items: Vec<(u32, u64, u32)> = Vec::new();
             let mut seen = std::collections::HashSet::new();
             let mut res = self.at(self.head(slot));
@@ -2254,6 +2303,9 @@ impl HistCol {
         // header の len まで (len が最後の entry より先: 書き出していない page が抜けた穴。 裏の係が書きかけと見て待たないように飛ばす)
         let top = top.max(self.len());
         self.linked_upto.store(top, Ordering::Release);
+        // 繋ぎ直しで外した entry は鎖から外れている (全部を繋ぎ直す要は無い)
+        self.voided.store(false, Ordering::Release);
+        self.disordered.store(false, Ordering::Release);
         // 3. デッキ: 印より前の所から末尾までの差分を足す (同じ差分は並びが落とす)。 log が無ければ並びは無い
         let dm = *self.deck_mark.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(dm) = dm {
@@ -2302,6 +2354,32 @@ impl HistCol {
         Ok(())
     }
 
+    /// heads の土台を今の印で置き直して差分の log を空にする (log が大きくなった時 / 古い区間を捨てた後: 差分が捨てた区間の entry を
+    /// 指したまま残らないように)。 繋ぐ lock の下で、 印 = 繋いだ所の heads を置く (その前に entry を書き出す)。
+    fn rebase_heads(&self) -> io::Result<()> {
+        let _ck = self.ckpt_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _one = self.apply_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let l = self.linked_upto.load(Ordering::Acquire);
+        self.flush_sections(false)?;
+        self.heads.persist(&head_path(&self.dir, self.hid), u64::from(l))?;
+        self.reset_hlog(l)?;
+        self.head_dirty.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        self.mark.store(l, Ordering::Release);
+        // デッキの log の印が l より前なら、 書き足し待ちを書いて印を l に (heads と揃える)
+        let ops = std::mem::take(&mut *self.deck_pending.lock().unwrap_or_else(|p| p.into_inner()));
+        let mut b = Vec::new();
+        encode_deck_ops(&ops, &mut b);
+        put_record(&mut b, DECK_MARK, &l.to_le_bytes());
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().append(true).open(deck_path(&self.dir, self.hid))?;
+            f.write_all(&b)?;
+            f.sync_data()?;
+        }
+        *self.deck_mark.lock().unwrap_or_else(|p| p.into_inner()) = Some(l);
+        Ok(())
+    }
+
     /// 書き出した印 (この位置より前の entry の糸・heads・デッキは file にある)。
     pub fn checkpoint_mark(&self) -> u32 {
         self.mark.load(Ordering::Acquire)
@@ -2347,17 +2425,25 @@ impl HistCol {
             let mut slots = std::mem::take(&mut *self.head_dirty.lock().unwrap_or_else(|p| p.into_inner()));
             slots.sort_unstable();
             slots.dedup();
-            let mut recs = Vec::with_capacity(slots.len() * (4 + HEAD));
+            // (場所, 糸) の 8 B だけ (写しは開く時に糸の指す entry から作る)
+            let mut recs = Vec::with_capacity(slots.len() * 8);
             for &sl in &slots {
-                if let Some(p) = self.heads.slot_ptr(sl) {
-                    recs.extend_from_slice(&sl.to_le_bytes());
-                    recs.extend_from_slice(unsafe { std::slice::from_raw_parts(p, HEAD) });
-                }
+                recs.extend_from_slice(&sl.to_le_bytes());
+                recs.extend_from_slice(&self.head(sl).to_le_bytes());
             }
             let ops = std::mem::take(&mut *self.deck_pending.lock().unwrap_or_else(|p| p.into_inner()));
             (l, slots, recs, ops)
         };
         let res = self.write_out_inner(all, l, &recs, &ops);
+        // 差分の log が heads 全体より大きくなったら土台を置き直す (log を空に): 書き出しのたびの書き足しが heads の大きさを越えて溜まらない
+        if res.is_ok() {
+            let hsize = std::fs::metadata(hlog_path(&self.dir, self.hid)).map(|m| m.len()).unwrap_or(0);
+            let used = u64::from(self.heads.hi.load(Ordering::Acquire)) * HEAD as u64;
+            if hsize > used.max(1 << 20) {
+                drop(_ck);
+                return self.rebase_heads();
+            }
+        }
         if res.is_err() {
             // 書けなかった分は次の書き出しに回す (印は進めない: 次の差分は前の印から)
             let _one = self.apply_lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -2871,6 +2957,8 @@ impl HistCol {
             let l = self.linked_upto.load(Ordering::Acquire);
             self.rewrite_decks(l)?;
         }
+        // heads の差分が捨てた区間の entry を指さないように土台を置き直す
+        self.rebase_heads()?;
         Ok(Some(DropReport {
             horizon: h,
             sections: k - b0,

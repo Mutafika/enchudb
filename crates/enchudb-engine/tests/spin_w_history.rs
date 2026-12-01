@@ -1763,7 +1763,7 @@ mod marks {
         let p = s.db();
         drop(create_sections(&p, false, Some(6)));
         run_child("marks::mark_without_content_is_rejected", &p, 16, 10, None);
-        // 最後の差分の 1 つ目の場所の写しの値を変える (= entry の file の値と合わない) → 確かめも合わせて書き直す
+        // 最後の差分を書き換えて確かめも合わせて書き直す
         let path = file(&p, "hlog");
         let mut b = std::fs::read(&path).unwrap();
         let mut off = 32;
@@ -1777,10 +1777,10 @@ mod marks {
             off += 8 + n + 8;
         }
         let (o, n) = last.expect("差分がある");
-        assert!(n >= 8 + 36, "前提: 差分に場所がある");
-        // 写しの値 (場所 4 B + 糸 4 + eid 4 + fd 4 + jump 4 + 時刻 8 + 値 8 の値)
-        let vo = o + 8 + 8 + 4 + 24;
-        b[vo] ^= 0x55;
+        assert!(n >= 8 + 8, "前提: 差分に場所がある");
+        // 1 つ目の場所の糸を印より後の entry に向ける (= 印より前の entry が届いていない像: 糸の先が繋いでいない / 無い)
+        let to = u32::from_le_bytes(b[o + 12..o + 16].try_into().unwrap());
+        b[o + 8 + 8 + 4..o + 8 + 8 + 8].copy_from_slice(&(to + 3).to_le_bytes());
         let mut h = 0xcbf2_9ce4_8422_2325u64;
         for &x in &b[o..o + 8 + n] {
             h ^= u64::from(x);

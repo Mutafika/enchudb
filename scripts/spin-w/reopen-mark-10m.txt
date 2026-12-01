@@ -1,0 +1,20 @@
+# spin_w_reopen entries 10990007 (352 MB), written in 11.2 s; t = middle
+watch 11 values (first decks, one scan): 665 ms
+close (clean): 26 ms, process wrote 3.8 MB; heads log 4.9 -> 4.9 MB, deck log 0.0 -> 3.7 MB
+clean open (cold): 128.9 ms, heads loaded Ok(true), marks Ok((11000000, Some(11000000), 11))
+  after clean open: first value_at 452.9 µs, then median 1532 ns / p99 478388 ns; first deck (watched value, 973 rows) 52 µs, again 31 µs; 10 more watched values 0.4 ms; a value not watched before (1004 rows) 426 ms
+clean open (warm): 84.0 ms, heads loaded Ok(true), marks Ok((11000000, Some(11000000), 12))
+  after clean open: first value_at 19.5 µs, then median 970 ns / p99 17203 ns; first deck (watched value, 973 rows) 54 µs, again 32 µs; 10 more watched values 0.3 ms; a value not watched before (1004 rows) 0 ms
+open after crash, 0 changes after the mark: 591 ms (relinks after the mark), marks Ok((11000000, Some(11000000), 12))
+  after crash open: first value_at 2.5 µs, then median 843 ns / p99 1525 ns; first deck (watched value, 973 rows) 54 µs, again 30 µs; 10 more watched values 0.3 ms; a value not watched before (1004 rows) 0 ms
+[hist timing] restore: relink after the mark 100000 entries, 101 ms
+open after crash, 100000 changes after the mark: 795 ms (relinks after the mark), marks Ok((11300000, Some(11000000), 12))
+  after crash open: first value_at 3.6 µs, then median 941 ns / p99 1789 ns; first deck (watched value, 973 rows) 52 µs, again 30 µs; 10 more watched values 0.4 ms; a value not watched before (1004 rows) 0 ms
+  checkpoint after 1M changes: 104 ms, heads log +6.7 MB, deck log +0.38 MB, process wrote 192.6 MB in the checkpoint (entries msync included)
+[hist timing] restore: relink after the mark 1219 entries, 5 ms
+open after crash, 1000000 changes after the mark: 916 ms (relinks after the mark), marks Ok((13019846, Some(12298781), 12))
+  after crash open: first value_at 4.5 µs, then median 1150 ns / p99 2306 ns; first deck (watched value, 973 rows) 53 µs, again 31 µs; 10 more watched values 0.4 ms; a value not watched before (1004 rows) 0 ms
+  checkpoint after 1M changes: 89 ms, heads log +6.6 MB, deck log +0.39 MB, process wrote 192.3 MB in the checkpoint (entries msync included)
+[hist timing] restore: relink after the mark 512647 entries, 488 ms
+open after crash, 5000000 changes after the mark: 1715 ms (relinks after the mark), marks Ok((19362898, Some(17507199), 12))
+  after crash open: first value_at 5.9 µs, then median 1405 ns / p99 4834 ns; first deck (watched value, 973 rows) 54 µs, again 31 µs; 10 more watched values 0.4 ms; a value not watched before (1004 rows) 0 ms
