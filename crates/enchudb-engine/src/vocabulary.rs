@@ -70,7 +70,8 @@ struct Reclaim {
     /// #708: 参照 0 になった場所を、 その後に始まった本体の書き出しが成功するまで使い回さない ([`Vocabulary::defer_reuse`]
     /// で有効、 ディスクに書き出す DB)。 中身は場所ごとの 「書き出しを待っている印」 (0 = 待っていない、 他 = 積んだ時の epoch)。
     /// 書くのは `retired` の lock の下だけ、 読むのは `claim` (lock なし)。
-    stamps: std::sync::OnceLock<Box<[AtomicU32]>>,
+    /// #1077: page に分け、 印を立てる時に page を作る ([`PagedCounters`])。
+    stamps: std::sync::OnceLock<PagedCounters>,
     /// #708: 書き出しを待っている場所 ([`RetiredWords`])。
     retired: std::sync::Mutex<RetiredWords>,
     /// `retired.pending` の長さ (lock なしで読む目安)。
@@ -108,7 +109,8 @@ const RETIRED_WORDS_SETTLE: u32 = 65_536;
 /// #385: 参照数の置き場。 file (`vocab.refs.seg`) に置けば閉じても残り、 次に開いた時に数え直さずに使える。
 /// file を持てない backing (packed / wasm) は heap に置き、 開くたびに数える。
 enum RefStore {
-    Heap(Box<[AtomicU32]>),
+    /// #1077: page に分け、 場所を初めて触る時に page を作る ([`PagedCounters`])。
+    Heap(PagedCounters),
     /// 先頭 `REFS_HEADER` byte の後ろに場所ごとの u32。 commit した所までしか触らない。
     Mapped(Region),
 }
@@ -118,7 +120,8 @@ impl RefStore {
     #[inline]
     fn at(&self, slot: u32) -> Option<&AtomicU32> {
         match self {
-            RefStore::Heap(b) => b.get(slot as usize),
+            // 触る場所 (語を置いた場所 = 語数より前) の page だけ作る。 無い page の値は 0 なので、 作って 0 を返すのと同じ
+            RefStore::Heap(b) => b.get_or_create(slot as usize),
             RefStore::Mapped(r) => {
                 let off = REFS_HEADER + slot as usize * 4;
                 (off + 4 <= r.committed_len()).then(|| r.as_atomic_u32(off))
@@ -129,7 +132,7 @@ impl RefStore {
     /// 場所 `slot` まで参照数を置けるようにする (file は commit を伸ばす)。
     fn ensure(&self, slot: u32) -> std::io::Result<()> {
         match self {
-            RefStore::Heap(b) if (slot as usize) < b.len() => Ok(()),
+            RefStore::Heap(b) if (slot as usize) < b.len => Ok(()),
             RefStore::Heap(_) => Err(std::io::Error::new(std::io::ErrorKind::OutOfMemory, "vocab refs: slot out of range")),
             RefStore::Mapped(r) => r.ensure_committed(REFS_HEADER + (slot as usize + 1) * 4),
         }
@@ -145,6 +148,88 @@ fn zeroed_counters(n: usize) -> Box<[AtomicU32]> {
     let v = std::mem::ManuallyDrop::new(vec![0u32; n]);
     // SAFETY: AtomicU32 は u32 と大きさ・整列が同じで、 0 は正しい値。 `vec![0; n]` は len == capacity
     unsafe { Vec::from_raw_parts(v.as_ptr() as *mut AtomicU32, v.len(), v.capacity()) }.into_boxed_slice()
+}
+
+/// #1077: [`PagedCounters`] の 1 page の数え札の数 (16 KiB)。
+const COUNTER_PAGE: usize = 4096;
+
+/// #1077: 場所ごとの u32 の数え札を、 [`COUNTER_PAGE`] 個ずつの page に分けて **初めて書く時に** 作る。
+///
+/// 前 (#708 の stamps、 #385 の heap の参照数) は予約の場所の数 (`offsets_cap`) だけの `vec![0u32; n]` を作る時・開く時に
+/// 1 回で取った。 0 埋めなので実メモリは触った page だけだが、 Linux の既定 (overcommit 0) はメモリ + swap を明らかに超える
+/// 1 回の確保を断るので、 予約の大きい DB (`max_entities` 2 億 = 4 GB) をメモリの少ない machine で開けなかった。 今は
+/// 開く時に取るのは page の表 (`ceil(n / 4096)` 個の pointer、 2 億で約 400 KB) だけで、 page は使った場所の分だけ増える。
+///
+/// page を置くのは CAS (null → 新しい page)。 負けた側は自分の page を捨て、 勝った側の page を使う (同じ場所の数え札が
+/// 2 つにならない)。 無い page の読みは 0。 page は Drop で返す。
+struct PagedCounters {
+    pages: Box<[std::sync::atomic::AtomicPtr<AtomicU32>]>,
+    len: usize,
+}
+
+impl PagedCounters {
+    fn new(n: usize) -> Self {
+        let pages = (0..n.div_ceil(COUNTER_PAGE)).map(|_| std::sync::atomic::AtomicPtr::new(std::ptr::null_mut())).collect();
+        PagedCounters { pages, len: n }
+    }
+
+    #[inline]
+    fn page(&self, i: usize) -> Option<&[AtomicU32]> {
+        let p = self.pages.get(i / COUNTER_PAGE)?.load(Ordering::Acquire);
+        // SAFETY: null でない pointer は `page_or_create` が置いた COUNTER_PAGE 個の page。 Drop まで返さない
+        (!p.is_null()).then(|| unsafe { std::slice::from_raw_parts(p as *const AtomicU32, COUNTER_PAGE) })
+    }
+
+    /// 場所 `i` の数え札。 範囲外か、 page をまだ作っていない (= 値は 0) なら None。
+    #[inline]
+    fn peek(&self, i: usize) -> Option<&AtomicU32> {
+        if i >= self.len {
+            return None;
+        }
+        self.page(i).map(|p| &p[i % COUNTER_PAGE])
+    }
+
+    /// 場所 `i` の値 (page が無ければ 0)。
+    #[inline]
+    fn load(&self, i: usize, order: Ordering) -> u32 {
+        self.peek(i).map_or(0, |c| c.load(order))
+    }
+
+    /// 場所 `i` の数え札 (書くため)。 page が無ければ作る。 範囲外は None。
+    #[inline]
+    fn get_or_create(&self, i: usize) -> Option<&AtomicU32> {
+        if i >= self.len {
+            return None;
+        }
+        if let Some(p) = self.page(i) {
+            return Some(&p[i % COUNTER_PAGE]);
+        }
+        let slot = &self.pages[i / COUNTER_PAGE];
+        let fresh = Box::into_raw(zeroed_counters(COUNTER_PAGE)) as *mut AtomicU32;
+        let p = match slot.compare_exchange(std::ptr::null_mut(), fresh, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => fresh,
+            Err(won) => {
+                // 先に置かれた: 自分の page は捨てる
+                // SAFETY: `fresh` は直前に Box から取った COUNTER_PAGE 個の slice で、 誰にも渡していない
+                drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(fresh, COUNTER_PAGE)) });
+                won
+            }
+        };
+        // SAFETY: `page` と同じ
+        Some(unsafe { &*p.add(i % COUNTER_PAGE) })
+    }
+}
+
+impl Drop for PagedCounters {
+    fn drop(&mut self) {
+        for slot in self.pages.iter_mut() {
+            let p = *slot.get_mut();
+            if !p.is_null() {
+                // SAFETY: `get_or_create` が Box から置いた COUNTER_PAGE 個の slice。 &mut self なので他に読む者は居ない
+                drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(p, COUNTER_PAGE)) });
+            }
+        }
+    }
 }
 
 const MAGIC: [u8; 4] = [b'V', b'O', b'C', b'1'];
@@ -919,7 +1004,7 @@ impl Vocabulary {
                 r.write_at(0, &REFS_MAGIC);
                 (RefStore::Mapped(r), trusted)
             }
-            None => (RefStore::Heap(zeroed_counters(self.offsets_cap as usize)), false),
+            None => (RefStore::Heap(PagedCounters::new(self.offsets_cap as usize)), false),
         };
         let set = self.reclaim.set(Reclaim {
             refs: store,
@@ -1033,7 +1118,7 @@ impl Vocabulary {
             // entry でこの場所を取れる
             if cur == 1
                 && r.ready.load(Ordering::Acquire)
-                && let Some(stamp) = r.stamps.get().and_then(|s| s.get(slot as usize))
+                && let Some(stamp) = r.stamps.get().and_then(|s| s.get_or_create(slot as usize))
             {
                 let mut w = r.retired.lock().unwrap_or_else(|p| p.into_inner());
                 let e = w.epoch;
@@ -1069,7 +1154,8 @@ impl Vocabulary {
     /// すぐ使い回す (ディスクの無い store)。
     pub fn defer_reuse(&self) {
         if let Some(r) = self.reclaim.get() {
-            let _ = r.stamps.set(zeroed_counters(self.offsets_cap as usize));
+            // #1077: page の表だけ。 page は印を立てる時 (`release_slot`) に作る
+            let _ = r.stamps.set(PagedCounters::new(self.offsets_cap as usize));
         }
     }
 
@@ -1096,8 +1182,9 @@ impl Vocabulary {
         // lock の順は retired → free (free だけ取る `claim` / `unclaim` と逆にならない)
         let mut q = r.free.lock().unwrap_or_else(|p| p.into_inner());
         for (e, slot) in w.pending.drain(..n) {
+            // 印を立てた時に page は作ってある (無ければ印は 0 で、 自分の entry ではない)
             let mine = stamps
-                .get(slot as usize)
+                .peek(slot as usize)
                 .is_some_and(|s| s.compare_exchange(e, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok());
             if mine {
                 q.push_back(slot);
@@ -1199,7 +1286,7 @@ impl Vocabulary {
             // #708: 参照は 0 だが、 cell の付け替えの書き出しを待っている (待ち行列に入った後に使い直されて、 また参照 0 に
             // なった場所の古い entry)。 取らずに戻す — 待っている方の entry が、 書き出しの後に入れ直す。 印は参照を 0 に
             // する前に立つ (`release_slot`) ので、 0 を見た後のこの読みは必ず見る
-            if r.stamps.get().and_then(|s| s.get(slot as usize)).is_some_and(|s| s.load(Ordering::Acquire) != 0) {
+            if r.stamps.get().is_some_and(|s| s.load(slot as usize, Ordering::Acquire) != 0) {
                 c.store(0, Ordering::Release);
                 continue;
             }
