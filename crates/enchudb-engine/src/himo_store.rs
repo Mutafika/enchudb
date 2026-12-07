@@ -309,8 +309,8 @@ pub struct HimoStore {
     /// 初期 bucket サイズのヒント。0 は「ヒントなし、必要時に拡張」。値の上限ではない。
     pub max_values: u32,
     /// cylinder が column から populate 済みか。lazy rebuild 用。
-    /// `init`（新規 DB）も `load`（既存 DB）も **false で開始**し、 最初に引かれた時に
-    /// `ensure_cylinder_built` が立てる。 #270 以降このフラグは「組み済みか」と
+    /// `init`（新規 DB）も `load`（既存 DB）も **false で開始**し、 組む読み (範囲などは最初に引かれた時、 等値の読みは
+    /// 列を [`COLD_SCAN_BUILD_RATIO`] 回分なめた後、 #1076) の `ensure_cylinder_built` が立てる。 #270 以降このフラグは「組み済みか」と
     /// **「以後この索引を維持するか」** を兼ねる (= writer の gate、 `cyl_live` 参照)。
     cyl_built: AtomicBool,
     /// cylinder を組む時の dense の窓の始まり ([`LockFreeCylinder::set_low_base`])。 ref の紐は指す先の表の eid の
@@ -1150,7 +1150,7 @@ impl HimoStore {
     ///
     /// `cyl_built` は「組み済みか」と「以後この索引を維持するか」を兼ねる。 新規 himo は
     /// `false` で始まる (`init`) ので、 bulk load (= `pull` を一度も引かない) は誰も使わない
-    /// index を育てない。 読み手が最初に引いた時点で `ensure_cylinder_built` が Column から
+    /// index を育てない。 読み手が組む時 (#1076: 等値の読みは何回か列をなめた後) に `ensure_cylinder_built` が Column から
     /// 組むので結果は同じ — むしろ stale ゼロで組み上がる。
     ///
     /// **判定は `write_lock` を取った後**でなければならない。 `ensure_cylinder_built` は
@@ -2830,6 +2830,41 @@ mod tests {
         assert!(!hs.cyl.bucket_needs_verify(v as u64), "長い bucket は 2 回目で詰め直す");
         assert_eq!(read(v), want(&cells, v), "詰め直した後");
         assert_eq!(read(3), want(&cells, 3), "値 3");
+    }
+
+    /// #1076: 組んでいない紐のなめ (cell を atomic に読む) は、 門を通る書き手 (組んでいない紐の書き手は write_lock を取らない) と
+    /// 並んでも data race にならない。 CI の Miri の段で回す (名前は module の道まで書く)。 答えは書く前か後の値を持つ行だけ、
+    /// 書き換えない行は揺れない。 なめる間は組まない。 4 B と 8 B の列。
+    #[test]
+    fn cold_scan_reads_beside_a_writer() {
+        let n: u32 = if cfg!(miri) { 48 } else { 4_000 };
+        for wide in [false, true] {
+            let hs = if wide { make_store64(n) } else { make_store(n) };
+            for e in 0..n {
+                assert!(hs.set(e, u64::from(10 + e % 2)));
+            }
+            let evens: Vec<u32> = (0..n).step_by(2).collect();
+            std::thread::scope(|s| {
+                let hs = &hs;
+                s.spawn(move || {
+                    for round in 0..3u32 {
+                        for e in (1..n).step_by(2) {
+                            hs.set(e, u64::from(11 + (round + 1) % 2));
+                        }
+                    }
+                });
+                for _ in 0..3 {
+                    hs.scanned.store(0, Ordering::Relaxed);
+                    assert_eq!(hs.pull(10u64), evens, "書き換えない行が揺れた");
+                    assert!(hs.pull(11u64).iter().all(|e| e % 2 == 1), "値 11 を持ったことの無い行");
+                    let mut out = vec![u32::MAX];
+                    hs.pull_into(12u64, &mut out);
+                    assert!(out[1..].iter().all(|e| e % 2 == 1), "値 12 を持ったことの無い行");
+                    assert!(hs.slice_len(11u64) <= (n / 2) as usize);
+                    assert!(!hs.cylinder_built(), "なめる間に組んだ");
+                }
+            });
+        }
     }
 
     /// 読み手の詰め直しも書き手の詰め直しと同じく値の鍵の下: 詰め直しの途中 (割り込み点で止めた) に、 別の値の書き手は待たずに

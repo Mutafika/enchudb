@@ -2,8 +2,9 @@
 //! で検証する。#270。
 //!
 //! ## 何を守っているのか
-//! #270 で writer は「cylinder が未 build なら触らない」ようになった。 組むのは読み手が
-//! 最初に引いた時 (`ensure_cylinder_built` が Column を scan)。 この 2 つが並走するので、
+//! #270 で writer は「cylinder が未 build なら触らない」ようになった。 組むのは読み手 (範囲などの
+//! 読みは最初に引いた時、 等値の読みは列を何回か分なめた後、 #1076) で、 `ensure_cylinder_built` が
+//! Column を scan する。 この 2 つが並走するので、
 //! **build が「まだ Column に無い write」を見落とし、 かつ write が「もう組まれた index」に
 //! 入れ損なう** 窓があると、 その eid は `pull` から永久に消える (silent lost row)。
 //!

@@ -389,9 +389,40 @@ fn cold_and_scans_once_for_all_conditions() {
     assert!(!ro.cylinder_built("t.m"), "組んだ紐を軸にした AND が、 組んでいない紐をなめた");
 }
 
+/// AND の条件に列に書けない値 (stored 形式の +1 が溢れる `u64::MAX`) があれば、 どの行も満たさない。 値の無い行 (cell 0) に当たらない
+/// (溢れを折り返すと stored 0 = 値の無い行を拾う)。
+#[test]
+fn cold_and_with_an_unwritable_value_matches_nothing() {
+    let path = tmp_path("and_max");
+    let _c = Cleanup(path.clone());
+    {
+        let mut eng = Engine::create_with_capacity(&path, 1024).unwrap();
+        eng.define_table("t", 1024).unwrap();
+        eng.define_himo_in("t", "a", ValueType::Number, 0).unwrap();
+        eng.define_himo_in("t", "b", ValueType::Number64, 0).unwrap();
+        for i in 0..100u32 {
+            let e = eng.entity_in("t").unwrap();
+            eng.tie_to(e, "t.b", 1u32);
+            if i % 2 == 0 {
+                eng.tie_to(e, "t.a", 5u32);
+            }
+        }
+        eng.flush().unwrap();
+    }
+    let ro = Engine::open_readonly(&path).unwrap();
+    let (ha, hb) = (ro.himo_id("t.a").unwrap() as u16, ro.himo_id("t.b").unwrap() as u16);
+    assert_eq!(ro.query_by_id64(&[(ha, 5), (hb, 1)]).len(), 50, "対照");
+    assert!(ro.query_by_id64(&[(ha, u64::MAX), (hb, 1)]).is_empty());
+    assert!(ro.query_by_id64(&[(hb, 1), (ha, u64::MAX)]).is_empty());
+    assert!(ro.query_by_id64(&[(hb, u64::MAX), (ha, 5)]).is_empty());
+    assert!(ro.pull_raw("t.a", u64::MAX).is_empty());
+    assert_eq!(ro.count_value_by_id(ha, u64::MAX), 0);
+    assert!(!ro.cylinder_built("t.a") && !ro.cylinder_built("t.b"), "前提: なめの道");
+}
+
 /// 書き手と並ぶなめ: 書き手 2 本が組んでいない紐を書き換え続ける間に、 読み手がなめる。 なめの答えの行は、 読む前か読んだ後の
 /// どちらかで値を持っていた行だけ (書き手は行ごとに値 a ⇄ b を往復し、 決まった行 (偶数) は値 a のまま)。 なめる間、 書き手は
-/// 止まらない (組まない = 門を閉じない)。 data race は Miri / TSan が見る (cell は atomic に読む)。
+/// 止まらない (組まない = 門を閉じない)。 data race は lib の `himo_store::tests::cold_scan_reads_beside_a_writer` を Miri で見る (cell は atomic に読む)。
 #[test]
 fn cold_scan_runs_beside_writers() {
     let path = tmp_path("writers");
@@ -409,6 +440,13 @@ fn cold_scan_runs_beside_writers() {
     let eng = Engine::concurrentize_with_oplog(eng, 4 * 1024 * 1024).unwrap();
     let stop = std::sync::atomic::AtomicBool::new(false);
     let max_gap = std::sync::Mutex::new(std::time::Duration::ZERO);
+    // 読み手の assert が落ちても書き手を止める (止めないと scope が書き手を待ち続ける)
+    struct StopOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+    impl Drop for StopOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
     std::thread::scope(|s| {
         for w in 0..2usize {
             let (eng, rows, stop, max_gap) = (&eng, &rows, &stop, &max_gap);
@@ -430,6 +468,7 @@ fn cold_scan_runs_beside_writers() {
                 *m = (*m).max(worst);
             });
         }
+        let _stop = StopOnDrop(&stop);
         let evens: Vec<u64> = rows.iter().copied().step_by(2).collect();
         let odds: std::collections::BTreeSet<u64> = rows.iter().copied().skip(1).step_by(2).collect();
         // 1 回に 3 回なめる: 組む数に届かない回数だけ

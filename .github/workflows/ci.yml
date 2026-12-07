@@ -105,6 +105,10 @@ jobs:
       - name: miri value_locks (値の鍵と、 詰め直しの照合が並んだ書き手と data race にならないこと。 読み手の詰め直しも)
         if: matrix.part == 'rest'
         run: cargo miri test -p enchudb-engine --lib -- value_locks::tests himo_store::tests::compaction_reads himo_store::tests::read_compaction_holds_the_value_lock
+      # #1076: 組んでいない紐の等値の読みは列を atomic になめる。 門を通る書き手 (write_lock を取らない) と並んでも data race にならないこと
+      - name: miri cold scan (組んでいない紐のなめと書き手)
+        if: matrix.part == 'rest'
+        run: cargo miri test -p enchudb-engine --lib -- himo_store::tests::cold_scan_reads_beside_a_writer
 
   loom:
     name: loom (interleaving)
