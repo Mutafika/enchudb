@@ -36138,6 +36138,26 @@ impl Engine {
         (0..self.himos.len()).filter(|&h| self.himos[h].cylinder_built()).count()
     }
 
+    /// 紐 `himo` の円柱 (列ごとの in-memory index) が組まれているか (#1076: 組んでいない紐の等値の読みは列をなめる)。
+    #[doc(hidden)]
+    pub fn cylinder_built(&self, himo: &str) -> bool {
+        self.himo_id(himo).is_some_and(|i| self.himos[i].cylinder_built())
+    }
+
+    /// 紐 `himo` の円柱を今組む (#1076: 試験・計測で組んだ円柱の道を通す口。 ふつうは同じ紐を何回か引いた時に読みが組む)。
+    /// `None` なら全部の紐。
+    #[doc(hidden)]
+    pub fn build_indexes_now(&self, himo: Option<&str>) {
+        match himo {
+            Some(name) => {
+                if let Some(i) = self.himo_id(name) {
+                    self.himos[i].build_index_now();
+                }
+            }
+            None => self.himos.iter().for_each(HimoStore::build_index_now),
+        }
+    }
+
     pub fn value_type(&self, himo: &str) -> Option<ValueType> {
         self.himo_id(himo).map(|idx| self.value_types[idx])
     }
@@ -37161,17 +37181,24 @@ impl Engine {
 
     /// Column直読みフィルタ（delta 補正付き）
     fn query_column_filter(&self, conds: &[(usize, u64)]) -> Vec<u32> {
+        // #1076: 円柱を組んだ紐が条件に無ければ、 全条件の列を 1 回のなめで同時に見る (条件ごとに slice_len を引くと、 組んで
+        // いない紐はそれぞれ列をなめる)。 組んだ紐 (と、 ここで組む時に届いた紐) があれば、 その中で最小の件数の値を軸にする
+        let pairs: Vec<(&HimoStore, u64)> = conds.iter().map(|&(idx, val)| (&self.himos[idx], val)).collect();
+        if let Some(out) = crate::himo_store::scan_and_cold(&pairs) {
+            return out;
+        }
         let total = self.entities.next_eid() as usize;
-        // 各 cond の slice_len を事前計算 (per-eid 呼ばないように外出し)
-        let slice_lens: Vec<usize> = conds.iter()
-            .map(|&(idx, val)| self.himos[idx].slice_len(val))
+        // 各 cond の slice_len を事前計算 (per-eid 呼ばないように外出し)。 組んでいない紐は軸にしない (数えるとなめる。 残りの
+        // 条件として cell を読むだけ)
+        let slice_lens: Vec<Option<usize>> = conds.iter()
+            .map(|&(idx, val)| self.himos[idx].cylinder_built().then(|| self.himos[idx].slice_len(val)))
             .collect();
 
-        // pivot: 最小スライスを選ぶ
+        // pivot: 組んだ紐の中で最小スライスを選ぶ
         let mut best = 0;
         let mut best_len = usize::MAX;
-        for (i, &len) in slice_lens.iter().enumerate() {
-            if len < best_len { best_len = len; best = i; }
+        for (i, len) in slice_lens.iter().enumerate() {
+            if let Some(len) = *len && len < best_len { best_len = len; best = i; }
         }
 
         let (pivot_idx, pivot_val) = conds[best];
@@ -37186,7 +37213,7 @@ impl Engine {
             let mut pass = true;
             for (i, &(idx, val)) in conds.iter().enumerate() {
                 if i == best { continue; }
-                if slice_lens[i] >= total { continue; } // 全件 → 確実に true
+                if slice_lens[i].is_some_and(|n| n >= total) { continue; } // 全件 → 確実に true
                 if !self.himos[idx].value_eq(eid, val) { pass = false; break; }
             }
             if pass { result.push(eid); }

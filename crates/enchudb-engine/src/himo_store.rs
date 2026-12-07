@@ -194,6 +194,110 @@ const COMPACT_MIN_LEN: usize = 64;
 /// (3 回目からだと 40 本のうち前半が照らしたまま)、 100 件の bucket の範囲 0.1% の find は 2 回目からだと 6〜13% 遅い)。
 const REREAD_EARLY_LEN: usize = 1024;
 
+/// #1076: 円柱を組む値段 ÷ 列をなめる値段 (どちらも 1 行あたり)。 組んでいない紐の等値の読み (`pull` 系・`slice_len`・AND) は
+/// 組まずに列をなめて答え、 なめた cell の数の合計が 「列の長さ × これ」 に届いたら組む (スキーレンタル: 組んだ後の読みの手間を
+/// 0 と見ても、 どの回数で読みが止まっても手間は 「最初から組む」 の高々 2 倍。 1 回で捨てる process は組まない)。
+/// 測った値 (`scripts/cold-scan/NOTES.md`)。
+#[doc(hidden)]
+pub const COLD_SCAN_BUILD_RATIO: u64 = 16;
+
+/// #1076: 列の cell の atomic な読み手 (幅で分ける。 なめる loop の外で 1 回決める)。
+enum Cells<'a> {
+    W4(&'a [std::sync::atomic::AtomicU32]),
+    W8(&'a [AtomicU64]),
+}
+
+impl<'a> Cells<'a> {
+    #[inline]
+    fn of(col: &'a Column) -> Self {
+        if col.value_size == 8 { Cells::W8(col.cells_atomic_u64()) } else { Cells::W4(col.cells_atomic_u32()) }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Cells::W4(c) => c.len(),
+            Cells::W8(c) => c.len(),
+        }
+    }
+
+    /// cell `i` の stored 形式 (0 = 未設定) を Acquire で (`stored_sync` と同じ読み)。
+    #[inline(always)]
+    fn get(&self, i: usize) -> u64 {
+        match self {
+            Cells::W4(c) => u64::from(c[i].load(Ordering::Acquire)),
+            Cells::W8(c) => c[i].load(Ordering::Acquire),
+        }
+    }
+
+    /// stored 形式がちょうど `want` の cell の添字を `out` の後ろに eid の順に足す。
+    fn eq_into(&self, want: u64, out: &mut Vec<u32>) {
+        match self {
+            Cells::W4(c) => {
+                let Ok(w) = u32::try_from(want) else { return };
+                out.extend(c.iter().enumerate().filter(|(_, x)| x.load(Ordering::Acquire) == w).map(|(i, _)| i as u32));
+            }
+            Cells::W8(c) => {
+                out.extend(c.iter().enumerate().filter(|(_, x)| x.load(Ordering::Acquire) == want).map(|(i, _)| i as u32));
+            }
+        }
+    }
+
+    /// stored 形式がちょうど `want` の cell の数。
+    fn eq_count(&self, want: u64) -> usize {
+        match self {
+            Cells::W4(c) => {
+                let Ok(w) = u32::try_from(want) else { return 0 };
+                c.iter().filter(|x| x.load(Ordering::Acquire) == w).count()
+            }
+            Cells::W8(c) => c.iter().filter(|x| x.load(Ordering::Acquire) == want).count(),
+        }
+    }
+}
+
+/// #1076: 組んでいない紐の AND (同じ entity の等値の条件 `(紐, 値)` の並び) を、 全部の紐の列を 1 回のなめで同時に見て答える
+/// (fused scan)。 eid の昇順。 組んだ紐が条件にある時、 または組む時に届いた紐がある時 (その紐は組む) は `None` (呼び手は組んだ
+/// 紐の中で最小の件数の値を軸にする)。 なめた cell の数を各紐に足す。 条件が 1 つも無ければ `None`。
+pub(crate) fn scan_and_cold(conds: &[(&HimoStore, u64)]) -> Option<Vec<u32>> {
+    if conds.is_empty() {
+        return None;
+    }
+    let mut built = false;
+    for &(h, _) in conds {
+        if h.cyl_built.load(Ordering::Acquire) {
+            built = true;
+        } else if !h.cold_budget_left() {
+            h.ensure_cylinder_built();
+            built = true;
+        }
+    }
+    if built {
+        return None;
+    }
+    let mut want = Vec::with_capacity(conds.len());
+    for &(_, v) in conds {
+        // 列に書けない値 (stored 形式が溢れる) はどの cell も持たない
+        let Some(w) = v.checked_add(1) else { return Some(Vec::new()) };
+        want.push(w);
+    }
+    let cells: Vec<Cells<'_>> = conds.iter().map(|&(h, _)| Cells::of(h.col())).collect();
+    // 列の長さより先の行はその紐の値を持たない = どの条件も満たさない
+    let n = cells.iter().map(Cells::len).min().unwrap_or(0);
+    for &(h, _) in conds {
+        h.scanned.fetch_add(n as u64, Ordering::Relaxed);
+    }
+    hook::at("fused_scan");
+    let mut out = Vec::new();
+    let (first, rest) = cells.split_first().expect("conds is not empty");
+    let (w0, wrest) = want.split_first().expect("conds is not empty");
+    for i in 0..n {
+        if first.get(i) == *w0 && rest.iter().zip(wrest).all(|(c, &w)| c.get(i) == w) {
+            out.push(i as u32);
+        }
+    }
+    Some(out)
+}
+
 pub struct HimoStore {
     /// `load_lazy` で作った store では最初の `col()` まで空 (request23 D2)。
     /// `init` / `load` は構築時に埋まる。
@@ -247,6 +351,9 @@ pub struct HimoStore {
     /// 自分の entity でない値) を円柱に置いた紐は、 置く前に 「値を鍵」 に決める ([`put_bits`](HimoStore::put_bits)): その entry は
     /// 鍵 = 値で置いてあるので、 移った後に場所を鍵にすると引けない / 外す時に別の bucket の数を減らす (PR #907 の読み直し C)。
     ref_mode: AtomicU8,
+    /// #1076: 円柱を組まずに等値の読みに答えるためになめた cell の数の合計 ([`scan_cold`](HimoStore::scan_cold))。 組む値段
+    /// (列の長さ × [`COLD_SCAN_BUILD_RATIO`]) に届いたら組む。
+    scanned: AtomicU64,
 }
 
 /// 円柱の鍵をまだ決めていない (DB が世代を持つ前、 または持った後にまだ誰も読んでいない)。
@@ -657,6 +764,7 @@ impl HimoStore {
             has_gen: AtomicBool::new(false),
             gen_slots: OnceLock::new(),
             ref_mode: AtomicU8::new(REF_KEY_UNDECIDED),
+            scanned: AtomicU64::new(0),
         }
     }
 
@@ -685,6 +793,7 @@ impl HimoStore {
             has_gen: AtomicBool::new(false),
             gen_slots: OnceLock::new(),
             ref_mode: AtomicU8::new(REF_KEY_UNDECIDED),
+            scanned: AtomicU64::new(0),
         })
     }
 
@@ -717,6 +826,7 @@ impl HimoStore {
             has_gen: AtomicBool::new(false),
             gen_slots: OnceLock::new(),
             ref_mode: AtomicU8::new(REF_KEY_UNDECIDED),
+            scanned: AtomicU64::new(0),
         }
     }
 
@@ -996,6 +1106,44 @@ impl HimoStore {
             })
         });
         self.cyl_built.store(true, Ordering::Release);
+    }
+
+    /// #1076: 円柱を組んでいない紐を、 今の列の長さでもう 1 回なめても組む値段 (長さ × [`COLD_SCAN_BUILD_RATIO`]) に届かないか。
+    #[inline]
+    fn cold_budget_left(&self) -> bool {
+        let n = u64::from(self.col().count());
+        self.scanned.load(Ordering::Relaxed).saturating_add(n) <= n.saturating_mul(COLD_SCAN_BUILD_RATIO)
+    }
+
+    /// #1076: 等値の読みを、 円柱を組まずに列をなめて答えるか。 なめるなら true (なめる cell の数を足した)。 組んであれば false、
+    /// なめると組む値段に届くなら組んで false。 組まない間は門も閉じない (書き手を止めない)。 true を返した後に別の thread が
+    /// 組んでも、 列は真なので答えは同じ。
+    #[inline]
+    fn scan_cold(&self) -> bool {
+        if self.cyl_built.load(Ordering::Acquire) {
+            return false;
+        }
+        if !self.cold_budget_left() {
+            self.ensure_cylinder_built();
+            return false;
+        }
+        self.scanned.fetch_add(u64::from(self.col().count()), Ordering::Relaxed);
+        hook::at("cold_scan");
+        true
+    }
+
+    /// #1076: 組んでいない紐の等値の読み: 値がちょうど `value` の entity を `out` の後ろに eid の昇順で足す (`pull` と同じ集合。
+    /// Ref の紐も cell の値ちょうどで照らすので、 円柱の鍵の決め方 (`ref_mode`) によらない)。
+    fn scan_eq_into(&self, value: u64, out: &mut Vec<u32>) {
+        if let Some(want) = value.checked_add(1) {
+            Cells::of(self.col()).eq_into(want, out);
+        }
+    }
+
+    /// 円柱を今組む (試験・計測用: 組んだ円柱の道を通すため。 ふつうは読みが組む時を決める、 [`COLD_SCAN_BUILD_RATIO`])。
+    #[doc(hidden)]
+    pub fn build_index_now(&self) {
+        self.ensure_cylinder_built();
     }
 
     /// 維持対象の cylinder。 **未 build なら `None`** = index 操作は丸ごと no-op (#270)。
@@ -1604,7 +1752,12 @@ impl HimoStore {
     /// fast path。request12 で himo 単位 → bucket 単位に局所化）。
     pub fn pull(&self, value: impl CellValue) -> Vec<u32> {
         let Some(value) = value.cell_value() else { return Vec::new() };
-        self.ensure_cylinder_built();
+        // #1076: 組んでいない紐は組まずに列をなめる (eid の昇順 = 組んだ直後の円柱の読みと同じ順)
+        if self.scan_cold() {
+            let mut out = Vec::new();
+            self.scan_eq_into(value, &mut out);
+            return out;
+        }
         // #899: Ref の紐は場所の bucket (鍵)。 bit は写した後で読み直す (`with_ref_bits`)
         let (mut raw, needs_verify, bits) = self.with_ref_bits(|bits| {
             let Some(key) = ref_key(bits, value) else { return (Vec::new(), false, bits) };
@@ -1640,7 +1793,10 @@ impl HimoStore {
     /// 作らない)。 足した分の並びと verify は `pull` と同じ (verify した bucket だけ eid の昇順・重複なし)。
     pub fn pull_into(&self, value: impl CellValue, out: &mut Vec<u32>) {
         let Some(value) = value.cell_value() else { return };
-        self.ensure_cylinder_built();
+        // #1076: 組んでいない紐は組まずに列をなめる
+        if self.scan_cold() {
+            return self.scan_eq_into(value, out);
+        }
         let start = out.len();
         // #899: Ref の紐は場所の bucket (鍵)。 bit は写した後で読み直す (`with_ref_bits`)
         let (needs_verify, bits) = self.with_ref_bits(|bits| {
@@ -1726,6 +1882,13 @@ impl HimoStore {
             }
             if below == Some(0) {
                 return (false, bits);
+            }
+            // #1076: 組んでいない紐は組まずに列をなめる (下で世代の条件と照らす)
+            if self.scan_cold() {
+                let mask = (1u64 << bits) - 1;
+                let c = Cells::of(self.col());
+                out.extend((0..c.len()).filter(|&e| c.get(e).checked_sub(1).is_some_and(|v| v & mask == u64::from(slot))).map(|e| e as u32));
+                return (true, bits);
             }
             self.ensure_cylinder_built();
             let key = u64::from(slot);
@@ -1991,7 +2154,10 @@ impl HimoStore {
     /// 最小スライスを正しく選べる。
     pub fn slice_len(&self, value: impl CellValue) -> usize {
         let Some(value) = value.cell_value() else { return 0 };
-        self.ensure_cylinder_built();
+        // #1076: 組んでいない紐は組まずに列をなめて数える
+        if self.scan_cold() {
+            return value.checked_add(1).map_or(0, |want| Cells::of(self.col()).eq_count(want));
+        }
         // #899: 鍵が場所の紐の bucket の live は世代を問わない数。 live を使うのは、 世代 0 の値 (鍵 = 値) で、 その場所に世代 > 0
         // の entry を置いたことが無い時だけ (それ以外は引いて数える。 使い回した場所の数だけ = 使い回していない場所の数は O(1)、 PR
         // #907 の読み直し D)。 印は live を読んだ **後** で見る (live の store は Release、 ここは Acquire: 最初の世代 > 0 の entry を
