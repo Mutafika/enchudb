@@ -11,6 +11,7 @@
 //! wcost <db>               tie_to 1 本の値段 (組んでいない列 / 組んだ列) (db に書く。 写しで回す)
 //! andlong <db> <reps>      組んだ紐を軸に、 組んでいない一意の列を照らす AND を 1, 2, 4, .., 128 回 (長く生きる process の
 //!                          AND: 軸は件数の多い h (50%) と少ない n (1%)。 軸は範囲の数で組ませる = master も branch も組む)
+//! andk  <db> <reps> <k>    andlong の k 回だけ (組む回の前後を測る)
 //! ```
 //!
 //! master と比べる時は、 master を別の CARGO_TARGET_DIR で組む (2 つの worktree が 1 つの target dir を使うと、 cargo は
@@ -229,28 +230,36 @@ fn wcost(db: &str) {
     run("built");
 }
 
+/// 組んだ紐を軸に、 組んでいない一意の列 (t.id) を照らす AND を `k` 回 (開いてから) の合計と、 その後に組んだ紐の数。
+fn and_k(db: &str, reps: usize, pivot: &str, pv: u64, k: usize) -> (f64, usize) {
+    let mut tot = Vec::new();
+    let mut built = 0;
+    for _ in 0..reps {
+        let ro = Engine::open_readonly(db).unwrap();
+        let (hp, hc) = (ro.himo_id(pivot).unwrap() as u16, ro.himo_id("t.id").unwrap() as u16);
+        let rows = u64::from(ro.column_len_by_id(hc));
+        // 軸は別の読みで組まれている (範囲の数は master も branch も最初に組む)
+        std::hint::black_box(ro.count_range_by_id(hp, 0, u64::MAX));
+        let t = Instant::now();
+        for i in 0..k {
+            // 一意の列の別の行 (軸の値を持つかは問わない)
+            let id = (rows / 2 + i as u64 * 7) % rows;
+            std::hint::black_box(ro.query_by_id64(&[(hp, pv), (hc, id)]));
+        }
+        tot.push(ns(t.elapsed()));
+        built = ro.himos_with_cylinder_built();
+    }
+    (med(tot), built)
+}
+
+const AND_PIVOTS: [(&str, u64); 2] = [("t.h", 0), ("t.n", 7)];
+
 fn andlong(db: &str, reps: usize) {
-    let rows = Engine::open_readonly(db).unwrap().column_len_by_id(Engine::open_readonly(db).unwrap().himo_id("t.id").unwrap() as u16);
-    for (pivot, pv) in [("t.h", 0u64), ("t.n", 7)] {
+    for (pivot, pv) in AND_PIVOTS {
         let mut k = 1;
         while k <= 128 {
-            let mut tot = Vec::new();
-            let mut built = 0;
-            for _ in 0..reps {
-                let ro = Engine::open_readonly(db).unwrap();
-                let (hp, hc) = (ro.himo_id(pivot).unwrap() as u16, ro.himo_id("t.id").unwrap() as u16);
-                // 軸は別の読みで組まれている (範囲の数は master も branch も最初に組む)
-                std::hint::black_box(ro.count_range_by_id(hp, 0, u64::MAX));
-                let t = Instant::now();
-                for i in 0..k {
-                    // 一意の列の別の行 (軸の値を持つかは問わない)
-                    let id = (u64::from(rows) / 2 + i as u64 * 7) % u64::from(rows);
-                    std::hint::black_box(ro.query_by_id64(&[(hp, pv), (hc, id)]));
-                }
-                tot.push(ns(t.elapsed()));
-                built = ro.himos_with_cylinder_built();
-            }
-            println!("andlong {pivot} k={k} med_ns={:.0} built_himos={built}", med(tot));
+            let (t, built) = and_k(db, reps, pivot, pv, k);
+            println!("andlong {pivot} k={k} med_ns={t:.0} built_himos={built}");
             k *= 2;
         }
     }
@@ -265,6 +274,13 @@ fn main() {
         "stall" => stall(&a[2], a[3].parse().unwrap()),
         "wcost" => wcost(&a[2]),
         "andlong" => andlong(&a[2], a[3].parse().unwrap()),
+        "andk" => {
+            for (pivot, pv) in AND_PIVOTS {
+                let k: usize = a[4].parse().unwrap();
+                let (t, built) = and_k(&a[2], a[3].parse().unwrap(), pivot, pv, k);
+                println!("andlong {pivot} k={k} med_ns={t:.0} built_himos={built}");
+            }
+        }
         m => panic!("mode {m}"),
     }
 }
