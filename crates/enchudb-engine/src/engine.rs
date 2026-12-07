@@ -37191,15 +37191,31 @@ impl Engine {
         let total = self.entities.next_eid() as usize;
         // 各 cond の slice_len を事前計算 (per-eid 呼ばないように外出し)。 組んでいない紐は軸にしない (数えるとなめる。 残りの
         // 条件として cell を読むだけ)
-        let slice_lens: Vec<Option<usize>> = conds.iter()
+        let mut slice_lens: Vec<Option<usize>> = conds.iter()
             .map(|&(idx, val)| self.himos[idx].cylinder_built().then(|| self.himos[idx].slice_len(val)))
             .collect();
 
         // pivot: 組んだ紐の中で最小スライスを選ぶ
-        let mut best = 0;
-        let mut best_len = usize::MAX;
-        for (i, len) in slice_lens.iter().enumerate() {
-            if let Some(len) = *len && len < best_len { best_len = len; best = i; }
+        let pick = |slice_lens: &[Option<usize>]| {
+            let mut best = 0;
+            let mut best_len = usize::MAX;
+            for (i, len) in slice_lens.iter().enumerate() {
+                if let Some(len) = *len && len < best_len { best_len = len; best = i; }
+            }
+            (best, best_len)
+        };
+        let (mut best, best_len) = pick(&slice_lens);
+        // #1076: 組んでいない紐は軸の件数だけ cell を照らす。 照らす分をなめた数に足し (でないと、 その紐はこの形の AND では
+        // いつまでも組まれず、 件数の多い軸で照らし続ける)、 組む値段に届いた紐はここで組んで軸の候補に入れる
+        let mut built_now = false;
+        for (i, &(idx, val)) in conds.iter().enumerate() {
+            if slice_lens[i].is_none() && self.himos[idx].charge_cold_checks(best_len) {
+                slice_lens[i] = Some(self.himos[idx].slice_len(val));
+                built_now = true;
+            }
+        }
+        if built_now {
+            best = pick(&slice_lens).0;
         }
 
         let (pivot_idx, pivot_val) = conds[best];

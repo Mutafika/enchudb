@@ -382,14 +382,62 @@ fn cold_and_scans_once_for_all_conditions() {
         assert_eq!(ro.query_by_id64(&[(hn, 2), (hm, 1)]), want, "{k} 回目");
         assert!(!ro.cylinder_built("t.n") && !ro.cylinder_built("t.m"), "{k} 回目の AND で組んだ (条件ごとになめている)");
     }
-    // t.n はもう組む数に届いた: 次の AND が t.n を組み、 t.m (組んでいない) は軸にしない
+    // t.n はもう組む数に届いた: 次の AND が t.n を組んで軸にする。 t.m は軸の件数 (300) だけ照らす分 (× 16 cell = 4800) を足され、
+    // fused scan の RATIO - 1 回分 (列の長さ 2100 ずつ) と合わせて組む値段 (2100 × RATIO) を越えるので、 同じ AND で組んで軸の候補に入る
     assert_eq!(ro.query_by_id64(&[(hn, 2), (hm, 1)]), want);
     assert!(ro.cylinder_built("t.n"), "組む数に届いた紐を組んでいない");
-    assert!(!ro.cylinder_built("t.m"), "組んだ紐があるのに、 組んでいない紐を数えた (なめた)");
-    for _ in 0..3 * COLD_SCAN_BUILD_RATIO {
+    assert!(ro.cylinder_built("t.m"), "照らした数を足していない (組んだ紐を軸にした AND では組まれない)");
+    for _ in 0..3 {
         assert_eq!(ro.query_by_id64(&[(hm, 1), (hn, 2)]), want);
     }
-    assert!(!ro.cylinder_built("t.m"), "組んだ紐を軸にした AND が、 組んでいない紐をなめた");
+}
+
+/// 組んだ紐 A を軸に、 組んでいない紐 B を照らす AND を繰り返す (長く生きる process で、 A は別の読みで組まれ、 B は 1 条件では
+/// 引かれない)。 照らした件数 (cell の読み 1 件 = cache line 1 本 = 16 cell) を B のなめた数に足し、 「列の長さ × RATIO」 を
+/// 越える回で B を組む (以後は B の 1 件を軸にする)。 軸の件数が多い形 (2 回目で組む) と少ない形 (もっと後) の両方。 組む前も後も
+/// 答えは同じ。
+#[test]
+fn and_with_a_built_pivot_builds_the_checked_column() {
+    const N: u32 = 24_000;
+    let path = tmp_path("and_pivot");
+    let _c = Cleanup(path.clone());
+    let rows: Vec<u64> = {
+        let mut eng = Engine::create_with_capacity(&path, 65_536).unwrap();
+        eng.define_table("t", 65_536).unwrap();
+        for c in ["a", "s", "b", "b2"] {
+            eng.define_himo_in("t", c, ValueType::Number, 0).unwrap();
+        }
+        let rows = (0..N)
+            .map(|i| {
+                let e = eng.entity_in("t").unwrap();
+                eng.tie_to(e, "t.a", i % 2);
+                eng.tie_to(e, "t.s", i % 100);
+                eng.tie_to(e, "t.b", i);
+                eng.tie_to(e, "t.b2", i);
+                e
+            })
+            .collect();
+        eng.flush().unwrap();
+        rows
+    };
+    let ro = Engine::open_readonly(&path).unwrap();
+    // 軸の紐は別の読みで組まれている
+    ro.build_indexes_now(Some("t.a"));
+    ro.build_indexes_now(Some("t.s"));
+    let id = |c: &str| ro.himo_id(c).unwrap() as u16;
+    for (pivot, pv, checked, hits) in [("t.a", 0u64, "t.b", N / 2), ("t.s", 4, "t.b2", N / 100)] {
+        let (hp, hc) = (id(pivot), id(checked));
+        let n = u64::from(ro.column_len_by_id(hc));
+        let per = u64::from(hits) * 16;
+        // k 回目の前の数は (k - 1) × per。 k × per > n × RATIO になる k で組む
+        let k_build = n * COLD_SCAN_BUILD_RATIO / per + 1;
+        let want = vec![rows[4]];
+        for k in 1..=k_build + 2 {
+            assert_eq!(ro.query_by_id64(&[(hp, pv), (hc, 4)]), want, "{pivot} を軸に {checked} を照らす {k} 回目");
+            assert_eq!(ro.cylinder_built(checked), k >= k_build, "{checked}: {k} 回目 (組むのは {k_build} 回目)");
+        }
+        assert_eq!(ro.query_by_id64(&[(hc, 4), (hp, pv)]), want, "組んだ後 (条件の順を入れ替えても)");
+    }
 }
 
 /// AND の条件に列に書けない値 (stored 形式の +1 が溢れる `u64::MAX`) があれば、 どの行も満たさない。 値の無い行 (cell 0) に当たらない

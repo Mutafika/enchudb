@@ -4,11 +4,13 @@
 //! 実行: cargo run --release -p enchudb-engine --example issue1076_cold_scan_bench -- <mode> <db> <n>
 //!
 //! ```text
-//! gen   <db> <rows>        表 t (tag: Tag 1000 語 / r: Ref → u (5000 行) / n: Number 100 種 / id: Number 一意)
+//! gen   <db> <rows>        表 t (tag: Tag 1000 語 / r: Ref → u (5000 行) / n: Number 100 種 / id: Number 一意 / h: Number 2 種)
 //! first <db> <reps>        開いたばかりの読み手の最初の 1 問 (pull_raw / count / 2 条件の AND)、 中央値と最小
 //! long  <db> <reps>        同じ列を 1, 2, 4, .., 64 回引いた合計 (開いてから)、 と組んだ後の pull_raw 1 件
 //! stall <db> <writers>     書き手が書いている最中の最初の読みで、 書き手の tie の間の最大 (db に書く。 写しで回す)
 //! wcost <db>               tie_to 1 本の値段 (組んでいない列 / 組んだ列) (db に書く。 写しで回す)
+//! andlong <db> <reps>      組んだ紐を軸に、 組んでいない一意の列を照らす AND を 1, 2, 4, .., 128 回 (長く生きる process の
+//!                          AND: 軸は件数の多い h (50%) と少ない n (1%)。 軸は範囲の数で組ませる = master も branch も組む)
 //! ```
 //!
 //! master と比べる時は、 master を別の CARGO_TARGET_DIR で組む (2 つの worktree が 1 つの target dir を使うと、 cargo は
@@ -40,6 +42,7 @@ fn generate(db: &str, rows: u64) {
     eng.define_ref_in("t", "r", "u").unwrap();
     eng.define_himo_in("t", "n", ValueType::Number, 0).unwrap();
     eng.define_himo_in("t", "id", ValueType::Number, 0).unwrap();
+    eng.define_himo_in("t", "h", ValueType::Number, 0).unwrap();
     let us: Vec<u64> = (0..TARGETS)
         .map(|i| {
             let u = eng.entity_in("u").unwrap();
@@ -58,6 +61,7 @@ fn generate(db: &str, rows: u64) {
         eng.tie_ref_to(e, "t.r", us[((x >> 20) % TARGETS) as usize]);
         eng.tie_to(e, "t.n", ((x >> 40) % NUMS) as u32);
         eng.tie_to(e, "t.id", i as u32);
+        eng.tie_to(e, "t.h", (x >> 50) as u32 % 2);
     }
     eng.flush().unwrap();
 }
@@ -225,6 +229,33 @@ fn wcost(db: &str) {
     run("built");
 }
 
+fn andlong(db: &str, reps: usize) {
+    let rows = Engine::open_readonly(db).unwrap().column_len_by_id(Engine::open_readonly(db).unwrap().himo_id("t.id").unwrap() as u16);
+    for (pivot, pv) in [("t.h", 0u64), ("t.n", 7)] {
+        let mut k = 1;
+        while k <= 128 {
+            let mut tot = Vec::new();
+            let mut built = 0;
+            for _ in 0..reps {
+                let ro = Engine::open_readonly(db).unwrap();
+                let (hp, hc) = (ro.himo_id(pivot).unwrap() as u16, ro.himo_id("t.id").unwrap() as u16);
+                // 軸は別の読みで組まれている (範囲の数は master も branch も最初に組む)
+                std::hint::black_box(ro.count_range_by_id(hp, 0, u64::MAX));
+                let t = Instant::now();
+                for i in 0..k {
+                    // 一意の列の別の行 (軸の値を持つかは問わない)
+                    let id = (u64::from(rows) / 2 + i as u64 * 7) % u64::from(rows);
+                    std::hint::black_box(ro.query_by_id64(&[(hp, pv), (hc, id)]));
+                }
+                tot.push(ns(t.elapsed()));
+                built = ro.himos_with_cylinder_built();
+            }
+            println!("andlong {pivot} k={k} med_ns={:.0} built_himos={built}", med(tot));
+            k *= 2;
+        }
+    }
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     match a[1].as_str() {
@@ -233,6 +264,7 @@ fn main() {
         "long" => long(&a[2], a[3].parse().unwrap()),
         "stall" => stall(&a[2], a[3].parse().unwrap()),
         "wcost" => wcost(&a[2]),
+        "andlong" => andlong(&a[2], a[3].parse().unwrap()),
         m => panic!("mode {m}"),
     }
 }

@@ -258,16 +258,20 @@ impl<'a> Cells<'a> {
 
 /// #1076: 組んでいない紐の AND (同じ entity の等値の条件 `(紐, 値)` の並び) を、 全部の紐の列を 1 回のなめで同時に見て答える
 /// (fused scan)。 eid の昇順。 組んだ紐が条件にある時、 または組む時に届いた紐がある時 (その紐は組む) は `None` (呼び手は組んだ
-/// 紐の中で最小の件数の値を軸にする)。 なめた cell の数を各紐に足す。 条件が 1 つも無ければ `None`。
+/// 紐の中で最小の件数の値を軸にし、 組んでいない紐は照らした件数を数える、 `HimoStore::charge_cold_checks`)。 なめた cell の数を
+/// 各紐に足す。 条件が 1 つも無ければ `None`。
 pub(crate) fn scan_and_cold(conds: &[(&HimoStore, u64)]) -> Option<Vec<u32>> {
     if conds.is_empty() {
         return None;
     }
+    // 組んだ紐があれば軸はそれ (組んでいない紐はなめずに照らすだけ。 照らした分は呼び手が数える)
+    if conds.iter().any(|&(h, _)| h.cyl_built.load(Ordering::Acquire)) {
+        return None;
+    }
+    // 全部の列をなめる: なめると組む値段に届く紐はここで組む (呼び手はそれを軸にする)
     let mut built = false;
     for &(h, _) in conds {
-        if h.cyl_built.load(Ordering::Acquire) {
-            built = true;
-        } else if !h.cold_budget_left() {
+        if !h.cold_budget_left() {
             h.ensure_cylinder_built();
             built = true;
         }
@@ -1114,6 +1118,28 @@ impl HimoStore {
     fn cold_budget_left(&self) -> bool {
         let n = u64::from(self.col().count());
         self.scanned.load(Ordering::Relaxed).saturating_add(n) <= n.saturating_mul(COLD_SCAN_BUILD_RATIO)
+    }
+
+    /// #1076: 組んだ紐を軸にした AND が、 この (組んでいない) 紐の cell を `checks` 件照らす分を、 なめた数に足す。 照らす 1 件は
+    /// 軸の entry を 1 つ写して、 飛び飛びの cell を 1 つ読む (cache line 1 本)。 line に入る cell の数 (4 B 列 16 / 8 B 列 8) で
+    /// 数える (測った 1 件の値段は、 列を 1 cell なめる値段の 10〜14 倍: 100 万行・1000 万行、 軸の件数 1% / 50%)。 列の長さで頭打ち
+    /// にしない (軸を写す分は列の長さによらない。 頭打ちにすると件数の多い軸で 1 回 5 倍ほど少なく数える)。 多めに数える側に寄せる:
+    /// 早く組んでも master (最初の読みで組む) より高くはならず、 少なく数えると 「高々 2 倍」 が崩れる。 足すと組む値段に届くなら
+    /// 組んで true (呼び手は軸の候補に入れる)。 組んであれば何もしないで false。
+    pub(crate) fn charge_cold_checks(&self, checks: usize) -> bool {
+        if self.cyl_built.load(Ordering::Acquire) {
+            return false;
+        }
+        let col = self.col();
+        let n = u64::from(col.count());
+        let per_line = u64::from(64 / col.value_size.max(1));
+        let cells = (checks as u64).saturating_mul(per_line);
+        if self.scanned.load(Ordering::Relaxed).saturating_add(cells) > n.saturating_mul(COLD_SCAN_BUILD_RATIO) {
+            self.ensure_cylinder_built();
+            return true;
+        }
+        self.scanned.fetch_add(cells, Ordering::Relaxed);
+        false
     }
 
     /// #1076: 等値の読みを、 円柱を組まずに列をなめて答えるか。 なめるなら true (なめる cell の数を足した)。 組んであれば false、
