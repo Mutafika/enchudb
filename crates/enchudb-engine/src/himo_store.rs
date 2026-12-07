@@ -197,7 +197,8 @@ const REREAD_EARLY_LEN: usize = 1024;
 /// #1076: 円柱を組む値段 ÷ 列をなめる値段 (どちらも 1 行あたり)。 組んでいない紐の等値の読み (`pull` 系・`slice_len`・AND) は
 /// 組まずに列をなめて答え、 なめた cell の数の合計が 「列の長さ × これ」 に届いたら組む (スキーレンタル: 組んだ後の読みの手間を
 /// 0 と見ても、 どの回数で読みが止まっても手間は 「最初から組む」 の高々 2 倍。 1 回で捨てる process は組まない)。
-/// 測った値 (`scripts/cold-scan/NOTES.md`)。
+/// 測った 組む ÷ なめる (x86 VM、 7 万〜1000 万行) は Number ≈19・Tag ≈40・Ref ≈54 で、 最小に余裕を持たせた値 (最悪は 1 + 12/19 ≈ 1.63 倍)。
+/// 測り方は `examples/issue1076_cold_scan_bench.rs`。
 #[doc(hidden)]
 pub const COLD_SCAN_BUILD_RATIO: u64 = 12;
 

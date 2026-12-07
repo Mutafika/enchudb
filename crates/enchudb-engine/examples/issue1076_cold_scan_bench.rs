@@ -1,14 +1,19 @@
-//! #1076 の計測 (master とこの branch で同じ source を使う。 両方にある API だけを呼ぶ)。
+//! #1076: 組んでいない列の等値の読み (列をなめる) と、 組む時の決まり (スキーレンタル) の値段。 master と交互に回して比べる
+//! (両方にある API だけを呼ぶので、 同じ file を master の worktree の `examples/` に写して組める)。
 //!
-//! `run.sh` が `crates/enchudb-engine/examples/` に写して `--release --example cold_scan_bench` で組む。
+//! 実行: cargo run --release -p enchudb-engine --example issue1076_cold_scan_bench -- <mode> <db> <n>
 //!
 //! ```text
-//! cold_scan_bench gen   <db> <rows>        表 t (tag: Tag 1000 語 / r: Ref → u (5000 行) / n: Number 100 種 / id: Number 一意)
-//! cold_scan_bench first <db> <reps>        開いたばかりの読み手の最初の 1 問 (pull_raw / count / 2 条件の AND)、 中央値と最小
-//! cold_scan_bench long  <db> <reps>        同じ列を 1, 2, 4, .., 64 回引いた合計 (開いてから)、 と組んだ後の pull_raw 1 件
-//! cold_scan_bench stall <db> <writers>     書き手が書いている最中の最初の読みで、 書き手の tie の間の最大
-//! cold_scan_bench wcost <db>               tie_to 1 本の値段 (組んでいない列 / 組んだ列)
+//! gen   <db> <rows>        表 t (tag: Tag 1000 語 / r: Ref → u (5000 行) / n: Number 100 種 / id: Number 一意)
+//! first <db> <reps>        開いたばかりの読み手の最初の 1 問 (pull_raw / count / 2 条件の AND)、 中央値と最小
+//! long  <db> <reps>        同じ列を 1, 2, 4, .., 64 回引いた合計 (開いてから)、 と組んだ後の pull_raw 1 件
+//! stall <db> <writers>     書き手が書いている最中の最初の読みで、 書き手の tie の間の最大 (db に書く。 写しで回す)
+//! wcost <db>               tie_to 1 本の値段 (組んでいない列 / 組んだ列) (db に書く。 写しで回す)
 //! ```
+//!
+//! master と比べる時は、 master を別の CARGO_TARGET_DIR で組む (2 つの worktree が 1 つの target dir を使うと、 cargo は
+//! workspace の member の成果物に置き場所によらない hash を付けるので互いの lib を上書きし、 相手の source で組んだ lib を使う)。
+
 use enchudb_engine::{Engine, ValueType};
 use std::time::{Duration, Instant};
 
