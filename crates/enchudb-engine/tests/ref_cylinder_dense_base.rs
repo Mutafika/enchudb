@@ -134,6 +134,7 @@ fn ref_to_a_far_table_is_dense_and_answers_match() {
     let eng = Engine::open(&s.path).unwrap();
     let (lo, _) = eng.table_eid_range("companies").unwrap();
     let first = enchudb_oplog::eid_local(s.comps[0]) as u64;
+    eng.build_indexes_now(Some(VIA)); // #1076: 等値の読みは組まずになめるので、 組む口で組む (円柱の道を試す)
     check(&eng, &s, "開いて最初の読み", true);
     assert_eq!(eng.himo_cylinder_low_base(VIA), Some(u64::from(lo)), "窓の始まりが会社の表の始まりでない");
     assert_eq!(eng.himo_value_is_dense(VIA, first), Some(true), "会社の値が dense でない");
@@ -144,9 +145,10 @@ fn ref_to_a_far_table_is_dense_and_answers_match() {
         }
         check(&eng, &s, &format!("round {round}"), round % 50 == 0);
     }
-    // 開き直す: 組む前は窓が 0 (まだ組んでいない)、 最初の読みで表の定義から組む
+    // 開き直す: 組む前は窓が 0 (まだ組んでいない)、 組む時に表の定義から組む
     let eng = reopen(eng, &s.path);
     assert_eq!(eng.himo_cylinder_low_base(VIA), Some(0), "前提: 開いた直後は円柱を組んでいない");
+    eng.build_indexes_now(Some(VIA)); // #1076: 等値の読みは組まずになめるので、 組む口で組む (円柱の道を試す)
     check(&eng, &s, "開き直した後", true);
     assert_eq!(eng.himo_cylinder_low_base(VIA), Some(u64::from(lo)));
     assert_eq!(eng.himo_value_is_dense(VIA, first), Some(true));
@@ -164,6 +166,7 @@ fn ref_to_a_far_table_is_dense_and_answers_match() {
 fn ref_without_a_target_table_stays_sparse() {
     let mut s = create("plain", 0x5eed_db11, false, 3_000, 200);
     let eng = Engine::open(&s.path).unwrap();
+    eng.build_indexes_now(Some(VIA)); // #1076: 等値の読みは組まずになめるので、 組む口で組む (円柱の道を試す)
     check(&eng, &s, "開いて最初の読み", true);
     let first = enchudb_oplog::eid_local(s.comps[0]) as u64;
     assert_eq!(eng.himo_cylinder_low_base(VIA), Some(0));
@@ -177,7 +180,7 @@ fn ref_without_a_target_table_stays_sparse() {
     }
 }
 
-/// 新しく作った DB (開き直さない) でも、 `define_ref_in` の時点で窓が決まり、 最初の読みで dense に組む。
+/// 新しく作った DB (開き直さない) でも、 `define_ref_in` の時点で窓が決まり、 組む時に dense に組む。
 #[test]
 fn fresh_db_uses_the_target_table_start() {
     let path = tmp_path("fresh");
@@ -193,6 +196,8 @@ fn fresh_db_uses_the_target_table_start() {
     for &u in &us {
         eng.tie(u, VIA, enchudb_oplog::eid_local(c));
     }
+    // #1076: 等値の読みは組まずに列をなめるので、 組む口で組む (組む時に窓を使う)
+    eng.build_indexes_now(Some(VIA));
     let mut got = eng.pull(VIA, enchudb_oplog::eid_local(c));
     got.sort_unstable();
     let mut want: Vec<u32> = us.iter().map(|&u| enchudb_oplog::eid_local(u)).collect();
