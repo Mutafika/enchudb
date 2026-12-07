@@ -12153,10 +12153,10 @@ mod apply_liveness_tests {
                             held_tx.send(()).unwrap();
                             *seen.lock().unwrap() = Some(hold_until_b_ends(&e, &ab));
                         });
-                        let _ = eng.himos[x as usize].slice_len(5);
+                        eng.himos[x as usize].build_index_now(); // #1076: 読みは組まずになめるので組む口で組む
                     }
                     Holder::Compact => {
-                        let _ = eng.himos[x as usize].slice_len(5);
+                        eng.himos[x as usize].build_index_now(); // #1076: 読みは組まずになめるので組む口で組む
                         assert!(eng.himos[x as usize].cylinder_built(), "前提: 組んだ円柱");
                         let e = eng.clone();
                         crate::himo_store::hook::set("compact_now", move || {
@@ -12517,7 +12517,7 @@ mod apply_liveness_tests {
             std::thread::spawn(move || {
                 let t = Instant::now();
                 match kind {
-                    Stopper::Build => drop(eng.himos[y as usize].slice_len(0)),
+                    Stopper::Build => eng.himos[y as usize].build_index_now(), // #1076: 読みは組まずになめるので組む口で組む
                     Stopper::Guard => drop(eng.himos[y as usize].write_guard()),
                     Stopper::Subscribe => {
                         drop(eng.subscribe(vec![crate::live::LivePred::Eq { himo_id: y, value: 7 }]).unwrap());
@@ -26604,7 +26604,8 @@ impl Engine {
         {
             return;
         }
-        let _ = self.himos[h as usize].slice_len(0);
+        // #1076: 等値の読みは組まずに列をなめるので、 購読の前は組む口で組む (購読は長く読む)
+        self.himos[h as usize].build_index_now();
     }
 
     /// 並びの索引を使える状態にする (作っていなければ via と key の書き手を止めて作る、 `HimoStore::write_guard`)。 やめた /

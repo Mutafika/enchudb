@@ -2316,6 +2316,7 @@ mod tests {
             for e in 0..N {
                 assert!(hs.set(e, (e % 20) as u64));
             }
+            hs.build_index_now(); // #1076: 読みは組まずになめるので、 組んだ円柱の道を通す
             let _ = hs.pull(0u32); // 索引を組む
             assert_eq!(hs.marks_live(), declared, "宣言した列だけ組む時に印の表を取る");
             // 7 の倍数の行を書き換える (7 と 20 は互いに素なので、 どの値の bucket からも出ていく行がある)
@@ -2365,6 +2366,7 @@ mod tests {
         for e in 0..4 {
             assert!(hs.set(e, 1));
         }
+        hs.build_index_now(); // #1076: 読みは組まずになめるので、 組んだ円柱の道を通す
         let _ = hs.pull(1u32); // 索引を組む (値 1 の bucket は 4 件分)
         assert!(hs.marks_live());
         assert!(hs.set(0, 2)); // 位置 0 に古い印
@@ -2500,6 +2502,7 @@ mod tests {
         hs.restore(0, 0);
         chk(&hs, 1, "restore で外す");
         // 組んだ後 (配列の中の値と、 sparse の大きな値)
+        hs.build_index_now(); // #1076: 読みは組まずになめるので、 組んだ円柱の道を通す
         assert_eq!(hs.pull(8), vec![3]);
         assert!(hs.cylinder_built());
         assert!(hs.set(4, 7));
@@ -2568,6 +2571,7 @@ mod tests {
         assert!(!hs.cylinder_built(), "restore が組んでいる (#270 の gate 漏れ)");
 
         // 組む前に書いた 3 本 (0/1 は set、 3 は restore) を遅延構築が全部拾う。
+        hs.build_index_now(); // #1076: 読みは組まずになめるので、 組んだ円柱の道を通す
         let mut got = hs.pull(7);
         got.sort_unstable();
         assert_eq!(got, vec![0, 1, 3], "遅延構築が write を取りこぼした");
@@ -2717,6 +2721,7 @@ mod tests {
                 cells[e as usize] = e % 20;
                 assert!(hs.set(e, (e % 20) as u64));
             }
+            hs.build_index_now(); // #1076: 読みは組まずになめるので、 組んだ円柱の道を通す
             let _ = hs.pull(0u32); // 索引を組んでから (以後 writer が維持する)
             // 1 割を書き換える: 値ごとの bucket の古い entry は 1 割ほど (書き手は詰め直さない)
             for _ in 0..N / 10 {
@@ -2789,6 +2794,7 @@ mod tests {
         for e in 0..N {
             assert!(hs.set(e, (e % 8) as u64));
         }
+        hs.build_index_now(); // #1076: 読みは組まずになめるので、 組んだ円柱の道を通す
         let _ = hs.pull(0u32);
         for e in (0..N).step_by(10) {
             let v = (cells[e as usize] + 1) % 8;
@@ -2839,6 +2845,7 @@ mod tests {
         }
         assert!(hs.set(n, 2));
         assert!(hs.set(n + 1, 3));
+        hs.build_index_now(); // #1076: 読みは組まずになめるので、 組んだ円柱の道を通す
         assert_eq!(hs.pull(0).len(), n as usize); // 索引を組む
         // 値 0 の bucket から 1 割を値 1 へ (書き手は詰め直さない)
         for e in 0..n / 10 {
@@ -3025,6 +3032,7 @@ mod tests {
         assert!(hs.set(0, 7));
         assert_eq!(hs.cyl_backing_bytes(), 0, "未 build なら 0");
         assert!(!hs.cylinder_built(), "観測が cylinder を組んでしまった");
+        hs.build_index_now(); // #1076: 読みは組まずになめるので、 組んだ円柱の道を通す
         let _ = hs.pull(7);
         assert!(hs.cyl_backing_bytes() > 0, "build 後は実 backing を返す");
     }
@@ -3064,6 +3072,7 @@ mod tests {
         );
         assert!(ok, "組んでいない紐の書き手が write_lock を待った");
         assert_eq!((hs.get_value(1), hs.get_value(2)), (None, Some(6)));
+        hs.build_index_now(); // #1076: 読みは組まずになめるので、 組んだ円柱の道を通す
         assert_eq!(hs.pull(6), vec![2]);
         assert!(hs.cylinder_built());
     }
@@ -3076,6 +3085,7 @@ mod tests {
         let hs = make_store(64);
         assert!(hs.set(1, 5));
         assert!(hs.set(2, 6));
+        hs.build_index_now(); // #1076: 読みは組まずになめるので、 組んだ円柱の道を通す
         assert_eq!(hs.pull(6), vec![2]);
         assert!(hs.cylinder_built());
         let wait = std::time::Duration::from_millis(100);
@@ -3141,6 +3151,7 @@ mod tests {
     fn barrier_waits_for_a_writer_inside_the_value_locks() {
         let hs = make_store(64);
         assert!(hs.set(1, 5));
+        hs.build_index_now(); // #1076: 読みは組まずになめるので、 組んだ円柱の道を通す
         let _ = hs.pull(5);
         assert!(hs.cylinder_built());
         let g = hs.write_guard();
@@ -3185,6 +3196,7 @@ mod tests {
         for e in 0..N {
             assert!(hs.set(e, 0));
         }
+        hs.build_index_now(); // #1076: 読みは組まずになめるので、 組んだ円柱の道を通す
         assert_eq!(hs.pull(0).len(), N as usize);
         assert!(hs.cylinder_built());
         for e in 0..N / 2 - 1 {
@@ -3218,6 +3230,7 @@ mod tests {
         // 全部の鍵を待ち、 詰め直しの途中で止めた書き手の鍵を待って進まない)
         assert!(hs.set(N, 2));
         assert!(hs.set(N + 1, 3));
+        hs.build_index_now(); // #1076: 読みは組まずになめるので、 組んだ円柱の道を通す
         assert_eq!(hs.pull(0).len(), N as usize);
         assert!(hs.cylinder_built());
         {
@@ -3284,6 +3297,7 @@ mod tests {
             let mut distinct = 0usize;
             let mut out = Vec::new();
             for &v in &values {
+                hs.build_index_now(); // #1076: 読みは組まずになめるので、 組んだ円柱の道を通す
                 let mut got = hs.pull(v);
                 got.sort_unstable();
                 let by_scan: Vec<u32> = (0..EIDS * THREADS).filter(|&e| hs.get_value(e) == Some(v)).collect();
@@ -3308,6 +3322,7 @@ mod tests {
         for round in 0..rounds {
             let hs = HimoStore::init(heap_region(128 * 1024), ValueType::Number64, 0, EIDS * THREADS, false);
             assert!(hs.set(0, 1));
+            hs.build_index_now(); // #1076: 読みは組まずになめるので、 組んだ円柱の道を通す
             let _ = hs.pull(1);
             assert!(hs.cylinder_built());
             let was_sparse = !hs.cyl.is_dense(3_000);
@@ -3427,6 +3442,7 @@ mod tests {
         assert!(!hs.gate_is_closed(), "放した後に門が閉じたまま");
         hs.write_barrier();
         assert!(!hs.gate_is_closed(), "barrier の後に門が閉じたまま");
+        hs.build_index_now(); // #1076: 読みは組まずになめるので、 組んだ円柱の道を通す
         let _ = hs.pull(5);
         assert!(hs.gate_is_closed(), "組んだのに門が開いている");
         hs.write_barrier();
@@ -3474,6 +3490,7 @@ mod tests {
                 start.wait();
                 // 書き手が書いている途中で組む
                 std::thread::sleep(std::time::Duration::from_micros(200 + 300 * (round % 5)));
+                hs.build_index_now(); // #1076: 読みは組まずになめるので、 組んだ円柱の道を通す
                 let _ = hs.pull(0);
                 writers.into_iter().map(|w| w.join().unwrap()).collect()
             });
@@ -3516,6 +3533,7 @@ mod tests {
             });
             entered_rx.recv().unwrap();
             let r = s.spawn(|| {
+                hs.build_index_now(); // #1076: 読みは組まずになめるので、 組んだ円柱の道を通す
                 let got = hs.pull(9);
                 built.store(true, Ordering::SeqCst);
                 got
@@ -3598,6 +3616,7 @@ mod tests {
         for e in 0..2000u32 {
             hs.set(e, u64::from(slots[rnd(slots.len() as u64) as usize]));
         }
+        hs.build_index_now(); // #1076: 読みは組まずになめるので、 組んだ円柱の道を通す
         assert_eq!(hs.pull(0u32).len(), hs.scan(0u32).len());
         assert_eq!(hs.marks_live(), marks, "前提: 位置の印");
         assert!(!hs.has_gen.load(Ordering::Relaxed), "前提: 世代 > 0 の entry はまだ無い");
@@ -3672,6 +3691,7 @@ mod tests {
         let fresh = HimoStore::load(region(), ValueType::Ref, 0, N, false).unwrap();
         fresh.attach_generations(gens.clone());
         fresh.declare_marks(marks);
+        fresh.build_index_now(); // #1076: 読みは組まずになめるので、 組んだ円柱の道を通す
         check(&fresh, "列から組み直した円柱");
     }
 
@@ -3768,6 +3788,7 @@ mod tests {
             for e in 0..3u32 {
                 hs.set(e, 5u64);
             }
+            hs.build_index_now(); // #1076: 読みは組まずになめるので、 組んだ円柱の道を通す
             assert_eq!(hs.pull(5u64).len(), 3, "前提: 円柱を組んだ");
             assert_eq!(hs.ref_bits(), 0, "前提: 世代を持つ前");
             let (g, h) = (gens.clone(), hs.clone());
@@ -3814,6 +3835,7 @@ mod tests {
         for e in 0..300u32 {
             hs.set(e, u64::from(e % 3) * 5); // 場所 0 / 5 / 10
         }
+        hs.build_index_now(); // #1076: 読みは組まずになめるので、 組んだ円柱の道を通す
         assert_eq!(hs.pull(0u64).len(), 100, "前提: 円柱を組んだ");
         for e in (1..300u32).step_by(3).take(40) {
             hs.set(e, 1u64 << S | 5); // 場所 5 を世代 1 で
@@ -3922,6 +3944,7 @@ mod tests {
             match how {
                 // 組んだ円柱に置く
                 "set" => {
+                    hs.build_index_now(); // #1076: 読みは組まずになめるので、 組んだ円柱の道を通す
                     assert_eq!(hs.pull(5u64).len(), 10, "前提: 円柱を組んだ");
                     hs.set(10, wide);
                     hs.set(11, wide);
@@ -3930,6 +3953,7 @@ mod tests {
                 "build" => {
                     hs.set(10, wide);
                     hs.set(11, wide);
+                    hs.build_index_now(); // #1076: 読みは組まずになめるので、 組んだ円柱の道を通す
                     assert_eq!(hs.pull(5u64).len(), 10, "前提: 円柱を組んだ");
                 }
                 // 移った後に組む (場所を鍵、 値は世代 1 の値と読む)
@@ -3940,6 +3964,7 @@ mod tests {
             }
             gens.start(S);
             assert_eq!(hs.ref_bits(), if how == "after" { S } else { 0 }, "{how}: 鍵の決め方");
+            hs.build_index_now(); // #1076: "after" は移った後に組む (読みは組まずになめる)
             assert_eq!(sorted(hs.pull(wide)), vec![10, 11], "{how}: 移る前に置いた値を引けない");
             assert_eq!(hs.pull(5u64).len(), 10, "{how}");
             hs.set(10, 6u64);
