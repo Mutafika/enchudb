@@ -127,16 +127,19 @@ fn present_count_follows_concurrent_writers() {
     let built = eng.himos_with_cylinder_built();
     assert_counts(&eng, &hs, "組む前");
     assert_eq!(eng.himos_with_cylinder_built(), built, "数を引いても cylinder を組まない");
-    // 組んだ後 (値の鍵の書き手)
+    // 組んだ後 (値の鍵の書き手)。 #1076: 値の数は組まずに列をなめるので、 組む口で組ませる
     for &h in &hs {
         let _ = eng.count_value_by_id(h, 1);
     }
-    assert_eq!(eng.himos_with_cylinder_built(), built + hs.len(), "値の数で 3 本とも組む");
+    assert_eq!(eng.himos_with_cylinder_built(), built, "値の数 1 回では組まない (#1076)");
+    eng.build_indexes_now(None);
+    assert_eq!(eng.himos_with_cylinder_built(), built + hs.len(), "組む口で 3 本とも組む");
     run_writers(&eng, &hs, 2, n);
     assert_counts(&eng, &hs, "組んだ後");
     drop(eng);
 
-    // 書いている途中で組む: 書き手 4 本と並んで、 組む読み (値の数) と数を引く
+    // 書いている途中で組む: 書き手 4 本と並んで、 組む読み (値の数) と数を引く。 #1076: 値の数を 50 回引くので、
+    // 組む数 (COLD_SCAN_BUILD_RATIO 回分のなめ) に届いて書き手の途中で組む
     let eng = Engine::open(&path).unwrap();
     let hs2 = hids(&eng);
     std::thread::scope(|s| {
@@ -151,6 +154,7 @@ fn present_count_follows_concurrent_writers() {
             std::thread::yield_now();
         }
     });
+    assert_eq!(eng.himos_with_cylinder_built(), hs2.len(), "書き手の途中で 3 本とも組んだ");
     assert_counts(&eng, &hs2, "書いている途中で組んだ後");
 }
 
