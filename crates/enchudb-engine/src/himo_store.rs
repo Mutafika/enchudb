@@ -199,7 +199,7 @@ const REREAD_EARLY_LEN: usize = 1024;
 /// 0 と見ても、 どの回数で読みが止まっても手間は 「最初から組む」 の高々 2 倍。 1 回で捨てる process は組まない)。
 /// 測った値 (`scripts/cold-scan/NOTES.md`)。
 #[doc(hidden)]
-pub const COLD_SCAN_BUILD_RATIO: u64 = 16;
+pub const COLD_SCAN_BUILD_RATIO: u64 = 12;
 
 /// #1076: 列の cell の atomic な読み手 (幅で分ける。 なめる loop の外で 1 回決める)。
 enum Cells<'a> {
