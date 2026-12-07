@@ -102,7 +102,7 @@ fn tie(eng: &Engine, row: u64, c: usize, k: u64, targets: &[u64]) {
 /// 指す先の行の今の値 (生きている行と消えた行の両方) を `refs` から。
 fn probe_values(eng: &Engine, c: usize, refs: &[u64]) -> Vec<u64> {
     match c {
-        N => (0..=DOMAIN).map(|k| k).collect(),
+        N => (0..=DOMAIN).collect(),
         N64 => (0..=DOMAIN).map(n64).collect(),
         BIG => (0..=DOMAIN).map(|k| big(k as i64 - 3)).collect(),
         TAG => (0..DOMAIN).filter_map(|k| eng.vocab_id(&word(k)).map(u64::from)).collect(),
@@ -156,9 +156,12 @@ fn check(eng: &Engine, who: &str, want: &Answers, cold: bool) {
     }
 }
 
+/// AND の問い (条件の並び (列, 値)) と答え
+type AndAnswer = (Vec<(usize, u64)>, Vec<u64>);
+
 struct Answers {
     eq: Vec<(usize, u64, Vec<u64>)>,
-    and: Vec<(Vec<(usize, u64)>, Vec<u64>)>,
+    and: Vec<AndAnswer>,
     pull_in: Option<(Vec<u32>, Vec<u64>)>,
 }
 

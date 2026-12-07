@@ -40,7 +40,7 @@ branch `perf/1076-cold-scan` (origin/master v0.38.0 = 496301cf から)。 PR の
   等値の読みは列をなめて答え、 書き手を止めない。 範囲・unique・walk_values・total・count_range は最初に引いた時に組む」。
   repo の中の同じ説明 (himo_store.rs の `cyl_built` の doc、 loom_lazy_cylinder_build.rs の頭) は直した
 - 「最初の読みが組む」 を前提にしていた試験は組む口で組ませた (lib の ~23 本、 engine.rs の Holder/Stopper、 ref_cylinder_dense_base、
-  issue255、 issue394 の test と example、 present_count)。 `loom_lazy_cylinder_build` は model (実コードを呼ばない) なので変えていない
+  issue255、 issue394 の test と example、 present_count、 schema の issue358 / issue704 / issue899)。 `loom_lazy_cylinder_build` は model (実コードを呼ばない) なので変えていない
 
 ## 数字 (x86 VM 4 vCPU、 master = 496301cf / branch、 交互に 5 回、 回ごとの中央値の中央値)
 
@@ -176,3 +176,17 @@ Miri: `himo_store::tests::cold_scan_reads_beside_a_writer` (4 B / 8 B の列、 
 - `issue833_arc_unwrap::using_an_unwrapped_engine_panics_in_debug` が時々落ちる (子が SIGSEGV)。 master でも子を直に回すと 90 回中 4 回
   SIGSEGV (branch 90 回中 1 回)。 #833 の根の直し (裏の thread が engine の住所によらない形) がまだ無いための窓で、 この変更によらない。
   cargo test から回した回数では master 0/20・branch 4/20 だったが、 子を直に回した数では差が無い
+
+## 最後の通し (cargo clean -p enchudb-engine の後、 --no-fail-fast)
+
+- engine lib: 800 passed / 20 ignored
+- engine の test file 14 本 (cold_scan_1076 / ref_cylinder_dense_base / issue255 / issue394 / present_count / issue833 / order_index /
+  order_persist / req12_bucket_local_meta / loom_lazy_cylinder_build / issue95_lockfree_read / issue95_stress / engine_model_proptest /
+  issue119_retie_order_all_paths): 全部 ok
+- schema lib: ok。 schema の test file 76 本: 3 本が 「最初の読みが組む」 前提で落ちた (issue358 のヒープの計測、 issue704 の
+  「索引の先頭が eid の最小でない」 形、 issue899 の 「世代の前に組んだ Ref の紐は値を鍵にする」 前提) → 組む口で組ませて ok
+- enchudb-sql: ok
+- clippy (`-p enchudb-engine --lib --tests`): 変えた行に新しい警告なし
+
+注: 主キーのある表の insert は重複の確かめで主キーの列を等値で引く。 組んでいない間はそこもなめるので、 大きな表への最初の
+insert から 12 回分ほどは列をなめ、 その後組む (高々 2 倍の決まりの中。 1 行ずつ増える表では 20 数行で組む)。
