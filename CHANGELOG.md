@@ -3,9 +3,10 @@
 EnchuDB の主要 release ごとの変更を時系列で記録。 0.x 段階につき **semver 厳密
 ではない**が、 patch (z) は非 breaking、 minor (y) は API/format 変更を含む方針。
 
-## Unreleased
+## 0.38.1 — 2026-12-07
 
-### Fixed
+patch。 on-disk 形式 (本体の file・oplog v5)・wire 形式・公開 API は 0.38.0 と同じ。 0.37.x から上げる時の注意は 0.38.0 の節の
+「上げる時の注意」 のまま。 0.38.0 で入った退行の直し 1 つ:
 
 - 0.38.0 で、 語の回収を有効にした DB (`vocab_reclaim: true`) を作る時・開く時に、 辞書の予約の場所の数 × 4 B を 1 回で確保して
   いた (#708 の 「書き出しを待つ印」。 `max_entities` 2 億で 4 GB、 100 万でも 256 MB)。 Linux の既定 (overcommit 0) はメモリ +
