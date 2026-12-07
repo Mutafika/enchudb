@@ -3688,6 +3688,40 @@ mod tests {
         }
         assert!(hs.has_gen.load(Ordering::Relaxed), "前提: 世代 > 0 の entry を置いた");
         // 列から組み直す (開き直した時と同じ: 世代の混ざった列を最初から組む)
+        // #1076: 組んでいない紐の等値の読み (列をなめる) も同じ答え。 なめた数は読みごとに 0 に戻す (組む数に届かせない)
+        let cold = HimoStore::load(region(), ValueType::Ref, 0, N, false).unwrap();
+        cold.attach_generations(gens.clone());
+        {
+            let col: Vec<Option<u64>> = (0..N).map(|e| cold.get_value(e)).collect();
+            let with = |f: &dyn Fn(u64) -> bool| -> Vec<u32> { (0..N).filter(|&e| col[e as usize].is_some_and(f)).collect() };
+            let reset = || cold.scanned.store(0, Ordering::Relaxed);
+            for &s in &slots {
+                for g in 0..4u64 {
+                    let v = g << S | u64::from(s);
+                    let want = with(&|x| x == v);
+                    reset();
+                    assert_eq!(cold.pull(v), want, "cold: pull 値 {v:#x} (なめは eid の順)");
+                    let mut buf = vec![u32::MAX];
+                    reset();
+                    cold.pull_into(v, &mut buf);
+                    assert_eq!(&buf[1..], &want[..], "cold: pull_into 値 {v:#x}");
+                    reset();
+                    assert_eq!(cold.slice_len(v), want.len(), "cold: slice_len 値 {v:#x}");
+                }
+                let mut all = vec![7];
+                reset();
+                assert!(cold.pull_slot_into(s, None, &mut all));
+                assert_eq!(&all[1..], &with(&|x| x & ((1 << S) - 1) == u64::from(s))[..], "cold: 場所 {s} の全部の世代");
+                for below in 0..4u32 {
+                    let mut old = Vec::new();
+                    reset();
+                    assert!(cold.pull_slot_into(s, Some(below), &mut old));
+                    let want = with(&|x| x & ((1 << S) - 1) == u64::from(s) && ((x >> S) as u32) < below);
+                    assert_eq!(old, want, "cold: 場所 {s} の世代 {below} 未満");
+                }
+            }
+            assert!(!cold.cylinder_built(), "前提: なめの道を試した");
+        }
         let fresh = HimoStore::load(region(), ValueType::Ref, 0, N, false).unwrap();
         fresh.attach_generations(gens.clone());
         fresh.declare_marks(marks);
