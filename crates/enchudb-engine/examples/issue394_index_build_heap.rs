@@ -1,7 +1,7 @@
 //! #394: open 後に Number 列の索引を初めて組む時のヒープ / footprint。
 //!
 //! 行 15,057,124、 値は `0..max` に等間隔の `distinct` 種 (issue の合成データと同じ形)。 readonly で開き直し、
-//! `pull_raw` を 1 回呼んで索引を組ませ、 その前後のヒープ (counting allocator の生存量と峰) と phys_footprint を出す。
+//! 索引を組ませて (#1076 以降は組む口で) `pull_raw` を 1 回呼び、 その前後のヒープ (counting allocator の生存量と峰) と phys_footprint を出す。
 //!
 //! 実行: cargo run --release -p enchudb-engine --example issue394_index_build_heap [distinct]
 //!   (DB は初回だけ作る。 `ENCHU_394_ROWS` で行数を変えられる)
@@ -91,6 +91,8 @@ fn main() {
     let (live0, fp0) = (LIVE.load(Ordering::Relaxed), footprint());
     PEAK.store(live0, Ordering::Relaxed);
     let t = std::time::Instant::now();
+    // #1076: 等値の読みは組まずに列をなめるので、 組む口で組ませる
+    eng.build_indexes_now(Some("to_id"));
     let n = eng.pull_raw("to_id", 1000u32).len();
     let took = t.elapsed();
     let (live1, peak, fp1) = (LIVE.load(Ordering::Relaxed), PEAK.load(Ordering::Relaxed), footprint());

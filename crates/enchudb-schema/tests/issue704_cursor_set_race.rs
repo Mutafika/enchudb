@@ -121,6 +121,8 @@ fn duplicate_rows_from_an_older_version_read_the_lowest_row_and_collapse_on_set(
         // 2 回置く: 2 回目が名前の索引を引いて組ませる (組んだ後の書き込みは置いた順に並ぶ。 組む前に書いた行は eid の順)
         db.cursor_set("other", Cursor { kind: CURSOR_ANSWER, pos: 4, hlc: None }).unwrap();
         db.cursor_set("other", Cursor { kind: CURSOR_ANSWER, pos: 5, hlc: None }).unwrap();
+        // #1076: 等値の読みは何回か列をなめてから組むので、 組む口で組ませる
+        db.engine().build_indexes_now(None);
         let rows = plant_duplicates(&db, "dup", [101, 102, 103]);
         plant_duplicates(&db, "kept", [201, 202, 203]);
         lowest = rows[0];

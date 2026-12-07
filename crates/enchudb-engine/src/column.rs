@@ -254,6 +254,21 @@ impl Column {
         &mm[self.cells..self.cells + n * vs]
     }
 
+    /// 先頭 `count()` 個の cell を atomic の並びで (#1076: 円柱を組まずに書き手と並んでなめる。 `values_u32` / `get` の
+    /// `&[u8]` は書き手の atomic な store と data race になる)。 value_size==4 前提。
+    #[inline]
+    pub fn cells_atomic_u32(&self) -> &[std::sync::atomic::AtomicU32] {
+        assert_eq!(self.value_size, 4, "cells_atomic_u32 requires value_size == 4");
+        self.region.atomic_u32_slice(self.cells, self.count() as usize)
+    }
+
+    /// [`cells_atomic_u32`](Self::cells_atomic_u32) の 8 byte 版。 value_size==8 前提。
+    #[inline]
+    pub fn cells_atomic_u64(&self) -> &[std::sync::atomic::AtomicU64] {
+        assert_eq!(self.value_size, 8, "cells_atomic_u64 requires value_size == 8");
+        self.region.atomic_u64_slice(self.cells, self.count() as usize)
+    }
+
     pub fn values_u32(&self) -> &[u32] {
         // 64 bit 列を 4B ずつ読むと値が化ける (黙った破損) ので release でも止める
         assert_eq!(self.value_size, 4, "values_u32 requires value_size == 4");

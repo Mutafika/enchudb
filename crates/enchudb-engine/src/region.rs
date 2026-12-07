@@ -355,6 +355,28 @@ impl Region {
         unsafe { &*(self.ptr.add(offset) as *const std::sync::atomic::AtomicU64) }
     }
 
+    /// `offset` から `n` 個の 4 byte を `AtomicU32` の並びとして参照する (#1076: 列を書き手と並んでなめる。 cell ごとの
+    /// [`as_atomic_u32`](Self::as_atomic_u32) は範囲の確かめを毎回払う)。
+    ///
+    /// # Panics
+    /// - `offset + 4n > len` / address が 4 byte に揃っていない
+    #[inline]
+    pub fn atomic_u32_slice(&self, offset: usize, n: usize) -> &[AtomicU32] {
+        assert!(offset + n * 4 <= self.len, "atomic_u32_slice out of range: {} + 4*{} > {}", offset, n, self.len);
+        assert!((self.ptr as usize + offset).is_multiple_of(4), "atomic_u32_slice address not 4-byte aligned");
+        // SAFETY: 範囲と揃えは上で確かめた。 region の byte は atomic でしか書かない cell (`as_atomic_u32` と同じ扱い)
+        unsafe { std::slice::from_raw_parts(self.ptr.add(offset) as *const AtomicU32, n) }
+    }
+
+    /// [`atomic_u32_slice`](Self::atomic_u32_slice) の 8 byte 版 (64 bit 列の cell)。
+    #[inline]
+    pub fn atomic_u64_slice(&self, offset: usize, n: usize) -> &[std::sync::atomic::AtomicU64] {
+        assert!(offset + n * 8 <= self.len, "atomic_u64_slice out of range: {} + 8*{} > {}", offset, n, self.len);
+        assert!((self.ptr as usize + offset).is_multiple_of(8), "atomic_u64_slice address not 8-byte aligned");
+        // SAFETY: 上と同じ
+        unsafe { std::slice::from_raw_parts(self.ptr.add(offset) as *const std::sync::atomic::AtomicU64, n) }
+    }
+
     /// `as_atomic_u32` の 2 byte 版 (#731 の場所ごとの世代 + 「死んでいる」 印)。
     ///
     /// # Panics

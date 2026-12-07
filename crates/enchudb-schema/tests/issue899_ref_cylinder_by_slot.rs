@@ -290,6 +290,8 @@ fn wide_ref_before_generations_keeps_value_keys() {
         users.insert().set("id", 1 + i as i64).set("company", Value::Ref(c)).set("age", 1i64).commit().unwrap();
     }
     // v14 の間に円柱を組む
+    // #1076: 等値の読みは何回か列をなめてから組むので、 組む口で組ませる
+    db.engine().build_indexes_now(Some(VIA));
     assert_eq!(users.where_ref("company", foreign).find().unwrap(), vec![stranger], "前提: 他の peer の行を指す ref を書けた");
     assert_eq!(db.engine().slot_bits(), 0, "前提: 世代を持つ前");
     // 会社 0 を消して足す (場所を使い回す = v15)

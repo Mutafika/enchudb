@@ -194,6 +194,115 @@ const COMPACT_MIN_LEN: usize = 64;
 /// (3 回目からだと 40 本のうち前半が照らしたまま)、 100 件の bucket の範囲 0.1% の find は 2 回目からだと 6〜13% 遅い)。
 const REREAD_EARLY_LEN: usize = 1024;
 
+/// #1076: 円柱を組む値段 ÷ 列をなめる値段 (どちらも 1 行あたり)。 組んでいない紐の等値の読み (`pull` 系・`slice_len`・AND) は
+/// 組まずに列をなめて答え、 なめた cell の数の合計が 「列の長さ × これ」 に届いたら組む (スキーレンタル: 組んだ後の読みの手間を
+/// 0 と見ても、 どの回数で読みが止まっても手間は 「最初から組む」 の高々 2 倍。 1 回で捨てる process は組まない)。
+/// 測った 組む ÷ なめる (x86 VM、 7 万〜1000 万行) は Number ≈19・Tag ≈40・Ref ≈54 で、 最小に余裕を持たせた値 (最悪は 1 + 12/19 ≈ 1.63 倍)。
+/// 測り方は `examples/issue1076_cold_scan_bench.rs`。
+#[doc(hidden)]
+pub const COLD_SCAN_BUILD_RATIO: u64 = 12;
+
+/// #1076: 列の cell の atomic な読み手 (幅で分ける。 なめる loop の外で 1 回決める)。
+enum Cells<'a> {
+    W4(&'a [std::sync::atomic::AtomicU32]),
+    W8(&'a [AtomicU64]),
+}
+
+impl<'a> Cells<'a> {
+    #[inline]
+    fn of(col: &'a Column) -> Self {
+        if col.value_size == 8 { Cells::W8(col.cells_atomic_u64()) } else { Cells::W4(col.cells_atomic_u32()) }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Cells::W4(c) => c.len(),
+            Cells::W8(c) => c.len(),
+        }
+    }
+
+    /// cell `i` の stored 形式 (0 = 未設定) を Acquire で (`stored_sync` と同じ読み)。
+    #[inline(always)]
+    fn get(&self, i: usize) -> u64 {
+        match self {
+            Cells::W4(c) => u64::from(c[i].load(Ordering::Acquire)),
+            Cells::W8(c) => c[i].load(Ordering::Acquire),
+        }
+    }
+
+    /// stored 形式がちょうど `want` の cell の添字を `out` の後ろに eid の順に足す。
+    fn eq_into(&self, want: u64, out: &mut Vec<u32>) {
+        match self {
+            Cells::W4(c) => {
+                let Ok(w) = u32::try_from(want) else { return };
+                out.extend(c.iter().enumerate().filter(|(_, x)| x.load(Ordering::Acquire) == w).map(|(i, _)| i as u32));
+            }
+            Cells::W8(c) => {
+                out.extend(c.iter().enumerate().filter(|(_, x)| x.load(Ordering::Acquire) == want).map(|(i, _)| i as u32));
+            }
+        }
+    }
+
+    /// stored 形式がちょうど `want` の cell の数。
+    fn eq_count(&self, want: u64) -> usize {
+        match self {
+            Cells::W4(c) => {
+                let Ok(w) = u32::try_from(want) else { return 0 };
+                c.iter().filter(|x| x.load(Ordering::Acquire) == w).count()
+            }
+            Cells::W8(c) => c.iter().filter(|x| x.load(Ordering::Acquire) == want).count(),
+        }
+    }
+}
+
+/// #1076: 組んでいない紐の AND (同じ entity の等値の条件 `(紐, 値)` の並び) を、 全部の紐の列を 1 回のなめで同時に見て答える
+/// (fused scan)。 eid の昇順。 組んだ紐が条件にある時、 または組む時に届いた紐がある時 (その紐は組む) は `None` (呼び手は組んだ
+/// 紐の中で最小の件数の値を軸にし、 組んでいない紐は照らした件数を数える、 `HimoStore::charge_cold_checks`)。 なめた cell の数を
+/// 各紐に足す。 条件が 1 つも無ければ `None`。
+pub(crate) fn scan_and_cold(conds: &[(&HimoStore, u64)]) -> Option<Vec<u32>> {
+    if conds.is_empty() {
+        return None;
+    }
+    // 組んだ紐があれば軸はそれ (組んでいない紐はなめずに照らすだけ。 照らした分は呼び手が数える)
+    if conds.iter().any(|&(h, _)| h.cyl_built.load(Ordering::Acquire)) {
+        return None;
+    }
+    // 全部の列をなめる: なめると組む値段に届く紐はここで組む (呼び手はそれを軸にする)
+    let mut built = false;
+    for &(h, _) in conds {
+        if !h.cold_budget_left() {
+            h.ensure_cylinder_built();
+            built = true;
+        }
+    }
+    if built {
+        return None;
+    }
+    let mut want = Vec::with_capacity(conds.len());
+    for &(_, v) in conds {
+        // 列に書けない値 (stored 形式が溢れる) はどの cell も持たない
+        let Some(w) = v.checked_add(1) else { return Some(Vec::new()) };
+        want.push(w);
+    }
+    let cells: Vec<Cells<'_>> = conds.iter().map(|&(h, _)| Cells::of(h.col())).collect();
+    // 列の長さより先の行はその紐の値を持たない = どの条件も満たさない
+    let n = cells.iter().map(Cells::len).min().unwrap_or(0);
+    for &(h, _) in conds {
+        h.scanned.fetch_add(n as u64, Ordering::Relaxed);
+    }
+    hook::at("fused_scan");
+    let mut out = Vec::new();
+    let (first, rest) = cells.split_first().expect("conds is not empty");
+    let (w0, wrest) = want.split_first().expect("conds is not empty");
+    for i in 0..n {
+        if first.get(i) == *w0 && rest.iter().zip(wrest).all(|(c, &w)| c.get(i) == w) {
+            out.push(i as u32);
+        }
+    }
+    Some(out)
+}
+
 pub struct HimoStore {
     /// `load_lazy` で作った store では最初の `col()` まで空 (request23 D2)。
     /// `init` / `load` は構築時に埋まる。
@@ -205,8 +314,8 @@ pub struct HimoStore {
     /// 初期 bucket サイズのヒント。0 は「ヒントなし、必要時に拡張」。値の上限ではない。
     pub max_values: u32,
     /// cylinder が column から populate 済みか。lazy rebuild 用。
-    /// `init`（新規 DB）も `load`（既存 DB）も **false で開始**し、 最初に引かれた時に
-    /// `ensure_cylinder_built` が立てる。 #270 以降このフラグは「組み済みか」と
+    /// `init`（新規 DB）も `load`（既存 DB）も **false で開始**し、 組む読み (範囲などは最初に引かれた時、 等値の読みは
+    /// 列を [`COLD_SCAN_BUILD_RATIO`] 回分なめた後、 #1076) の `ensure_cylinder_built` が立てる。 #270 以降このフラグは「組み済みか」と
     /// **「以後この索引を維持するか」** を兼ねる (= writer の gate、 `cyl_live` 参照)。
     cyl_built: AtomicBool,
     /// cylinder を組む時の dense の窓の始まり ([`LockFreeCylinder::set_low_base`])。 ref の紐は指す先の表の eid の
@@ -247,6 +356,9 @@ pub struct HimoStore {
     /// 自分の entity でない値) を円柱に置いた紐は、 置く前に 「値を鍵」 に決める ([`put_bits`](HimoStore::put_bits)): その entry は
     /// 鍵 = 値で置いてあるので、 移った後に場所を鍵にすると引けない / 外す時に別の bucket の数を減らす (PR #907 の読み直し C)。
     ref_mode: AtomicU8,
+    /// #1076: 円柱を組まずに等値の読みに答えるためになめた cell の数の合計 ([`scan_cold`](HimoStore::scan_cold))。 組む値段
+    /// (列の長さ × [`COLD_SCAN_BUILD_RATIO`]) に届いたら組む。
+    scanned: AtomicU64,
 }
 
 /// 円柱の鍵をまだ決めていない (DB が世代を持つ前、 または持った後にまだ誰も読んでいない)。
@@ -657,6 +769,7 @@ impl HimoStore {
             has_gen: AtomicBool::new(false),
             gen_slots: OnceLock::new(),
             ref_mode: AtomicU8::new(REF_KEY_UNDECIDED),
+            scanned: AtomicU64::new(0),
         }
     }
 
@@ -685,6 +798,7 @@ impl HimoStore {
             has_gen: AtomicBool::new(false),
             gen_slots: OnceLock::new(),
             ref_mode: AtomicU8::new(REF_KEY_UNDECIDED),
+            scanned: AtomicU64::new(0),
         })
     }
 
@@ -717,6 +831,7 @@ impl HimoStore {
             has_gen: AtomicBool::new(false),
             gen_slots: OnceLock::new(),
             ref_mode: AtomicU8::new(REF_KEY_UNDECIDED),
+            scanned: AtomicU64::new(0),
         }
     }
 
@@ -998,11 +1113,71 @@ impl HimoStore {
         self.cyl_built.store(true, Ordering::Release);
     }
 
+    /// #1076: 円柱を組んでいない紐を、 今の列の長さでもう 1 回なめても組む値段 (長さ × [`COLD_SCAN_BUILD_RATIO`]) に届かないか。
+    #[inline]
+    fn cold_budget_left(&self) -> bool {
+        let n = u64::from(self.col().count());
+        self.scanned.load(Ordering::Relaxed).saturating_add(n) <= n.saturating_mul(COLD_SCAN_BUILD_RATIO)
+    }
+
+    /// #1076: 組んだ紐を軸にした AND が、 この (組んでいない) 紐の cell を `checks` 件照らす分を、 なめた数に足す。 照らす 1 件は
+    /// 軸の entry を 1 つ写して、 飛び飛びの cell を 1 つ読む (cache line 1 本)。 line に入る cell の数 (4 B 列 16 / 8 B 列 8) で
+    /// 数える (測った 1 件の値段は、 列を 1 cell なめる値段の 10〜14 倍: 100 万行・1000 万行、 軸の件数 1% / 50%)。 列の長さで頭打ち
+    /// にしない (軸を写す分は列の長さによらない。 頭打ちにすると件数の多い軸で 1 回 5 倍ほど少なく数える)。 多めに数える側に寄せる:
+    /// 早く組んでも master (最初の読みで組む) より高くはならず、 少なく数えると 「高々 2 倍」 が崩れる。 足すと組む値段に届くなら
+    /// 組んで true (呼び手は軸の候補に入れる)。 組んであれば何もしないで false。
+    pub(crate) fn charge_cold_checks(&self, checks: usize) -> bool {
+        if self.cyl_built.load(Ordering::Acquire) {
+            return false;
+        }
+        let col = self.col();
+        let n = u64::from(col.count());
+        let per_line = u64::from(64 / col.value_size.max(1));
+        let cells = (checks as u64).saturating_mul(per_line);
+        if self.scanned.load(Ordering::Relaxed).saturating_add(cells) > n.saturating_mul(COLD_SCAN_BUILD_RATIO) {
+            self.ensure_cylinder_built();
+            return true;
+        }
+        self.scanned.fetch_add(cells, Ordering::Relaxed);
+        false
+    }
+
+    /// #1076: 等値の読みを、 円柱を組まずに列をなめて答えるか。 なめるなら true (なめる cell の数を足した)。 組んであれば false、
+    /// なめると組む値段に届くなら組んで false。 組まない間は門も閉じない (書き手を止めない)。 true を返した後に別の thread が
+    /// 組んでも、 列は真なので答えは同じ。
+    #[inline]
+    fn scan_cold(&self) -> bool {
+        if self.cyl_built.load(Ordering::Acquire) {
+            return false;
+        }
+        if !self.cold_budget_left() {
+            self.ensure_cylinder_built();
+            return false;
+        }
+        self.scanned.fetch_add(u64::from(self.col().count()), Ordering::Relaxed);
+        hook::at("cold_scan");
+        true
+    }
+
+    /// #1076: 組んでいない紐の等値の読み: 値がちょうど `value` の entity を `out` の後ろに eid の昇順で足す (`pull` と同じ集合。
+    /// Ref の紐も cell の値ちょうどで照らすので、 円柱の鍵の決め方 (`ref_mode`) によらない)。
+    fn scan_eq_into(&self, value: u64, out: &mut Vec<u32>) {
+        if let Some(want) = value.checked_add(1) {
+            Cells::of(self.col()).eq_into(want, out);
+        }
+    }
+
+    /// 円柱を今組む (試験・計測用: 組んだ円柱の道を通すため。 ふつうは読みが組む時を決める、 [`COLD_SCAN_BUILD_RATIO`])。
+    #[doc(hidden)]
+    pub fn build_index_now(&self) {
+        self.ensure_cylinder_built();
+    }
+
     /// 維持対象の cylinder。 **未 build なら `None`** = index 操作は丸ごと no-op (#270)。
     ///
     /// `cyl_built` は「組み済みか」と「以後この索引を維持するか」を兼ねる。 新規 himo は
     /// `false` で始まる (`init`) ので、 bulk load (= `pull` を一度も引かない) は誰も使わない
-    /// index を育てない。 読み手が最初に引いた時点で `ensure_cylinder_built` が Column から
+    /// index を育てない。 読み手が組む時 (#1076: 等値の読みは何回か列をなめた後) に `ensure_cylinder_built` が Column から
     /// 組むので結果は同じ — むしろ stale ゼロで組み上がる。
     ///
     /// **判定は `write_lock` を取った後**でなければならない。 `ensure_cylinder_built` は
@@ -1604,7 +1779,12 @@ impl HimoStore {
     /// fast path。request12 で himo 単位 → bucket 単位に局所化）。
     pub fn pull(&self, value: impl CellValue) -> Vec<u32> {
         let Some(value) = value.cell_value() else { return Vec::new() };
-        self.ensure_cylinder_built();
+        // #1076: 組んでいない紐は組まずに列をなめる (eid の昇順 = 組んだ直後の円柱の読みと同じ順)
+        if self.scan_cold() {
+            let mut out = Vec::new();
+            self.scan_eq_into(value, &mut out);
+            return out;
+        }
         // #899: Ref の紐は場所の bucket (鍵)。 bit は写した後で読み直す (`with_ref_bits`)
         let (mut raw, needs_verify, bits) = self.with_ref_bits(|bits| {
             let Some(key) = ref_key(bits, value) else { return (Vec::new(), false, bits) };
@@ -1640,7 +1820,10 @@ impl HimoStore {
     /// 作らない)。 足した分の並びと verify は `pull` と同じ (verify した bucket だけ eid の昇順・重複なし)。
     pub fn pull_into(&self, value: impl CellValue, out: &mut Vec<u32>) {
         let Some(value) = value.cell_value() else { return };
-        self.ensure_cylinder_built();
+        // #1076: 組んでいない紐は組まずに列をなめる
+        if self.scan_cold() {
+            return self.scan_eq_into(value, out);
+        }
         let start = out.len();
         // #899: Ref の紐は場所の bucket (鍵)。 bit は写した後で読み直す (`with_ref_bits`)
         let (needs_verify, bits) = self.with_ref_bits(|bits| {
@@ -1726,6 +1909,13 @@ impl HimoStore {
             }
             if below == Some(0) {
                 return (false, bits);
+            }
+            // #1076: 組んでいない紐は組まずに列をなめる (下で世代の条件と照らす)
+            if self.scan_cold() {
+                let mask = (1u64 << bits) - 1;
+                let c = Cells::of(self.col());
+                out.extend((0..c.len()).filter(|&e| c.get(e).checked_sub(1).is_some_and(|v| v & mask == u64::from(slot))).map(|e| e as u32));
+                return (true, bits);
             }
             self.ensure_cylinder_built();
             let key = u64::from(slot);
@@ -1991,7 +2181,10 @@ impl HimoStore {
     /// 最小スライスを正しく選べる。
     pub fn slice_len(&self, value: impl CellValue) -> usize {
         let Some(value) = value.cell_value() else { return 0 };
-        self.ensure_cylinder_built();
+        // #1076: 組んでいない紐は組まずに列をなめて数える
+        if self.scan_cold() {
+            return value.checked_add(1).map_or(0, |want| Cells::of(self.col()).eq_count(want));
+        }
         // #899: 鍵が場所の紐の bucket の live は世代を問わない数。 live を使うのは、 世代 0 の値 (鍵 = 値) で、 その場所に世代 > 0
         // の entry を置いたことが無い時だけ (それ以外は引いて数える。 使い回した場所の数だけ = 使い回していない場所の数は O(1)、 PR
         // #907 の読み直し D)。 印は live を読んだ **後** で見る (live の store は Release、 ここは Acquire: 最初の世代 > 0 の entry を
@@ -2150,6 +2343,7 @@ mod tests {
             for e in 0..N {
                 assert!(hs.set(e, (e % 20) as u64));
             }
+            hs.build_index_now(); // #1076: 読みは組まずになめるので、 組んだ円柱の道を通す
             let _ = hs.pull(0u32); // 索引を組む
             assert_eq!(hs.marks_live(), declared, "宣言した列だけ組む時に印の表を取る");
             // 7 の倍数の行を書き換える (7 と 20 は互いに素なので、 どの値の bucket からも出ていく行がある)
@@ -2199,6 +2393,7 @@ mod tests {
         for e in 0..4 {
             assert!(hs.set(e, 1));
         }
+        hs.build_index_now(); // #1076: 読みは組まずになめるので、 組んだ円柱の道を通す
         let _ = hs.pull(1u32); // 索引を組む (値 1 の bucket は 4 件分)
         assert!(hs.marks_live());
         assert!(hs.set(0, 2)); // 位置 0 に古い印
@@ -2334,6 +2529,7 @@ mod tests {
         hs.restore(0, 0);
         chk(&hs, 1, "restore で外す");
         // 組んだ後 (配列の中の値と、 sparse の大きな値)
+        hs.build_index_now(); // #1076: 読みは組まずになめるので、 組んだ円柱の道を通す
         assert_eq!(hs.pull(8), vec![3]);
         assert!(hs.cylinder_built());
         assert!(hs.set(4, 7));
@@ -2402,6 +2598,7 @@ mod tests {
         assert!(!hs.cylinder_built(), "restore が組んでいる (#270 の gate 漏れ)");
 
         // 組む前に書いた 3 本 (0/1 は set、 3 は restore) を遅延構築が全部拾う。
+        hs.build_index_now(); // #1076: 読みは組まずになめるので、 組んだ円柱の道を通す
         let mut got = hs.pull(7);
         got.sort_unstable();
         assert_eq!(got, vec![0, 1, 3], "遅延構築が write を取りこぼした");
@@ -2551,6 +2748,7 @@ mod tests {
                 cells[e as usize] = e % 20;
                 assert!(hs.set(e, (e % 20) as u64));
             }
+            hs.build_index_now(); // #1076: 読みは組まずになめるので、 組んだ円柱の道を通す
             let _ = hs.pull(0u32); // 索引を組んでから (以後 writer が維持する)
             // 1 割を書き換える: 値ごとの bucket の古い entry は 1 割ほど (書き手は詰め直さない)
             for _ in 0..N / 10 {
@@ -2623,6 +2821,7 @@ mod tests {
         for e in 0..N {
             assert!(hs.set(e, (e % 8) as u64));
         }
+        hs.build_index_now(); // #1076: 読みは組まずになめるので、 組んだ円柱の道を通す
         let _ = hs.pull(0u32);
         for e in (0..N).step_by(10) {
             let v = (cells[e as usize] + 1) % 8;
@@ -2660,6 +2859,41 @@ mod tests {
         assert_eq!(read(3), want(&cells, 3), "値 3");
     }
 
+    /// #1076: 組んでいない紐のなめ (cell を atomic に読む) は、 門を通る書き手 (組んでいない紐の書き手は write_lock を取らない) と
+    /// 並んでも data race にならない。 CI の Miri の段で回す (名前は module の道まで書く)。 答えは書く前か後の値を持つ行だけ、
+    /// 書き換えない行は揺れない。 なめる間は組まない。 4 B と 8 B の列。
+    #[test]
+    fn cold_scan_reads_beside_a_writer() {
+        let n: u32 = if cfg!(miri) { 48 } else { 4_000 };
+        for wide in [false, true] {
+            let hs = if wide { make_store64(n) } else { make_store(n) };
+            for e in 0..n {
+                assert!(hs.set(e, u64::from(10 + e % 2)));
+            }
+            let evens: Vec<u32> = (0..n).step_by(2).collect();
+            std::thread::scope(|s| {
+                let hs = &hs;
+                s.spawn(move || {
+                    for round in 0..3u32 {
+                        for e in (1..n).step_by(2) {
+                            hs.set(e, u64::from(11 + (round + 1) % 2));
+                        }
+                    }
+                });
+                for _ in 0..3 {
+                    hs.scanned.store(0, Ordering::Relaxed);
+                    assert_eq!(hs.pull(10u64), evens, "書き換えない行が揺れた");
+                    assert!(hs.pull(11u64).iter().all(|e| e % 2 == 1), "値 11 を持ったことの無い行");
+                    let mut out = vec![u32::MAX];
+                    hs.pull_into(12u64, &mut out);
+                    assert!(out[1..].iter().all(|e| e % 2 == 1), "値 12 を持ったことの無い行");
+                    assert!(hs.slice_len(11u64) <= (n / 2) as usize);
+                    assert!(!hs.cylinder_built(), "なめる間に組んだ");
+                }
+            });
+        }
+    }
+
     /// 読み手の詰め直しも書き手の詰め直しと同じく値の鍵の下: 詰め直しの途中 (割り込み点で止めた) に、 別の値の書き手は待たずに
     /// 書け、 同じ値の bucket に触る書き手は詰め直しが終わるまで待つ。 終わった後の cylinder は列と一致する。 CI の Miri の段でも
     /// 回す (詰め直しの照合の読みと、 別の値の書き手の store が並ぶ。 値の鍵だけを取り合い、 parking_lot の lock は取り合わない)。
@@ -2673,6 +2907,7 @@ mod tests {
         }
         assert!(hs.set(n, 2));
         assert!(hs.set(n + 1, 3));
+        hs.build_index_now(); // #1076: 読みは組まずになめるので、 組んだ円柱の道を通す
         assert_eq!(hs.pull(0).len(), n as usize); // 索引を組む
         // 値 0 の bucket から 1 割を値 1 へ (書き手は詰め直さない)
         for e in 0..n / 10 {
@@ -2859,6 +3094,7 @@ mod tests {
         assert!(hs.set(0, 7));
         assert_eq!(hs.cyl_backing_bytes(), 0, "未 build なら 0");
         assert!(!hs.cylinder_built(), "観測が cylinder を組んでしまった");
+        hs.build_index_now(); // #1076: 読みは組まずになめるので、 組んだ円柱の道を通す
         let _ = hs.pull(7);
         assert!(hs.cyl_backing_bytes() > 0, "build 後は実 backing を返す");
     }
@@ -2898,6 +3134,7 @@ mod tests {
         );
         assert!(ok, "組んでいない紐の書き手が write_lock を待った");
         assert_eq!((hs.get_value(1), hs.get_value(2)), (None, Some(6)));
+        hs.build_index_now(); // #1076: 読みは組まずになめるので、 組んだ円柱の道を通す
         assert_eq!(hs.pull(6), vec![2]);
         assert!(hs.cylinder_built());
     }
@@ -2910,6 +3147,7 @@ mod tests {
         let hs = make_store(64);
         assert!(hs.set(1, 5));
         assert!(hs.set(2, 6));
+        hs.build_index_now(); // #1076: 読みは組まずになめるので、 組んだ円柱の道を通す
         assert_eq!(hs.pull(6), vec![2]);
         assert!(hs.cylinder_built());
         let wait = std::time::Duration::from_millis(100);
@@ -2975,6 +3213,7 @@ mod tests {
     fn barrier_waits_for_a_writer_inside_the_value_locks() {
         let hs = make_store(64);
         assert!(hs.set(1, 5));
+        hs.build_index_now(); // #1076: 読みは組まずになめるので、 組んだ円柱の道を通す
         let _ = hs.pull(5);
         assert!(hs.cylinder_built());
         let g = hs.write_guard();
@@ -3019,6 +3258,7 @@ mod tests {
         for e in 0..N {
             assert!(hs.set(e, 0));
         }
+        hs.build_index_now(); // #1076: 読みは組まずになめるので、 組んだ円柱の道を通す
         assert_eq!(hs.pull(0).len(), N as usize);
         assert!(hs.cylinder_built());
         for e in 0..N / 2 - 1 {
@@ -3052,6 +3292,7 @@ mod tests {
         // 全部の鍵を待ち、 詰め直しの途中で止めた書き手の鍵を待って進まない)
         assert!(hs.set(N, 2));
         assert!(hs.set(N + 1, 3));
+        hs.build_index_now(); // #1076: 読みは組まずになめるので、 組んだ円柱の道を通す
         assert_eq!(hs.pull(0).len(), N as usize);
         assert!(hs.cylinder_built());
         {
@@ -3118,6 +3359,7 @@ mod tests {
             let mut distinct = 0usize;
             let mut out = Vec::new();
             for &v in &values {
+                hs.build_index_now(); // #1076: 読みは組まずになめるので、 組んだ円柱の道を通す
                 let mut got = hs.pull(v);
                 got.sort_unstable();
                 let by_scan: Vec<u32> = (0..EIDS * THREADS).filter(|&e| hs.get_value(e) == Some(v)).collect();
@@ -3142,6 +3384,7 @@ mod tests {
         for round in 0..rounds {
             let hs = HimoStore::init(heap_region(128 * 1024), ValueType::Number64, 0, EIDS * THREADS, false);
             assert!(hs.set(0, 1));
+            hs.build_index_now(); // #1076: 読みは組まずになめるので、 組んだ円柱の道を通す
             let _ = hs.pull(1);
             assert!(hs.cylinder_built());
             let was_sparse = !hs.cyl.is_dense(3_000);
@@ -3261,6 +3504,7 @@ mod tests {
         assert!(!hs.gate_is_closed(), "放した後に門が閉じたまま");
         hs.write_barrier();
         assert!(!hs.gate_is_closed(), "barrier の後に門が閉じたまま");
+        hs.build_index_now(); // #1076: 読みは組まずになめるので、 組んだ円柱の道を通す
         let _ = hs.pull(5);
         assert!(hs.gate_is_closed(), "組んだのに門が開いている");
         hs.write_barrier();
@@ -3308,6 +3552,7 @@ mod tests {
                 start.wait();
                 // 書き手が書いている途中で組む
                 std::thread::sleep(std::time::Duration::from_micros(200 + 300 * (round % 5)));
+                hs.build_index_now(); // #1076: 読みは組まずになめるので、 組んだ円柱の道を通す
                 let _ = hs.pull(0);
                 writers.into_iter().map(|w| w.join().unwrap()).collect()
             });
@@ -3350,6 +3595,7 @@ mod tests {
             });
             entered_rx.recv().unwrap();
             let r = s.spawn(|| {
+                hs.build_index_now(); // #1076: 読みは組まずになめるので、 組んだ円柱の道を通す
                 let got = hs.pull(9);
                 built.store(true, Ordering::SeqCst);
                 got
@@ -3432,6 +3678,7 @@ mod tests {
         for e in 0..2000u32 {
             hs.set(e, u64::from(slots[rnd(slots.len() as u64) as usize]));
         }
+        hs.build_index_now(); // #1076: 読みは組まずになめるので、 組んだ円柱の道を通す
         assert_eq!(hs.pull(0u32).len(), hs.scan(0u32).len());
         assert_eq!(hs.marks_live(), marks, "前提: 位置の印");
         assert!(!hs.has_gen.load(Ordering::Relaxed), "前提: 世代 > 0 の entry はまだ無い");
@@ -3503,9 +3750,44 @@ mod tests {
         }
         assert!(hs.has_gen.load(Ordering::Relaxed), "前提: 世代 > 0 の entry を置いた");
         // 列から組み直す (開き直した時と同じ: 世代の混ざった列を最初から組む)
+        // #1076: 組んでいない紐の等値の読み (列をなめる) も同じ答え。 なめた数は読みごとに 0 に戻す (組む数に届かせない)
+        let cold = HimoStore::load(region(), ValueType::Ref, 0, N, false).unwrap();
+        cold.attach_generations(gens.clone());
+        {
+            let col: Vec<Option<u64>> = (0..N).map(|e| cold.get_value(e)).collect();
+            let with = |f: &dyn Fn(u64) -> bool| -> Vec<u32> { (0..N).filter(|&e| col[e as usize].is_some_and(f)).collect() };
+            let reset = || cold.scanned.store(0, Ordering::Relaxed);
+            for &s in &slots {
+                for g in 0..4u64 {
+                    let v = g << S | u64::from(s);
+                    let want = with(&|x| x == v);
+                    reset();
+                    assert_eq!(cold.pull(v), want, "cold: pull 値 {v:#x} (なめは eid の順)");
+                    let mut buf = vec![u32::MAX];
+                    reset();
+                    cold.pull_into(v, &mut buf);
+                    assert_eq!(&buf[1..], &want[..], "cold: pull_into 値 {v:#x}");
+                    reset();
+                    assert_eq!(cold.slice_len(v), want.len(), "cold: slice_len 値 {v:#x}");
+                }
+                let mut all = vec![7];
+                reset();
+                assert!(cold.pull_slot_into(s, None, &mut all));
+                assert_eq!(&all[1..], &with(&|x| x & ((1 << S) - 1) == u64::from(s))[..], "cold: 場所 {s} の全部の世代");
+                for below in 0..4u32 {
+                    let mut old = Vec::new();
+                    reset();
+                    assert!(cold.pull_slot_into(s, Some(below), &mut old));
+                    let want = with(&|x| x & ((1 << S) - 1) == u64::from(s) && ((x >> S) as u32) < below);
+                    assert_eq!(old, want, "cold: 場所 {s} の世代 {below} 未満");
+                }
+            }
+            assert!(!cold.cylinder_built(), "前提: なめの道を試した");
+        }
         let fresh = HimoStore::load(region(), ValueType::Ref, 0, N, false).unwrap();
         fresh.attach_generations(gens.clone());
         fresh.declare_marks(marks);
+        fresh.build_index_now(); // #1076: 読みは組まずになめるので、 組んだ円柱の道を通す
         check(&fresh, "列から組み直した円柱");
     }
 
@@ -3602,6 +3884,7 @@ mod tests {
             for e in 0..3u32 {
                 hs.set(e, 5u64);
             }
+            hs.build_index_now(); // #1076: 読みは組まずになめるので、 組んだ円柱の道を通す
             assert_eq!(hs.pull(5u64).len(), 3, "前提: 円柱を組んだ");
             assert_eq!(hs.ref_bits(), 0, "前提: 世代を持つ前");
             let (g, h) = (gens.clone(), hs.clone());
@@ -3648,6 +3931,7 @@ mod tests {
         for e in 0..300u32 {
             hs.set(e, u64::from(e % 3) * 5); // 場所 0 / 5 / 10
         }
+        hs.build_index_now(); // #1076: 読みは組まずになめるので、 組んだ円柱の道を通す
         assert_eq!(hs.pull(0u64).len(), 100, "前提: 円柱を組んだ");
         for e in (1..300u32).step_by(3).take(40) {
             hs.set(e, 1u64 << S | 5); // 場所 5 を世代 1 で
@@ -3756,6 +4040,7 @@ mod tests {
             match how {
                 // 組んだ円柱に置く
                 "set" => {
+                    hs.build_index_now(); // #1076: 読みは組まずになめるので、 組んだ円柱の道を通す
                     assert_eq!(hs.pull(5u64).len(), 10, "前提: 円柱を組んだ");
                     hs.set(10, wide);
                     hs.set(11, wide);
@@ -3764,6 +4049,7 @@ mod tests {
                 "build" => {
                     hs.set(10, wide);
                     hs.set(11, wide);
+                    hs.build_index_now(); // #1076: 読みは組まずになめるので、 組んだ円柱の道を通す
                     assert_eq!(hs.pull(5u64).len(), 10, "前提: 円柱を組んだ");
                 }
                 // 移った後に組む (場所を鍵、 値は世代 1 の値と読む)
@@ -3774,6 +4060,7 @@ mod tests {
             }
             gens.start(S);
             assert_eq!(hs.ref_bits(), if how == "after" { S } else { 0 }, "{how}: 鍵の決め方");
+            hs.build_index_now(); // #1076: "after" は移った後に組む (読みは組まずになめる)
             assert_eq!(sorted(hs.pull(wide)), vec![10, 11], "{how}: 移る前に置いた値を引けない");
             assert_eq!(hs.pull(5u64).len(), 10, "{how}");
             hs.set(10, 6u64);
