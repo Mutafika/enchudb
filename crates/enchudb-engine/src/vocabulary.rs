@@ -158,7 +158,8 @@ const COUNTER_PAGE: usize = 4096;
 /// 前 (#708 の stamps、 #385 の heap の参照数) は予約の場所の数 (`offsets_cap`) だけの `vec![0u32; n]` を作る時・開く時に
 /// 1 回で取った。 0 埋めなので実メモリは触った page だけだが、 Linux の既定 (overcommit 0) はメモリ + swap を明らかに超える
 /// 1 回の確保を断るので、 予約の大きい DB (`max_entities` 2 億 = 4 GB) をメモリの少ない machine で開けなかった。 今は
-/// 開く時に取るのは page の表 (`ceil(n / 4096)` 個の pointer、 2 億で約 400 KB) だけで、 page は使った場所の分だけ増える。
+/// 開く時に取るのは page の表 (`ceil(n / 4096)` 個の pointer) だけで、 page は使った場所の分だけ増える。 表は `MAX_SLOTS`
+/// (2^30) でも 2 MiB で頭打ち (`max_entities` 2 億の既定では辞書の予約 = 場所 約 10 億で 2 MB)。
 ///
 /// page を置くのは CAS (null → 新しい page)。 負けた側は自分の page を捨て、 勝った側の page を使う (同じ場所の数え札が
 /// 2 つにならない)。 無い page の読みは 0。 page は Drop で返す。
@@ -217,6 +218,12 @@ impl PagedCounters {
         };
         // SAFETY: `page` と同じ
         Some(unsafe { &*p.add(i % COUNTER_PAGE) })
+    }
+
+    /// 作った page の数 (test 用)。
+    #[cfg(test)]
+    fn pages_made(&self) -> usize {
+        self.pages.iter().filter(|p| !p.load(Ordering::Acquire).is_null()).count()
     }
 }
 
@@ -2264,6 +2271,106 @@ mod tests {
         let v = r.vocab_init(max, max);
         v.enable_reclaim(None);
         (r, v)
+    }
+
+    /// #1077: 数え札の page は書く時に作り、 無い page の値は 0。 範囲外は None。
+    #[test]
+    fn paged_counters_make_a_page_only_when_written() {
+        let c = PagedCounters::new(3 * COUNTER_PAGE + 5);
+        assert_eq!(c.pages.len(), 4);
+        assert_eq!(c.pages_made(), 0, "作った時は page の表だけ");
+        assert!(c.peek(5000).is_none());
+        assert_eq!(c.load(5000, Ordering::Acquire), 0, "無い page は 0 と読む");
+        assert_eq!(c.pages_made(), 0, "読みでは page を作らない");
+        c.get_or_create(5000).unwrap().store(7, Ordering::Release);
+        assert_eq!(c.pages_made(), 1, "書いた場所の page だけ作る");
+        assert_eq!(c.load(5000, Ordering::Acquire), 7);
+        assert_eq!(c.peek(5001).map(|x| x.load(Ordering::Acquire)), Some(0), "同じ page の他の場所は 0");
+        assert_eq!(c.load(5000 - COUNTER_PAGE, Ordering::Acquire), 0);
+        assert!(std::ptr::eq(c.get_or_create(5000).unwrap(), c.peek(5000).unwrap()), "2 回目は同じ page");
+        assert!(c.get_or_create(3 * COUNTER_PAGE + 4).is_some(), "最後の場所");
+        assert!(c.get_or_create(3 * COUNTER_PAGE + 5).is_none(), "範囲外");
+        assert!(c.peek(usize::MAX).is_none());
+        assert_eq!(c.pages_made(), 2);
+    }
+
+    /// #1077: 同じ page を何本もの thread が同時に初めて書いても、 page は 1 つに決まり、 どの書きも失われない
+    /// (page を CAS でなく store で置くと、 負けた側の page に書いた分が消える)。
+    #[test]
+    fn paged_counters_concurrent_first_writes_land_on_one_page() {
+        const THREADS: usize = 8;
+        const ADDS: u32 = 200;
+        for round in 0..200 {
+            let c = PagedCounters::new(COUNTER_PAGE * 2);
+            let go = std::sync::Barrier::new(THREADS);
+            std::thread::scope(|s| {
+                for t in 0..THREADS {
+                    let (c, go) = (&c, &go);
+                    s.spawn(move || {
+                        go.wait();
+                        for k in 0..ADDS {
+                            // 皆が同じ場所 + 各自の場所に足す (どちらも page 1)
+                            c.get_or_create(COUNTER_PAGE + 1).unwrap().fetch_add(1, Ordering::AcqRel);
+                            c.get_or_create(COUNTER_PAGE + 10 + t).unwrap().fetch_add(1, Ordering::AcqRel);
+                            if k == 0 {
+                                std::thread::yield_now();
+                            }
+                        }
+                    });
+                }
+            });
+            assert_eq!(c.pages_made(), 1, "round {round}");
+            assert_eq!(c.load(COUNTER_PAGE + 1, Ordering::Acquire), THREADS as u32 * ADDS, "round {round}: 書きが失われた");
+            for t in 0..THREADS {
+                assert_eq!(c.load(COUNTER_PAGE + 10 + t, Ordering::Acquire), ADDS, "round {round} thread {t}");
+            }
+        }
+    }
+
+    /// #1077: heap の参照数 (`RefStore::Heap`) と書き出しを待つ印 (#708) は、 予約の大きさでなく使った場所の分だけ page を作る。
+    /// 2 page 目 (場所 4096 以降) でも、 待つ・使い回す・数え終えた参照 0 の場所を取る、 が今までどおり働く。
+    #[test]
+    fn reclaim_counters_grow_with_the_used_slots_across_pages() {
+        let max = 4 * COUNTER_PAGE as u32;
+        let (_r, v) = reclaiming(max);
+        v.defer_reuse();
+        let r = v.reclaim.get().unwrap();
+        let RefStore::Heap(refs) = &r.refs else { panic!("file を渡していないので heap") };
+        let stamps = r.stamps.get().unwrap();
+        assert_eq!((refs.pages_made(), stamps.pages_made()), (0, 0), "開いた時は page を作らない");
+
+        // 1 page と少し (場所 0..=4100) を使う。 最後の 2 つは押さえない (数え終えた時に参照 0)
+        let n = COUNTER_PAGE as u32 + 5;
+        let ids: Vec<u32> = (0..n).map(|i| v.try_get_or_insert_pinned(format!("w{i}").as_bytes()).unwrap()).collect();
+        let free_a = v.try_get_or_insert(b"free-a").unwrap();
+        let free_b = v.try_get_or_insert(b"free-b").unwrap();
+        assert!(vid_slot(free_a) as usize >= COUNTER_PAGE);
+        v.finish_refs();
+        assert_eq!(refs.pages_made(), 2, "参照数は使った 2 page だけ");
+        assert_eq!(stamps.pages_made(), 0, "印はまだ立てていない");
+        assert_eq!(v.reclaim_stats().0, 2, "参照 0 の 2 つが待ち行列に");
+
+        // 印の page が無い場所 (一度も返していない) は、 待たずに取れる (無い page を 0 と読む)
+        let x = v.try_get_or_insert_pinned(b"x").unwrap();
+        let y = v.try_get_or_insert_pinned(b"y").unwrap();
+        assert_eq!((vid_slot(x), vid_slot(y)), (vid_slot(free_a), vid_slot(free_b)), "数え終えた参照 0 の場所を使い回す");
+        assert_eq!(v.count(), n + 2, "新しい番号を取らない");
+
+        // 2 page 目の場所を返す: 印の page を作って待たせる
+        let last = ids[n as usize - 1];
+        assert!(vid_slot(last) as usize >= COUNTER_PAGE);
+        v.release(last);
+        assert_eq!(stamps.pages_made(), 1, "返した場所の page だけ");
+        assert_eq!(v.retired_words(), 1);
+        let z = v.try_get_or_insert_pinned(b"z").unwrap();
+        assert_ne!(vid_slot(z), vid_slot(last), "書き出しの前に使い回した");
+        let t = v.durable_begin();
+        v.durable_end(t);
+        assert_eq!(v.retired_words(), 0);
+        let w = v.try_get_or_insert_pinned(b"after-write-out").unwrap();
+        assert_eq!(vid_slot(w), vid_slot(last), "書き出しの後は使い回す");
+        assert_eq!(vid_gen(w), vid_gen(last) + 1);
+        assert!(refs.pages_made() <= 2 && stamps.pages_made() == 1, "使っていない page は作らない");
     }
 
     /// #381: 参照が 0 になった語の場所を使い回し、 世代を進める。 古い番号は該当なしになる (別の語に当たらない)。
