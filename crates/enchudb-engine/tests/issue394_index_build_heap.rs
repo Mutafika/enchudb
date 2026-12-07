@@ -1,7 +1,7 @@
 //! #394: open 後に索引を初めて組む時、 組み立て中の一時確保 (並びを Vec に集める) も、 bucket を倍々で伸ばした
 //! 古い backing (組む間ずっと pin を持つので epoch を過ぎず、 readonly で読むだけの process では残り続けた) も残さない。
 //!
-//! 生存ヒープを数える allocator で、 readonly で開いて `pull_raw` を 1 回呼んだ前後を測る。 この binary の test は
+//! 生存ヒープを数える allocator で、 readonly で開いて索引を組ませ (#1076 以降は組む口で)、 `pull_raw` を 1 回呼んだ前後を測る。 この binary の test は
 //! この 1 本だけ (他の test の確保を数えないため)。
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -74,6 +74,9 @@ fn building_the_index_leaves_no_transient_heap() {
     let base = LIVE.load(Ordering::Relaxed);
     PEAK.store(base, Ordering::Relaxed);
     let want = (0..rows).filter(|i| (i % distinct) * max / distinct == 33 * max / distinct).count();
+    // #1076: 等値の読みは組まずに列をなめるので、 組む口で組ませてから引く (組む前後のヒープを測る)
+    eng.build_indexes_now(Some("to_id"));
+    assert!(eng.cylinder_built("to_id"));
     assert_eq!(eng.pull_raw("to_id", (33 * max / distinct) as u32).len(), want);
     let live = LIVE.load(Ordering::Relaxed) - base;
     let peak = PEAK.load(Ordering::Relaxed) - base;
