@@ -58,4 +58,5 @@
 - `bench.sh [runs]`: 宣言の無い DB の書き込み・読み・円柱・開くを前の版 (既定 v0.38.2 の worktree、 無ければ作る) と交互に、
   宣言した列の数を 3 回。 `ALIGN=1` で関数の置き場所を揃えた組み
 - `local.sh`: 手元の機械で 1 回 (heads の予約の確かめ → 書き手 1 本 → 書き手 8 本 → bench.sh)。 出力は `local-<日時>/` (push しない)
-- `mutations.json`: 変異の並び。 `python3 scripts/mutate.py scripts/column-history/mutations.json -- cargo test --release -q -p enchudb-engine --features crashsim --test column_history`
+- `mutations.json`: 変異の並び。 `python3 scripts/mutate.py scripts/column-history/mutations.json -- cargo test --release -q -p enchudb-engine --features crashsim --test column_history --test column_history_compat`
+  (86 件で約 3.5 時間 (x86 VM)。 長いので並びを分けて回してよい)
