@@ -14074,8 +14074,7 @@ impl Engine {
                 if pad_columns {
                     hdr[H_COLUMN_PAD..H_COLUMN_PAD + 4].copy_from_slice(&1u32.to_le_bytes());
                     // version は下げない (#731: 世代を持つ packed = v15 を v13 にすると世代を読まなくなる)
-                    let cur = u32::from_le_bytes(hdr[H_VERSION..H_VERSION + 4].try_into().unwrap());
-                    hdr[H_VERSION..H_VERSION + 4].copy_from_slice(&cur.max(FILE_VERSION_COLPAD).to_le_bytes());
+                    raise_file_version(&mut hdr, FILE_VERSION_COLPAD);
                     write_header_crc(&mut hdr);
                 }
                 out.write_all(&hdr)?;
@@ -14188,8 +14187,7 @@ impl Engine {
             f.read_exact(&mut hdr)?;
             hdr[H_COLUMN_PAD..H_COLUMN_PAD + 4].copy_from_slice(&1u32.to_le_bytes());
             // 下げない: payload の ring を持つ DB は v14 (下げると 0.30 の binary が開いて ring の row を消す)
-            let cur = u32::from_le_bytes(hdr[H_VERSION..H_VERSION + 4].try_into().unwrap());
-            hdr[H_VERSION..H_VERSION + 4].copy_from_slice(&FILE_VERSION_COLPAD.max(cur).to_le_bytes());
+            raise_file_version(&mut hdr, FILE_VERSION_COLPAD);
             write_header_crc(&mut hdr);
             f.seek(SeekFrom::Start(0))?;
             f.write_all(&hdr[..HEADER_SIZE.min(hdr.len())])?;
@@ -14644,6 +14642,11 @@ const FILE_VERSION_SYNC_RING: u32 = 14;
 /// `H_SLOT_BITS` を持つ。 旧 binary は local を場所と読む (使い回した行の eid を範囲外の場所と読む) ので開かせない。
 /// **最初に場所を使い回した時に** 刻む (使い回しの無い DB は v14 以下のまま = 旧 binary で開ける)。
 const FILE_VERSION_GEN: u32 = 15;
+/// v16: 列の履歴 (system-versioned の列、 [`Engine::declare_history`]) を宣言した DB。 layout は変わらないが、 旧 binary は書き込みを
+/// 履歴 (`hist/`) に足さず、 `tables` を書き直す時に宣言 (`HIS1`) を落としうるので開かせない。 **宣言のある間だけ** 刻む: 上げる前の
+/// version を `H_HISTORY_BELOW` に控え、 宣言を全部外したら戻す (宣言の無い DB は 1 byte も変わらない)。 宣言のある間に他の印
+/// (v11〜v15) が上がる時は控えの方を上げる ([`raise_file_version`])。
+const FILE_VERSION_HISTORY: u32 = 16;
 /// v8 (0.15.0〜0.18.x)。 v9 binary で writer open すると version stamp は 9 に上がる
 /// (layout は変わらない — v9 領域は `H_CELL_VERSION` flag で管理)。
 const FILE_VERSION_LEGACY_V8: u32 = 8;
@@ -14861,6 +14864,21 @@ const H_COLUMN_PAD: usize = 100; // u32
 /// #731: 場所の bit `S` (u32、 0 = 世代を持たない)。 立っていれば file version は `FILE_VERSION_GEN` で、 `gen.seg` がある。
 /// header CRC の範囲外 (最初の使い回しで後から立てる)。
 const H_SLOT_BITS: usize = 104; // u32
+/// v16: 履歴の宣言で version を `FILE_VERSION_HISTORY` に上げる前の version (u32、 0 = 上げていない)。 宣言を全部外したらこの
+/// version に戻す。 header CRC の範囲外。
+const H_HISTORY_BELOW: usize = 108; // u32
+
+/// header の version を少なくとも `v` にする。 履歴の宣言で v16 に上げてある間は、 控え (`H_HISTORY_BELOW`) の方を上げる (外した時に
+/// 戻す version が、 その間に刻んだ印を下回らないように)。 CRC は呼び手が書く。
+fn raise_file_version(buf: &mut [u8], v: u32) {
+    let cur = u32::from_le_bytes(buf[H_VERSION..H_VERSION + 4].try_into().unwrap());
+    if cur == FILE_VERSION_HISTORY {
+        let below = u32::from_le_bytes(buf[H_HISTORY_BELOW..H_HISTORY_BELOW + 4].try_into().unwrap());
+        buf[H_HISTORY_BELOW..H_HISTORY_BELOW + 4].copy_from_slice(&below.max(v).to_le_bytes());
+    } else if cur < v {
+        buf[H_VERSION..H_VERSION + 4].copy_from_slice(&v.to_le_bytes());
+    }
+}
 
 /// v10 Phase 3: create 時の reservation 既定。 unix は仮想空間だけなので大きく取る (2^28 entity
 /// = Column 4 B で 1 GB / 版数 16 B で 4 GB の仮想)。 Windows は sparse file を reservation
@@ -18023,7 +18041,7 @@ impl Engine {
         let version = u32::from_le_bytes(buf[H_VERSION..H_VERSION + 4].try_into().unwrap());
         let legacy_packed = allow_legacy_packed
             && (FILE_VERSION_LEGACY_V8..=FILE_VERSION_LEGACY_V9).contains(&version);
-        if !(FILE_VERSION..=FILE_VERSION_GEN).contains(&version) && !legacy_packed {
+        if !(FILE_VERSION..=FILE_VERSION_HISTORY).contains(&version) && !legacy_packed {
             return Err(format!(
                 "unsupported EnchuDB file version {} (this build reads v{}; v8 / v9 single-file \
                  databases must be migrated with Engine::migrate_v9_to_v10, older ones are not supported)",
@@ -22374,10 +22392,11 @@ impl Engine {
         {
             let buf = self.backing.header_mut(header_size);
             let cur = u32::from_le_bytes(buf[H_VERSION..H_VERSION + 4].try_into().unwrap());
-            if cur >= FILE_VERSION_SYNC_RING {
+            let below = u32::from_le_bytes(buf[H_HISTORY_BELOW..H_HISTORY_BELOW + 4].try_into().unwrap());
+            if (cur != FILE_VERSION_HISTORY && cur >= FILE_VERSION_SYNC_RING) || (cur == FILE_VERSION_HISTORY && below >= FILE_VERSION_SYNC_RING) {
                 return Ok(());
             }
-            buf[H_VERSION..H_VERSION + 4].copy_from_slice(&FILE_VERSION_SYNC_RING.to_le_bytes());
+            raise_file_version(buf, FILE_VERSION_SYNC_RING);
             write_header_crc(buf);
         }
         self.backing.flush_header(header_size)
@@ -30506,10 +30525,7 @@ impl Engine {
             let mut layout = self.layout.write().unwrap();
             let buf = self.backing.header_mut(layout.header_size);
             buf[H_SLOT_BITS..H_SLOT_BITS + 4].copy_from_slice(&bits.to_le_bytes());
-            let cur = u32::from_le_bytes(buf[H_VERSION..H_VERSION + 4].try_into().unwrap());
-            if cur < FILE_VERSION_GEN {
-                buf[H_VERSION..H_VERSION + 4].copy_from_slice(&FILE_VERSION_GEN.to_le_bytes());
-            }
+            raise_file_version(buf, FILE_VERSION_GEN);
             write_header_crc(buf);
             self.backing.flush_header(layout.header_size)?;
             layout.gen_bits = bits as u8;
@@ -37656,12 +37672,11 @@ impl Engine {
         if wide {
             // v11: 64 bit 列を持つ DB は旧 binary に開かせない (型 byte 4 を u32 の Number と誤読する)
             // v12 (#381) は v11 の上位なので下げない
-            let cur = u32::from_le_bytes(buf[H_VERSION..H_VERSION + 4].try_into().unwrap());
             #[cfg(test)]
             if let Some(wal) = self.oplog.as_ref() {
                 wide_version_hook::call(wal);
             }
-            buf[H_VERSION..H_VERSION + 4].copy_from_slice(&FILE_VERSION_WIDE.max(cur).to_le_bytes());
+            raise_file_version(buf, FILE_VERSION_WIDE);
         }
         // header CRC を再計算(himo_count が変わったため)
         write_header_crc(buf);
@@ -41074,8 +41089,7 @@ impl Engine {
                 return Ok(());
             }
             buf[H_VOCAB_RECLAIM..H_VOCAB_RECLAIM + 4].copy_from_slice(&1u32.to_le_bytes());
-            let cur = u32::from_le_bytes(buf[H_VERSION..H_VERSION + 4].try_into().unwrap());
-            buf[H_VERSION..H_VERSION + 4].copy_from_slice(&FILE_VERSION_RECLAIM.max(cur).to_le_bytes());
+            raise_file_version(buf, FILE_VERSION_RECLAIM);
             write_header_crc(buf);
         }
         self.backing.flush_header(header_size)

@@ -143,6 +143,9 @@ impl Engine {
             // 宣言の時の値を繋いでから登録する (係は登録で動き出す)
             col.catch_up();
             col.write_out(true).map_err(|e| format!("declare_history: {e}"))?;
+            // 宣言 (`HIS1`) を書く前に version を上げる (旧 binary に開かせない)。 上げた後・宣言を書く前に落ちても、 次に書き手で
+            // 開いた時に宣言が無ければ戻す (`settle_history_version`)
+            self.stamp_history_version(true).map_err(|e| format!("declare_history: {e}"))?;
             self.hist.insert(col);
         }
         self.try_persist_tables();
@@ -155,11 +158,53 @@ impl Engine {
         if !self.hist.remove(id) {
             return Ok(false);
         }
-        self.try_persist_tables();
+        let persisted = self.try_persist_tables();
+        // 宣言を全部外したら version を上げる前に戻す (旧 binary で開ける)。 宣言 (`tables`) を書けなかった時は戻さない
+        // (`HIS1` が残る DB を旧 binary に開かせない。 次に書き手で開いた時に合わせる)
+        if !self.hist.any() && persisted {
+            self.stamp_history_version(false).map_err(|e| format!("drop_history: {e}"))?;
+        }
         if let Backing::Segments(set) = &self.backing {
             HistCol::remove_files(set.dir(), id as u16);
         }
         Ok(true)
+    }
+
+    /// header の version を履歴の宣言に合わせる: `on` なら v16 (上げる前の version を控える)、 でなければ控えた version に戻す。
+    /// 既に合っていれば何もしない。 header の他の書き手 (紐の定義・枠の伸ばし・世代への移り) と並べる。
+    pub(super) fn stamp_history_version(&self, on: bool) -> io::Result<()> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if matches!(self.backing, Backing::Segments(_)) {
+            let _def = self.himo_def_lock.lock().unwrap_or_else(|p| p.into_inner());
+            let layout = self.layout.write().unwrap();
+            let buf = self.backing.header_mut(layout.header_size);
+            let cur = u32::from_le_bytes(buf[H_VERSION..H_VERSION + 4].try_into().unwrap());
+            if on == (cur == FILE_VERSION_HISTORY) {
+                return Ok(());
+            }
+            if on {
+                buf[H_HISTORY_BELOW..H_HISTORY_BELOW + 4].copy_from_slice(&cur.to_le_bytes());
+                buf[H_VERSION..H_VERSION + 4].copy_from_slice(&FILE_VERSION_HISTORY.to_le_bytes());
+            } else {
+                let below = u32::from_le_bytes(buf[H_HISTORY_BELOW..H_HISTORY_BELOW + 4].try_into().unwrap());
+                buf[H_VERSION..H_VERSION + 4].copy_from_slice(&below.clamp(FILE_VERSION, FILE_VERSION_GEN).to_le_bytes());
+                buf[H_HISTORY_BELOW..H_HISTORY_BELOW + 4].fill(0);
+            }
+            write_header_crc(buf);
+            self.backing.flush_header(layout.header_size)?;
+        }
+        let _ = on;
+        Ok(())
+    }
+
+    /// 開く道の終わり (書き手): version を宣言に合わせる (宣言の前の版の試作が作った DB / 上げた後・宣言を書く前に落ちた DB)。
+    pub(super) fn settle_history_version(&self) {
+        if self.is_readonly() {
+            return;
+        }
+        if let Err(e) = self.stamp_history_version(self.hist.any()) {
+            eprintln!("warning: history: cannot set the file version for the history declarations: {e}");
+        }
     }
 
     /// 履歴を宣言した紐の名前 (紐の番号の順)。
@@ -221,6 +266,7 @@ impl Engine {
     /// 開く道の終わり (WAL の再生と後始末の後、 書き出しの前): きれいに閉じなかった後なら、 宣言した列ごとに cell と集まりの最新を
     /// 突き合わせて揃える ([`Self::reconcile_history`])。 再生や突き合わせが鎖に時刻の戻る entry を足したら繋ぎ直す。
     pub(super) fn settle_history_at_open(&self) {
+        self.settle_history_version();
         if !self.hist.any() || self.is_readonly() {
             return;
         }
