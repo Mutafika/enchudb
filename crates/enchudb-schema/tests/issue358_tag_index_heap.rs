@@ -85,6 +85,8 @@ fn heap_growth(tables: usize, rows: usize) -> (isize, f64) {
         tb.where_eq("id", format!("seed{t}")).find_one().unwrap();
         tb.where_eq("kind", "k").find().unwrap();
     }
+    // #1076: 等値の読みは何回か列をなめてから組むので、 組む口で組ませる
+    db.engine().build_indexes_now(None);
 
     let before = LIVE.load(Ordering::Relaxed);
     let t0 = std::time::Instant::now();

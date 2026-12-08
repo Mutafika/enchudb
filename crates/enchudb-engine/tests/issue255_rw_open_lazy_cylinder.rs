@@ -7,7 +7,7 @@
 //!
 //! gate は 2 つ:
 //! 1. rw open 直後に cylinder が組まれている himo は 0 本 (readonly と同じ)。
-//!    **#270 以降は書き込みでも組まれず**、 最初に `pull` した列だけが 1 本ずつ増える
+//!    **#270 以降は書き込みでも組まれず**、 引いた列だけが 1 本ずつ増える (#1076 以降は何回か引いた列)
 //! 2. 走査を替えても free-list の中身は同じ: reopen 後に **live slot は配り直されず**、
 //!    **空いた slot は再利用される** (footprint が伸びない)
 
@@ -73,12 +73,17 @@ fn rw_open_builds_no_cylinder_until_touched() {
     assert_eq!(rw.himos_with_cylinder_built(), 0, "書き込みでは組まない (#270)");
     // 遅延構築が **Column から** 組むので、 組む前に書いた値も落ちない。
     // h1 の値は i + 1 なので 5 は i=4。 そこへ eids[0] を 5 に書き換えた = 2 件が正。
-    let mut got = rw.pull("t.h1", 5);
-    got.sort_unstable();
     let mut want = vec![enchudb_oplog::eid_local(eids[0]), enchudb_oplog::eid_local(eids[4])];
     want.sort_unstable();
+    // #1076: 最初の pull は組まずに列をなめる (同じ答え)
+    assert_eq!(rw.pull("t.h1", 5), want, "組んでいない列のなめが write を取りこぼしている (#1076)");
+    assert_eq!(rw.himos_with_cylinder_built(), 0, "1 回の pull で組んだ (#1076)");
+    // 組む口で組む (何回か引けば読みが組む、 #1076)
+    rw.build_indexes_now(Some("t.h1"));
+    let mut got = rw.pull("t.h1", 5);
+    got.sort_unstable();
     assert_eq!(got, want, "遅延構築した cylinder が write を取りこぼしている (#270)");
-    assert_eq!(rw.himos_with_cylinder_built(), 1, "pull で初めて組む (#270)");
+    assert_eq!(rw.himos_with_cylinder_built(), 1, "組んだのは引いた列だけ (#270)");
     drop(rw);
     let _ = enchudb_engine::db_files::remove_db(&path);
 }
