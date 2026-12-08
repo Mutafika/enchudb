@@ -56,6 +56,8 @@ const GRANULARITY: usize = 64 * 1024;
 const DIRTY_PAGE_SHIFT: u32 = 12;
 /// 印が無い (first = u32::MAX > last = 0)。
 const DIRTY_NONE: u64 = (u32::MAX as u64) << 32;
+/// 書き出しの段の数 (unix 版の `segment_map::DIRTY_LEVELS` と同じ)。
+pub const DIRTY_LEVELS: usize = 3;
 const DIRTY_LAST_MASK: u64 = u32::MAX as u64;
 
 fn align_up(v: usize, a: usize) -> usize {
@@ -108,6 +110,10 @@ pub struct SegmentMap {
     /// 下位 32 bit = last、 空は `DIRTY_NONE`)。 前は lo / hi を別々の atomic に置いて `flush_dirty` が別々に swap していたので、
     /// 間に入った `mark_dirty` の片方だけを取り出し、 残りが 「空」 に化けた (unix 版は #421 で直した形、 Windows 版に無かった、 #1058)
     dirty: AtomicU64,
+    /// #1075: 書き出しの段 1.. の印 ([`Self::mark_dirty_level`]、 `dirty` と同じ 1 語の page 範囲)。 [`Self::flush_dirty`] は
+    /// 段 0 (`dirty`) → 段 1 → 段 2 の順に書き出す。 unix 版は page ごとの bit を持つが、 Windows は段ごとの範囲で持つ (段の順は
+    /// 同じ。 段を使う `prev.seg` は page を後ろへ詰めて足す形なので、 範囲は使った page の分に収まる)
+    later: [AtomicU64; DIRTY_LEVELS - 1],
     /// `flush_dirty` を 1 本ずつにする (unix 版の #421 / #801)。 後から来た flush が、 前の flush が取り出して書き出している最中の
     /// 範囲を 「空」 と見て返ると、 呼び側がまだディスクに届いていない page を前提に checkpoint を進める
     flush_lock: std::sync::Mutex<()>,
@@ -182,6 +188,7 @@ impl SegmentMap {
             committed: AtomicUsize::new(len),
             readonly,
             dirty: AtomicU64::new(DIRTY_NONE),
+            later: [AtomicU64::new(DIRTY_NONE), AtomicU64::new(DIRTY_NONE)],
             flush_lock: std::sync::Mutex::new(()),
             space_margin: AtomicU64::new(DEFAULT_SPACE_MARGIN.load(Ordering::Relaxed)),
             space_denials: AtomicU64::new(0),
@@ -306,7 +313,24 @@ impl SegmentMap {
     }
 
     pub fn flush_all(&self) -> io::Result<()> {
+        // 段の印を先に順に書き出す (全域の 1 回の書き出しは段の順を守らない)
+        self.flush_dirty()?;
         self.flush(0, self.map.len())
+    }
+
+    /// #1075: 段ごとの印を持つ (unix 版の `track_dirty_pages`)。 Windows は段の範囲をいつも持つので何もしない。
+    pub fn track_dirty_pages(&self) {}
+
+    /// [`Self::mark_dirty`] の、 書き出しの段 `level` (< [`DIRTY_LEVELS`]) を言う版。 段 0 は `mark_dirty` と同じ。
+    #[inline]
+    pub fn mark_dirty_level(&self, offset: usize, len: usize, level: usize) {
+        if len == 0 {
+            return;
+        }
+        let Some(range) = level.checked_sub(1).and_then(|i| self.later.get(i)) else { return self.mark_dirty(offset, len) };
+        let first = (offset >> DIRTY_PAGE_SHIFT) as u64;
+        let last = ((offset + len - 1) >> DIRTY_PAGE_SHIFT) as u64;
+        widen_range(range, range.load(Ordering::Relaxed), first, last);
     }
 
     /// unix 版と同じく page 単位に丸めて持つ (順次 write で cell ごとに RMW を踏まない)。
@@ -321,42 +345,27 @@ impl SegmentMap {
         if cur >> 32 <= first && cur & DIRTY_LAST_MASK >= last {
             return;
         }
-        self.widen_dirty(cur, first, last);
+        widen_range(&self.dirty, cur, first, last);
     }
 
-    /// `mark_dirty` の範囲を page [first, last] まで広げる (unix 版と同じ、 1 語の CAS)。
-    #[cold]
-    #[inline(never)]
-    fn widen_dirty(&self, mut cur: u64, first: u64, last: u64) {
-        debug_assert!(last < u64::from(u32::MAX), "segment の page 番号が 32 bit を越えた");
-        loop {
-            let (cfirst, clast) = (cur >> 32, cur & DIRTY_LAST_MASK);
-            // 空 (clast < cfirst) の時、 min / max は [first, last] そのものになる
-            let next = if clast < cfirst { (first << 32) | last } else { (cfirst.min(first) << 32) | clast.max(last) };
-            if next == cur {
-                return;
-            }
-            match self.dirty.compare_exchange_weak(cur, next, Ordering::Release, Ordering::Relaxed) {
-                Ok(_) => return,
-                Err(now) => cur = now,
-            }
-        }
-    }
-
-    /// `mark_dirty` の印が付いているか (unix 版と同じ)。 書き出す segment を選ぶ時は [`Self::flush_pending`] を使うこと。
+    /// `mark_dirty` の印が付いているか (unix 版と同じ。 どの段でも)。 書き出す segment を選ぶ時は [`Self::flush_pending`] を使うこと。
     pub fn has_dirty(&self) -> bool {
-        let d = self.dirty.load(Ordering::Acquire);
-        d & DIRTY_LAST_MASK >= d >> 32
+        std::iter::once(&self.dirty).chain(&self.later).any(|r| {
+            let d = r.load(Ordering::Acquire);
+            d & DIRTY_LAST_MASK >= d >> 32
+        })
     }
 
-    /// 印の付いた範囲の大きさ (byte。 unix 版と同じ口)。
+    /// 印の付いた範囲の大きさ (byte。 unix 版と同じ口。 段の範囲の和)。
     pub fn dirty_bytes(&self) -> usize {
-        let d = self.dirty.load(Ordering::Acquire);
-        let (first, last) = (d >> 32, d & DIRTY_LAST_MASK);
-        if last < first {
-            return 0;
-        }
-        ((last - first + 1) as usize).saturating_mul(1 << DIRTY_PAGE_SHIFT)
+        std::iter::once(&self.dirty)
+            .chain(&self.later)
+            .map(|r| {
+                let d = r.load(Ordering::Acquire);
+                let (first, last) = (d >> 32, d & DIRTY_LAST_MASK);
+                if last < first { 0 } else { ((last - first + 1) as usize).saturating_mul(1 << DIRTY_PAGE_SHIFT) }
+            })
+            .fold(0usize, usize::saturating_add)
     }
 
     /// 書き出す分が残っているか (unix 版の `flush_pending` と同じ、 #801): 印が付いている、 または別の [`Self::flush_dirty`] が
@@ -374,18 +383,48 @@ impl SegmentMap {
 
     /// 印の範囲だけ書き出して印を消す (unix 版と同じ約束、 #421)。 返った時、 呼ぶ前に印を付けた page は全部書き出してある
     /// (同時に走る別の flush が取り出していても、 それが終わるまで待つ)。 書き出しに失敗した範囲は印に戻す。
+    ///
+    /// #1075: 段 0 (`mark_dirty`) → 段 1 → 段 2 ([`Self::mark_dirty_level`]) の順に書き出す。 書き出せなかった段とその後の段は印に
+    /// 戻す (前の段は書き出した)。
     pub fn flush_dirty(&self) -> io::Result<()> {
         let _one_at_a_time = self.flush_lock.lock().unwrap_or_else(|p| p.into_inner());
-        let d = self.dirty.swap(DIRTY_NONE, Ordering::AcqRel);
-        let (first, last) = (d >> 32, d & DIRTY_LAST_MASK);
-        if last < first {
-            return Ok(());
+        let ranges: Vec<&AtomicU64> = std::iter::once(&self.dirty).chain(&self.later).collect();
+        let taken: Vec<u64> = ranges.iter().map(|r| r.swap(DIRTY_NONE, Ordering::AcqRel)).collect();
+        for (level, &d) in taken.iter().enumerate() {
+            let (first, last) = (d >> 32, d & DIRTY_LAST_MASK);
+            if last < first {
+                continue;
+            }
+            let (lo, hi) = ((first as usize) << DIRTY_PAGE_SHIFT, (last as usize + 1) << DIRTY_PAGE_SHIFT);
+            if let Err(e) = self.flush_aligned(lo, hi - lo) {
+                for (r, &d) in ranges.iter().zip(&taken).skip(level) {
+                    let (first, last) = (d >> 32, d & DIRTY_LAST_MASK);
+                    if last >= first {
+                        widen_range(r, r.load(Ordering::Relaxed), first, last);
+                    }
+                }
+                return Err(e);
+            }
         }
-        let (lo, hi) = ((first as usize) << DIRTY_PAGE_SHIFT, (last as usize + 1) << DIRTY_PAGE_SHIFT);
-        let res = self.flush_aligned(lo, hi - lo);
-        if res.is_err() {
-            self.mark_dirty(lo, hi - lo);
+        Ok(())
+    }
+}
+
+/// 印の範囲 `range` を page [first, last] まで広げる (unix 版と同じ、 1 語の CAS)。
+#[cold]
+#[inline(never)]
+fn widen_range(range: &AtomicU64, mut cur: u64, first: u64, last: u64) {
+    debug_assert!(last < u64::from(u32::MAX), "segment の page 番号が 32 bit を越えた");
+    loop {
+        let (cfirst, clast) = (cur >> 32, cur & DIRTY_LAST_MASK);
+        // 空 (clast < cfirst) の時、 min / max は [first, last] そのものになる
+        let next = if clast < cfirst { (first << 32) | last } else { (cfirst.min(first) << 32) | clast.max(last) };
+        if next == cur {
+            return;
         }
-        res
+        match range.compare_exchange_weak(cur, next, Ordering::Release, Ordering::Relaxed) {
+            Ok(_) => return,
+            Err(now) => cur = now,
+        }
     }
 }
