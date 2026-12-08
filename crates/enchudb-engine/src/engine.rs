@@ -1511,15 +1511,19 @@ thread_local! {
     /// [`LOCAL_APPLY_DEPTH`])。 その間は辞書と Leaf の旧 slot の書き出し (`settle_retired_words` / `settle_retired_leaves`、
     /// msync) を当てた後に回す。 書き出しが要ると分かったら [`WORD_SETTLE_AFTER_APPLY`] / [`LEAF_SETTLE_AFTER_APPLY`] を
     /// 立てる。 いちばん外の `LocalApply` が入った門も置く (#896、 [`GatesStepOut`])。
-    static IN_LOCAL_APPLY: std::cell::Cell<LocalApplyTls> = const { std::cell::Cell::new(LocalApplyTls::EMPTY) };
+    ///
+    /// #1016 (0.39): 深さと bit (`u32`) だけをここに置き、 門は [`LOCAL_APPLY_GATES`] に分けた。 前は 40 B の 1 つの `Cell` を `LocalApply`
+    /// を作る時と落とす時に読み書きし、 `LocalKey::with` が呼び出しのまま残った。
+    static IN_LOCAL_APPLY: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// いちばん外の [`LocalApply`] が入った門 ([`LocalApplyTls`])。 深さが 0 → 1 になる時 (いちばん外を作る時) にだけ書く。 読むのは
+    /// 深さ 1 の間の [`GatesStepOut::step_out`] だけなので、 いちばん外を落とした後に古い値が残っても読まれない (前は落とす時に空にした)。
+    static LOCAL_APPLY_GATES: std::cell::Cell<LocalApplyTls> = const { std::cell::Cell::new(LocalApplyTls::EMPTY) };
 }
 
-/// [`IN_LOCAL_APPLY`] の中身。
+/// [`LOCAL_APPLY_GATES`] の中身。
 #[derive(Clone, Copy)]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code, reason = "門を出る道 (`GatesStepOut`) は WAL の空きを待つ所だけ"))]
 struct LocalApplyTls {
-    /// 入れ子の深さ (下の bit [`LOCAL_APPLY_DEPTH`]) と [`WORD_SETTLE_AFTER_APPLY`] / [`LEAF_SETTLE_AFTER_APPLY`]
-    bits: u32,
     /// いちばん外の [`LocalApply`] が入った門: 1 本の紐の書き込みは門 1 つ (`one`)、 行の削除は engine と値のある紐の番号の並び
     /// (`eng` / `row` / `row_len` = [`RowHids`] の中身。 `LocalApply` が借りている間は動かない)。 WAL の空きを待つ間だけ出る
     /// ([`GatesStepOut`])
@@ -1530,7 +1534,7 @@ struct LocalApplyTls {
 }
 
 impl LocalApplyTls {
-    const EMPTY: Self = Self { bits: 0, one: std::ptr::null(), eng: std::ptr::null(), row: std::ptr::null(), row_len: 0 };
+    const EMPTY: Self = Self { one: std::ptr::null(), eng: std::ptr::null(), row: std::ptr::null(), row_len: 0 };
 }
 
 /// `IN_LOCAL_APPLY` の bit: 当てる間に Leaf の旧 slot が書き出しの目安を越えた (`LocalApply` を落とす時に書き出す)。
@@ -1775,21 +1779,19 @@ pub(crate) struct LocalApply<'a> {
 impl<'a> LocalApply<'a> {
     #[inline]
     fn new(eng: &'a Engine, wal: &'a enchudb_oplog::oplog::OpLog, intents: Intents<'a>) -> Self {
-        IN_LOCAL_APPLY.with(|d| {
-            let mut t = d.get();
-            if t.bits & LOCAL_APPLY_DEPTH == 0 {
-                (t.one, t.eng, t.row, t.row_len) = match &intents {
-                    Intents::None => (std::ptr::null(), std::ptr::null(), std::ptr::null(), 0),
-                    Intents::One(p) => (p.gate() as *const _, std::ptr::null(), std::ptr::null(), 0),
-                    Intents::Row(g) => {
-                        let row = &g.hids.as_slice()[..g.n];
-                        (std::ptr::null(), g.eng as *const Engine, row.as_ptr(), row.len())
-                    }
-                };
-            }
-            t.bits += 1;
-            d.set(t);
-        });
+        let bits = IN_LOCAL_APPLY.get();
+        if bits & LOCAL_APPLY_DEPTH == 0 {
+            let (one, eng, row, row_len) = match &intents {
+                Intents::None => (std::ptr::null(), std::ptr::null(), std::ptr::null(), 0),
+                Intents::One(p) => (p.gate() as *const _, std::ptr::null(), std::ptr::null(), 0),
+                Intents::Row(g) => {
+                    let row = &g.hids.as_slice()[..g.n];
+                    (std::ptr::null(), g.eng as *const Engine, row.as_ptr(), row.len())
+                }
+            };
+            LOCAL_APPLY_GATES.set(LocalApplyTls { one, eng, row, row_len });
+        }
+        IN_LOCAL_APPLY.set(bits + 1);
         Self { eng, mark: Some(wal.applying()), intents, counted: true }
     }
 
@@ -1803,14 +1805,11 @@ impl<'a> LocalApply<'a> {
     /// 呼ばない = 門を閉じて自分を待たない)。 自分の書き込みの `LocalApply` の中なら、 書き出しはいちばん外が落ちる時。
     #[inline]
     fn deferring_settles(eng: &'a Engine) -> Self {
-        IN_LOCAL_APPLY.with(|d| {
-            let mut t = d.get();
-            if t.bits & LOCAL_APPLY_DEPTH == 0 {
-                (t.one, t.eng, t.row, t.row_len) = (std::ptr::null(), std::ptr::null(), std::ptr::null(), 0);
-            }
-            t.bits += 1;
-            d.set(t);
-        });
+        let bits = IN_LOCAL_APPLY.get();
+        if bits & LOCAL_APPLY_DEPTH == 0 {
+            LOCAL_APPLY_GATES.set(LocalApplyTls::EMPTY);
+        }
+        IN_LOCAL_APPLY.set(bits + 1);
         Self { eng, mark: None, intents: Intents::None, counted: true }
     }
 
@@ -1839,18 +1838,15 @@ impl Drop for LocalApply<'_> {
         drop(std::mem::replace(&mut self.intents, Intents::None));
         if self.counted {
             // いちばん外の LocalApply なら Some(当てる間に立てた書き出しの bit)
-            let outer = IN_LOCAL_APPLY.with(|d| {
-                let mut t = d.get();
-                let n = t.bits - 1;
-                if n & LOCAL_APPLY_DEPTH == 0 {
-                    d.set(LocalApplyTls::EMPTY);
-                    Some(n)
-                } else {
-                    t.bits = n;
-                    d.set(t);
-                    None
-                }
-            });
+            // 門 ([`LOCAL_APPLY_GATES`]) は空にしない (深さ 0 の間は読まれない)
+            let n = IN_LOCAL_APPLY.get() - 1;
+            let outer = if n & LOCAL_APPLY_DEPTH == 0 {
+                IN_LOCAL_APPLY.set(0);
+                Some(n)
+            } else {
+                IN_LOCAL_APPLY.set(n);
+                None
+            };
             // 当てる間に回した辞書 / Leaf の書き出し (印を外した後なので、 msync が長くても checkpoint を止めない)。 #1016: 辞書は
             // 当てる間に語を返した時だけ見る (前は落とすたびに見た)
             if let Some(bits) = outer
@@ -1878,15 +1874,16 @@ struct GatesStepOut {
 impl GatesStepOut {
     /// この thread のいちばん外の `LocalApply` が入った門を出る。 入っていなければ None。
     fn step_out() -> Option<Self> {
-        let t = IN_LOCAL_APPLY.with(|d| d.get());
-        if t.bits & LOCAL_APPLY_DEPTH != 1 {
+        if IN_LOCAL_APPLY.get() & LOCAL_APPLY_DEPTH != 1 {
             return None;
         }
+        // 深さ 1 = いちばん外の `LocalApply` が作る時に書いた門
+        let t = LOCAL_APPLY_GATES.get();
         let gates: Vec<*const crate::write_gate::IntentGate> = if !t.one.is_null() {
             vec![t.one]
         } else if !t.eng.is_null() && !t.row.is_null() {
             // SAFETY: `eng` / `row` は今この thread で生きている行の削除の `LocalApply` が借りている engine と `RowHids` の中身 (その
-            // append の中から呼ぶ。 落とす時に `IN_LOCAL_APPLY` を空にする)。 読むのは門の住所だけ
+            // append の中から呼ぶ。 深さ 1 の間だけ読む = 今のいちばん外が作る時に書いた値)。 読むのは門の住所だけ
             let (eng, hids) = unsafe { (&*t.eng, std::slice::from_raw_parts(t.row, t.row_len)) };
             hids.iter().map(|&h| eng.himos[h as usize].intent_gate() as *const _).collect()
         } else {
@@ -26299,14 +26296,13 @@ impl Engine {
     fn settle_retired_words_after_apply(&self) {
         // 当てる間なら印を立てて、 落とす時に見る (#1016: 前は落とすたびに見た)
         let deferred = IN_LOCAL_APPLY.with(|d| {
-            let mut t = d.get();
-            let inside = t.bits & LOCAL_APPLY_DEPTH != 0;
-            if inside {
-                t.bits |= WORD_SETTLE_AFTER_APPLY;
-                d.set(t);
-            }
-            inside
-        });
+                let bits = d.get();
+                let inside = bits & LOCAL_APPLY_DEPTH != 0;
+                if inside {
+                    d.set(bits | WORD_SETTLE_AFTER_APPLY);
+                }
+                inside
+            });
         if !deferred {
             self.settle_retired_words();
         }
@@ -30962,11 +30958,10 @@ impl Engine {
             // 自分の書き込みを当てる間 (WAL の印を持ち、 紐の門の中) なら、 書き出しは `LocalApply` を落とす時に回す (msync は
             // 秒単位のことがあり、 その間 印が checkpoint を止める。 #873 の 2 回目のレビュー、 辞書の書き出しと同じ)
             let deferred = IN_LOCAL_APPLY.with(|d| {
-                let mut t = d.get();
-                let inside = t.bits & LOCAL_APPLY_DEPTH != 0;
+                let bits = d.get();
+                let inside = bits & LOCAL_APPLY_DEPTH != 0;
                 if inside {
-                    t.bits |= LEAF_SETTLE_AFTER_APPLY;
-                    d.set(t);
+                    d.set(bits | LEAF_SETTLE_AFTER_APPLY);
                 }
                 inside
             });
@@ -32816,7 +32811,9 @@ impl Engine {
             return Err(TieRejected::DeadRow);
         };
         let row = Some(row);
-        let applying = (!reserved).then(|| self.local_apply(hid));
+        // #1016 (0.39): WAL の無い engine は印も門も持たない (`LocalApply::off`) ので作らない (None の drop は分岐 1 つ。 off の drop は
+        // 呼び出しのままの drop glue で 30 命令ほど)
+        let applying = (!reserved && self.oplog.is_some()).then(|| self.local_apply(hid));
         let hlc = if reserved {
             enchudb_oplog::Hlc::ZERO
         } else {
@@ -33047,7 +33044,9 @@ impl Engine {
             return;
         };
         let row = Some(row);
-        let applying = (!reserved).then(|| self.local_apply(hid));
+        // #1016 (0.39): WAL の無い engine は印も門も持たない (`LocalApply::off`) ので作らない (None の drop は分岐 1 つ。 off の drop は
+        // 呼び出しのままの drop glue で 30 命令ほど)
+        let applying = (!reserved && self.oplog.is_some()).then(|| self.local_apply(hid));
         let hlc = if reserved {
             enchudb_oplog::Hlc::ZERO
         } else {
@@ -33105,7 +33104,8 @@ impl Engine {
 
     /// `tie_to` の himo_id 直指定版。 hot path 用 (string lookup を避ける)。
     pub fn tie_to_by_id(&self, eid: enchudb_oplog::EntityId, himo_id: u16, value: impl CellValue) {
-        let eid = self.forward_eid(eid); // #612: 畳んだ自分の行の eid は残す行へ
+        // #612: 畳んだ自分の行の eid は残す行へ。 #1016 (0.39): 転送は `try_tie_to_by_id` の `app_slot` がする (世代を照合してから別名を
+        // たどる、 `forward_eid` と同じ答え)。 前はここでも `forward_eid` を呼んでいた (呼び出し 1 回、 16 命令)
         let _ = self.try_tie_to_by_id(eid, himo_id, value);
     }
 
@@ -33151,7 +33151,9 @@ impl Engine {
             return Err(TieRejected::DeadRow);
         };
         let row = Some(row);
-        let applying = (!reserved).then(|| self.local_apply(hid));
+        // #1016 (0.39): WAL の無い engine は印も門も持たない (`LocalApply::off`) ので作らない (None の drop は分岐 1 つ。 off の drop は
+        // 呼び出しのままの drop glue で 30 命令ほど)
+        let applying = (!reserved && self.oplog.is_some()).then(|| self.local_apply(hid));
         let hlc = if reserved {
             enchudb_oplog::Hlc::ZERO
         } else {
