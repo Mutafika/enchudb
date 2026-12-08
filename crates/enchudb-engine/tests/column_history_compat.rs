@@ -238,7 +238,8 @@ fn snapshot_beside_a_writer() {
         let (eng, rows, stop) = (eng.clone(), rows.clone(), stop.clone());
         std::thread::spawn(move || {
             let mut i = 0u64;
-            while !stop.load(Ordering::Relaxed) {
+            // 書き込みの上限 (debug の build で写しが遅い時に disk を埋めない)
+            while !stop.load(Ordering::Relaxed) && i < 1_000_000 {
                 let e = rows[(i.wrapping_mul(2654435761) % rows.len() as u64) as usize];
                 eng.tie_to(e, V, (i % 13) as u32);
                 i += 1;

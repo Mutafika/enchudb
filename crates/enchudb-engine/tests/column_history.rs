@@ -20,6 +20,9 @@ const V: &str = "t.v";
 const W: &str = "t.w";
 /// 表の行の数 (小さくして場所を使い回させる)
 const ROWS: u32 = 8;
+/// 止めの印まで書き続ける書き手の書き込みの上限 (1 本あたり、 entry 32 MB)。 debug の build で並びの相手 (宣言・捨てる) が遅い時に、
+/// 書き手が disk を埋めない (CI で 3 本 × 1 億件を書いて runner の disk を使い切った)
+const WRITER_CAP: u32 = 1_000_000;
 const VALUES: u64 = 5;
 
 struct Scratch(PathBuf);
@@ -680,7 +683,10 @@ fn declare_while_writers_run() {
                 let (eng, rows, stop) = (eng.clone(), rows.clone(), stop.clone());
                 std::thread::spawn(move || {
                     let mut r = Rng(k * 7919 + round * 31 + 1);
-                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    for _ in 0..WRITER_CAP {
+                        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
                         let e = rows[r.below(rows.len() as u64) as usize];
                         eng.tie_to(e, V, r.below(VALUES) as u32);
                     }
@@ -725,7 +731,10 @@ fn declare_while_walless_writers_run() {
                 let (eng, rows, stop) = (eng.clone(), rows.clone(), stop.clone());
                 std::thread::spawn(move || {
                     let mut r = Rng(k * 7919 + round * 31 + 5);
-                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    for _ in 0..WRITER_CAP {
+                        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
                         let e = rows[r.below(rows.len() as u64) as usize];
                         eng.tie_to(e, V, r.below(VALUES) as u32);
                     }
@@ -765,7 +774,10 @@ fn reads_link_while_walless_writers_run() {
                 let (eng, rows, stop) = (eng.clone(), rows.clone(), stop.clone());
                 std::thread::spawn(move || {
                     let mut r = Rng(k * 7919 + round * 31 + 9);
-                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    for _ in 0..WRITER_CAP {
+                        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
                         let e = rows[r.below(rows.len() as u64) as usize];
                         eng.tie_to(e, V, r.below(VALUES) as u32);
                     }
@@ -1209,7 +1221,10 @@ fn drop_while_writers_and_readers_run() {
                 let (eng, rows, stop, writes) = (eng.clone(), rows.clone(), stop.clone(), writes.clone());
                 std::thread::spawn(move || {
                     let mut r = Rng(k * 7919 + round * 31 + 3);
-                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    for _ in 0..WRITER_CAP {
+                        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
                         let e = rows[r.below(rows.len() as u64) as usize];
                         eng.tie_to(e, V, r.below(VALUES) as u32);
                         writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
