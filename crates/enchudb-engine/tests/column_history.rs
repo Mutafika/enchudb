@@ -1166,8 +1166,26 @@ mod power_loss {
         (observed, checked)
     }
 
+    /// 像の試験は自分だけの子 process で回す。 記録 (`crashsim::start`) は process の全部の書き出しを inode ごとに控えるので、 並んで
+    /// 走る他の試験が消した file の inode を像の DB の新しい file が引き継ぐと、 他の試験の控えが像に写る (他の DB の行が値の行集合に出た)
+    fn alone(test: &str) -> bool {
+        if std::env::var("COLHIST_PL_CHILD").is_ok() {
+            return false;
+        }
+        let st = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture", "--test-threads", "1"])
+            .env("COLHIST_PL_CHILD", "1")
+            .status()
+            .unwrap();
+        assert!(st.success(), "子 process の {test} が落ちた ({st})");
+        true
+    }
+
     #[test]
     fn power_loss_images_without_sync_reconcile() {
+        if alone("power_loss::power_loss_images_without_sync_reconcile") {
+            return;
+        }
         let mut observed = 0;
         for versions in [false, true] {
             for seed in 1..=12u64 {
@@ -1181,6 +1199,9 @@ mod power_loss {
 
     #[test]
     fn power_loss_images_reconcile() {
+        if alone("power_loss::power_loss_images_reconcile") {
+            return;
+        }
         for versions in [false, true] {
             for phase in [Phase::BeforeGate, Phase::BeforeVersions, Phase::BeforeHistory] {
                 image_at(phase, Mode::Lost, versions, 5);

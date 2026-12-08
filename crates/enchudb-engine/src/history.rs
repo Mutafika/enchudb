@@ -326,6 +326,31 @@ impl Drop for Heads {
     }
 }
 
+/// file を消す。 電源断の模擬 (feature `crashsim`) では消す file の控えを捨てる (Linux は空いた inode の番号をすぐ次に作った file に
+/// 渡すので、 捨てないと次の file の page に古い控えが写る。 engine の `remove_sidecar` と同じ)。
+fn remove_released(p: &Path) -> io::Result<()> {
+    #[cfg(all(feature = "crashsim", unix))]
+    {
+        enchudb_oplog::crashsim::releasing(p, || std::fs::remove_file(p))
+    }
+    #[cfg(not(all(feature = "crashsim", unix)))]
+    {
+        std::fs::remove_file(p)
+    }
+}
+
+/// `from` を `to` に付け替える (`to` の前の file を手放す。 控えは [`remove_released`] と同じく捨てる)。
+fn rename_released(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(all(feature = "crashsim", unix))]
+    {
+        enchudb_oplog::crashsim::releasing(to, || std::fs::rename(from, to))
+    }
+    #[cfg(not(all(feature = "crashsim", unix)))]
+    {
+        std::fs::rename(from, to)
+    }
+}
+
 /// `f` の `off` から `buf` を埋める (unix の `read_exact_at`、 Windows の `seek_read` を繰り返す)。
 #[cfg(not(target_arch = "wasm32"))]
 fn read_at(f: &std::fs::File, buf: &mut [u8], off: u64) -> io::Result<()> {
@@ -1043,7 +1068,7 @@ impl Trimmed {
             f.sync_all()?;
         }
         before_rename();
-        std::fs::rename(&tmp, base_path(dir, hid))?;
+        rename_released(&tmp, &base_path(dir, hid))?;
         if let Ok(d) = std::fs::File::open(dir.join("hist")) {
             let _ = d.sync_all();
         }
@@ -1126,7 +1151,7 @@ impl HistCol {
         let horizon = u64::from_le_bytes(h[24..32].try_into().unwrap());
         let shift = u32::from_le_bytes(h[32..36].try_into().unwrap()).clamp(MIN_SECTION_SHIFT, 31);
         if !readonly {
-            let _ = std::fs::remove_file(base_tmp_path(dir, hid));
+            let _ = remove_released(&base_tmp_path(dir, hid));
         }
         let trim = Trimmed::load(&base_path(dir, hid), hid)?;
         let c = HistCol::new(dir, hid, meta, shift, heads, horizon, readonly);
@@ -1142,7 +1167,7 @@ impl HistCol {
             let p = section_path(dir, hid, k);
             if k < boundary_sec {
                 if !readonly {
-                    let _ = std::fs::remove_file(&p);
+                    let _ = remove_released(&p);
                 }
                 continue;
             }
@@ -1173,7 +1198,7 @@ impl HistCol {
             None => c.heads_stale.store(true, Ordering::Release),
         }
         if !readonly {
-            let _ = std::fs::remove_file(deck_tmp_path(dir, hid));
+            let _ = remove_released(&deck_tmp_path(dir, hid));
         }
         let a = std::time::Instant::now();
         c.load_decks();
@@ -1297,10 +1322,10 @@ impl HistCol {
     /// 列 `hid` の file を全部消す (宣言を外した時)。
     pub fn remove_files(dir: &Path, hid: u16) {
         for p in Self::paths(dir, hid) {
-            let _ = std::fs::remove_file(p);
+            let _ = remove_released(&p);
         }
         for k in section_files(dir, hid) {
-            let _ = std::fs::remove_file(section_path(dir, hid, k));
+            let _ = remove_released(&section_path(dir, hid, k));
         }
     }
 
@@ -2459,7 +2484,7 @@ impl HistCol {
             f.write_all(&b)?;
             f.sync_all()?;
         }
-        std::fs::rename(&tmp, deck_path(&self.dir, self.hid))?;
+        rename_released(&tmp, &deck_path(&self.dir, self.hid))?;
         if let Ok(d) = std::fs::File::open(self.dir.join("hist")) {
             let _ = d.sync_all();
         }
@@ -3218,7 +3243,7 @@ impl HistCol {
             drop(m);
             let path = section_path(&self.dir, self.hid, s);
             freed += allocated(&path);
-            let _ = std::fs::remove_file(&path);
+            let _ = remove_released(&path);
             #[cfg(feature = "crashsim")]
             self.test_abort_point(3);
         }

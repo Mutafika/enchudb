@@ -290,7 +290,7 @@
  {
   "name": "S11 開く時に境より前の区間の file を消さない",
   "file": "crates/enchudb-engine/src/history.rs",
-  "find": "            if k < boundary_sec {\n                if !readonly {\n                    let _ = std::fs::remove_file(&p);\n                }\n                continue;\n            }",
+  "find": "            if k < boundary_sec {\n                if !readonly {\n                    let _ = remove_released(&p);\n                }\n                continue;\n            }",
   "replace": "            if k < boundary_sec {\n                continue;\n            }"
  },
  {
