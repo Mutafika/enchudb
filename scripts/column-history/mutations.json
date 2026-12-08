@@ -516,7 +516,7 @@
   "replace": "                buf[H_VERSION..H_VERSION + 4].copy_from_slice(&{ let _ = below; FILE_VERSION }.to_le_bytes());"
  },
  {
-  "name": "S16 境より前の entry も区間の pointer を読む (捨てる側と競る)",
+  "name": "S20 境より前の entry も区間の pointer を読む (捨てる側と競る)",
   "file": "crates/enchudb-engine/src/history.rs",
   "find": "        if idx < self.boundary() {\n            return None;\n        }\n        let m = self.sec(idx >> self.shift)?;",
   "replace": "        let m = self.sec(idx >> self.shift)?;"
