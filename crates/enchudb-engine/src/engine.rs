@@ -29107,10 +29107,13 @@ impl Engine {
                 bits => match gens.reader_for(bits) {
                     Some(r) => {
                         let (slot, g) = r.split(local);
-                        // 世代 0 の eid は Relaxed (順は読んだ後の照合の前の fence / 列の cell の Acquire が付ける)、 世代 ≠ 0 の eid は
-                        // Acquire (上の doc)
-                        let cur = if g == 0 { r.current_relaxed(slot) } else { r.current(slot) };
-                        if cur != g {
+                        // 世代 ≠ 0 の eid は Acquire で読む前に照合する (上の doc)。 世代 0 の eid は読む前に照合しない (#1015 の 0.39、
+                        // 0.38 は印と 2 B を Relaxed で読んでいた): 世代 0 の場所は local = 場所 (S bit の中) なので `f` は自分の場所の
+                        // cell しか読まず、 照合の答えは読んだ後の照合と同じになる。 場所の世代は上がるだけ (戻すのは開く道の再生の
+                        // `Generations::restore` だけ) で、 同じ番地の後の load は前の load より古い値を読まない (読み合いの coherence) ので、
+                        // 読む前の照合が 0 でない世代を見る読みは、 読んだ後の照合も 0 でない世代を見て None になる。 印の無い page の
+                        // get 1 回で印の読み 1 回、 印のある page で印と 2 B の読みが減る。 loom `loom_read_app_generation` の `PreCheck`
+                        if g != 0 && r.current(slot) != g {
                             return None;
                         }
                         (slot, ReadAppPost::Gen(r, g))
@@ -30118,6 +30121,12 @@ impl Engine {
     #[doc(hidden)]
     pub fn slot_bits(&self) -> u32 {
         self.generations().bits()
+    }
+
+    /// 試験用 (#1015): 自分の行 `eid` の場所の page に 「世代 > 0 の場所がある」 印が立っているか (世代を持たない DB は false)。
+    #[doc(hidden)]
+    pub fn generation_page_marked(&self, eid: enchudb_oplog::EntityId) -> bool {
+        self.generations().may_have_generation(self.slot_unchecked(eid))
     }
 
     /// #731: 世代 0 の local (= 場所) の上限 2^S (まだ世代を持たない DB は、 持つ時に焼く `S`)。 これ以上の local は場所を

@@ -12,7 +12,8 @@
 //! 6. 次の住人の eid を **同期の無い渡し方** (Relaxed の store) で読み手に渡す
 //!
 //! 読み手の形 (code と同じ):
-//! - 読む前の照合: 場所の bit (Relaxed) → 世代 0 の eid は印と 2 B を Relaxed、 世代 ≠ 0 の eid は Acquire (`GenReader::current`)。
+//! - 読む前の照合: 場所の bit (Relaxed) → 世代 ≠ 0 の eid は印と 2 B を Acquire (`GenReader::current`)。 世代 0 の eid は読む前に
+//!   照合しない (#1015 の 0.39、 0.38 は印と 2 B を Relaxed で読んでいた = [`PreCheck::All`])。
 //!   場所の bit を 0 と読んだ世代 ≠ 0 の eid は、 世代込みの local を場所として読む = 列の数の外 (`value_at` が None)
 //! - 読む (`f`): get の道は cell を Acquire、 fence のある道 (`get_text_owned`) は Relaxed の後に fence(Acquire)
 //! - 読んだ後の照合 (全部 `f` と fence の後): 世代を持つ DB は印と 2 B を Relaxed で読み直す (`ReadAppPost::Gen`)。 世代を持たない DB
@@ -81,16 +82,32 @@ enum Post {
     BitsBeforeFence,
 }
 
+/// 読む前の照合をどの eid にするか。
+#[derive(Clone, Copy, PartialEq)]
+enum PreCheck {
+    /// code (0.39 の #1015): 世代 ≠ 0 の eid だけ (Acquire)。 世代 0 の eid は読んだ後の照合だけ: 世代は上がるだけ (戻すのは開く道の
+    /// 再生だけ) で、 同じ番地の後の load は前の load より古い値を読まない (読む前の照合が 0 でない世代を見る時は、 読んだ後の照合も見る)
+    NonZeroGen,
+    /// 0.38 の形: 世代 0 の eid も Relaxed で読む前に照合する
+    All,
+    /// 対照: 世代 ≠ 0 の eid も読む前に照合しない
+    Never,
+}
+
 #[derive(Clone, Copy)]
 struct Reader {
     /// 世代 ≠ 0 の eid の読む前の照合の順 (code: Acquire。 対照: Relaxed)
     pre: Ordering,
+    /// 読む前の照合をする eid (#1015 の 0.39: code は世代 ≠ 0 の eid だけ。 世代 0 の eid は読んだ後の照合だけで決める)
+    pre_check: PreCheck,
     how: Read,
     post: Post,
 }
 
-const CODE: Reader = Reader { pre: Ordering::Acquire, how: Read::Acquired, post: Post::Full };
-const CODE_FENCED: Reader = Reader { pre: Ordering::Acquire, how: Read::Fenced, post: Post::Full };
+const CODE: Reader = Reader { pre: Ordering::Acquire, pre_check: PreCheck::NonZeroGen, how: Read::Acquired, post: Post::Full };
+const CODE_FENCED: Reader = Reader { pre: Ordering::Acquire, pre_check: PreCheck::NonZeroGen, how: Read::Fenced, post: Post::Full };
+/// 0.38 の形 (世代 0 の eid も読む前に Relaxed で照合する)。 code と同じ性質を持つ (比べのために残す)
+const OLD_FORM: Reader = Reader { pre_check: PreCheck::All, ..CODE };
 
 /// 始めの形: 場所の bit・page の印・場所の世代 (前の住人の eid の世代)。
 #[derive(Clone, Copy)]
@@ -130,9 +147,16 @@ impl Slot {
     fn read(&self, g: u16, rd: Reader) -> Option<u32> {
         let gen_path = self.bits.load(Ordering::Relaxed) != 0;
         if gen_path {
-            let cur = if g == 0 { self.current(Ordering::Relaxed) } else { self.current(rd.pre) };
-            if cur != g {
-                return None;
+            let check = match rd.pre_check {
+                PreCheck::NonZeroGen => g != 0,
+                PreCheck::All => true,
+                PreCheck::Never => false,
+            };
+            if check {
+                let cur = if g == 0 { self.current(Ordering::Relaxed) } else { self.current(rd.pre) };
+                if cur != g {
+                    return None;
+                }
             }
         } else if g != 0 {
             // 世代込みの local を場所として読む = 列の数の外
@@ -282,6 +306,24 @@ fn fenced_path_never_returns_the_previous_residents_value_to_a_new_eid() {
     new_eid(FRESH, CODE_FENCED);
     new_eid(MARKED, CODE_FENCED);
     new_eid(V14, CODE_FENCED);
+}
+
+/// 0.38 の形 (世代 0 の eid も読む前に照合する) も同じ性質 (code との比べ)。
+#[test]
+fn the_038_form_with_a_check_before_every_read_holds_too() {
+    old_eid(FRESH, OLD_FORM);
+    old_eid(MARKED, OLD_FORM);
+    old_eid(V14, OLD_FORM);
+    new_eid(FRESH, OLD_FORM);
+    new_eid(MARKED, OLD_FORM);
+}
+
+/// 対照 (#1015 の 0.39): 世代 ≠ 0 の eid の読む前の照合まで外すと、 新しい eid の読みが前の住人の値を返す (読んだ後の照合は新しい
+/// 世代を Relaxed で見て通る)。 code が外すのは世代 0 の eid の読む前の照合だけ。
+#[test]
+#[should_panic(expected = "前の住人の値")]
+fn without_the_check_before_the_read_a_new_eid_returns_the_previous_residents_value() {
+    new_eid(FRESH, Reader { pre_check: PreCheck::Never, ..CODE });
 }
 
 #[test]
