@@ -39,6 +39,7 @@
 //! `create_growable_*` を使う。
 
 pub(crate) mod append_vec;
+pub(crate) mod paged;
 pub(crate) mod append_bucket;
 pub(crate) mod lockfree_cylinder;
 pub(crate) mod order_index;

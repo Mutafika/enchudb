@@ -32,15 +32,15 @@
 //!          差で比べる)
 //! ```
 //!
-//! header (4 KiB、 `PRV4`): 0..4 magic、 4..8 行の番号の場所の bit、 8..16 書き出した周期 (u64)、 16..24 log の区画が一杯だった
-//! 周期の最大 (u64)。 周期は u64 (review946c [F]: u32 は受けた batch ごとに書き出すホストで数か月〜年であふれ、 黙って記録を
+//! header (4 KiB、 `PRV5`): 0..4 magic、 4..8 行の番号の場所の bit、 8..16 書き出した周期 (u64)、 16..24 log の区画が一杯だった
+//! 周期の最大 (u64)、 24..28 page の目次が覆う場所の数 (DB の予約)、 28..32 足した page の数。 周期は u64 (review946c [F]: u32 は受けた batch ごとに書き出すホストで数か月〜年であふれ、 黙って記録を
 //! 戻さなくなった。 前の形 `PRV3` は件の形が同じなので、 書ける open が header を写して続ける (review946d [N3]。 `PRV1` / `PRV2` は
-//! 0 から始める))。
+//! 0 から始める))。 `PRV4` (#1075 の前) は header の 0..24 が同じで、 場所ごとの配列を場所の並びのまま持った (下)。
 //!
 //! check は語ごとに別の奇数を掛けて足す (掛け算が互いに独立 = 依存の鎖にならない。 前の 「語ごとに混ぜる」 は 11 段の鎖で、 使い回し
 //! 1 回の値段の 1/4 ほどだった)。
 //!
-//! 置き場は 2 つ (file の中の並び: header 4 KiB → log の区画 A / B (各 1 MiB) → 場所ごとの配列):
+//! 置き場は 2 つ (file の中の並び: header 4 KiB → log の区画 A / B (各 1 MiB) → page の目次 → 記録の page):
 //!
 //! - **log** (開く時に戻す元): 使い回しのたびに今の周期の区画に 1 件積む。 周期は sidecar の書き出しごとに進む
 //!   ([`PrevSlots::begin_persist`]: 門を閉じて中の使い回しを待ってから進める = 周期 e の記録の memory の効果は、 e + 1 に進めた後に
@@ -52,6 +52,14 @@
 //!   区画は周期の偶奇で交互に使い、 前の周期の区画を頭から使い直すのは、 その周期が書き出し済みの時だけ。 開く時になめるのは 2 つの
 //!   区画の commit 済みの所 (場所の数によらない、 review946 [4]。 全部 0 の件 = 並んだ書き手の穴は飛ばす、 review946c [B])
 //! - **場所ごとの配列** (引く元): 場所の最後の使い回しの記録 (bridge の宛名、 #924 の Ref、 再生の守り、 開く時の写像の見分け)。
+//!   #1075: 128 場所 (4 KiB) ずつの page に分け、 使い回した場所の page だけを持つ。 引くのは 2 段: log の後ろの目次の目次
+//!   (1 語 = 131072 場所の目次の page の番号) → 目次の page (1 語 = 128 場所の記録の page の番号) → 記録の page。 番号は 1 から、
+//!   0 = page なし = 記録なし。 目次の page と記録の page は足した順に file の後ろへ詰める (初めて書く時に 0 で埋めて足し、
+//!   header の page の数を進めてから指す語を置く)。 目次を 1 段にすると、 予約 (既定 2^28 場所) の 1/32 = 8 MiB の目次が log と
+//!   page の間の穴になる (APFS は書いた所に隣り合う 16 MiB 未満の穴を実体化する)。 前 (`PRV4`) は場所の並びの配列を使い回した場所の最大まで伸ばし、 後ろの
+//!   表で 1 行使い回すと見かけ数百 MiB、 表の中に散った使い回しは APFS が穴を実体化して表ごとに約 32 MB になった。 書き出しは
+//!   印のある page だけ (`SegmentMap::track_dirty_pages`)、 段に分けて 記録の page の中身と header → 目次の page → 目次の目次
+//!   (目次だけ届いて page の無い像を作らない。 page だけ届いて目次の無い像は記録なしと読み、 同じ位置に次の page を 0 で埋めて足す)
 //!   区画が一杯の周期 (1 周期 (consumer の 100 ms) に 21845 回より多く使い回した / 書き出しが続けて失敗した間など) は配列にだけ書き、
 //!   header に 「一杯だった周期」 を置く (開く時はその周期が書き出し済みでなければ配列もなめる。 なめるのは場所ごとに語 0 と周期の
 //!   2 語、 書き出した周期の記録は残りを読まない)
@@ -71,7 +79,9 @@
 //!   居れば) `prev.seg` をもう一度書き出してから tomb.seg を書き出す (#656 の 「中身 → 列」 と同じ並べ方)。 0 にした tomb.seg が
 //!   届いた像には記録も届いている。 生きている印より先なのはこの書き出しの前の使い回しだけで、 `prev.seg` の書き出しの後・entities /
 //!   gen.seg の書き出しの前の使い回しは、 生きている印だけが届いて記録が無い像がある (review946 [3]、 残す)
-//! - commit は書いた所まで歩幅で伸ばす (file は疎、 gen.seg と同じ)
+//! - commit は書いた所まで伸ばす (先回りは 64 KiB まで。 #1075: 倍々の歩幅は page を詰めて足す file の後ろに穴を作る)
+//! - 前の形 (`PRV4` / `PRV3`) は、 書ける open が `prev.seg` を開く前に横の file へ写して rename で置き換える ([`upgrade_file`])。
+//!   上げられなかった open と readonly の open は前の形のまま使う
 //! - 記録は sync する DB (`sync_tables_on`) の使い回しで、 移した削除がある時だけ書く。 `prev.seg` を作るのも sync する v15 の DB
 //!   だけ (review946c [I])。 世代を持たない DB (v14 以下 / packed / wasm / 予約の表) は作らない・書かない
 //! - 0 から始める時 (header の合わない `prev.seg`) は、 0 に戻した中身を書き出してから header を書く (前の形の件を新しい header の
@@ -84,14 +94,22 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// `prev.seg` の先頭の header の長さ。
 pub(crate) const PREV_HEADER: usize = 4096;
-/// `PRV4`: 周期を u64 に (review946c [F]。 この PR の前の commit の `PRV1` / `PRV2` は開く時に 0 から始め、 `PRV3` は header を写す)
-const MAGIC: [u8; 4] = *b"PRV4";
+/// `PRV5`: 場所ごとの配列を、 使い回した場所の page だけ持つ形に (#1075)。 `PRV4` / `PRV3` は書ける open が file ごと写して上げる
+/// ([`upgrade_file`])。 上げられなかった / readonly の open は `PRV4` を前の形のまま使う
+const MAGIC: [u8; 4] = *b"PRV5";
+/// 前の形 `PRV4` (場所ごとの配列を場所の並びで持つ、 32 B × 使い回した場所の最大)。 header の 0..24 は `PRV5` と同じ
+const MAGIC_PRV4: [u8; 4] = *b"PRV4";
 /// header: 行の番号 (世代 | 場所) の場所の bit (配列の記録は世代だけを持つ)
 const H_BITS: usize = 4;
 /// header: 書き出した周期 (u64。 この周期までの記録の効果は sidecar にある)
 const H_PERSISTED: usize = 8;
 /// header: log の区画が一杯で配列にだけ書いた周期の最大 (u64)
 const H_OVERFLOW: usize = 16;
+/// header (`PRV5`): page の目次が覆う場所の数 (DB の予約、 目次の目次の長さと page の始まりを決める)
+const H_SLOTS: usize = 24;
+/// header (`PRV5`): 足した page の数 (記録の page と目次の page。 次に足す page の位置。 目次の語より先に disk へ届く = page の中身と
+/// 同じ段で書き出す)
+const H_PAGES: usize = 28;
 /// 前の形 `PRV3` (周期 u32。 件の形は `PRV4` と同じ = 開く時に header を写す、 review946d [N3]): 4 = 書き出した周期、 8 = 一杯だった
 /// 周期、 12 = 場所の bit
 const MAGIC_PRV3: [u8; 4] = *b"PRV3";
@@ -110,25 +128,69 @@ const SLOT_CHECK: u32 = (1 << 22) - 1;
 const LOG_HALF: usize = 1 << 20;
 /// 1 区画の件数。
 const LOG_ENTRIES: u32 = (LOG_HALF / ENTRY) as u32;
-/// 場所ごとの配列の始まり。
+/// log の後ろ (`PRV5` は page の目次の始まり、 `PRV4` は場所ごとの配列の始まり)。
 const ARRAY_OFF: usize = PREV_HEADER + 2 * LOG_HALF;
+/// `PRV5` の目次の目次の始まり (1 語 = 目次の page の番号、 1 から。 0 = 目次の page なし)。 目次の page の 1 語 = 記録の page
+/// の番号 (1 から、 0 = page なし)。 page の番号は記録の page と目次の page で 1 つの並び (足した順)。
+const TOP_OFF: usize = ARRAY_OFF;
+/// `PRV5` の page (記録の page と目次の page) の長さ。
+const PAGE: usize = 4096;
+/// 記録の page 1 つの場所の数。
+const PAGE_SLOTS: u32 = (PAGE / SLOT_ENTRY) as u32;
+/// 目次の page 1 つの語の数 (記録の page の数)。
+const LEAF_WORDS: u32 = (PAGE / 4) as u32;
+/// 目次の page 1 つが覆う場所の数。
+const LEAF_SLOTS: u32 = PAGE_SLOTS * LEAF_WORDS;
+/// commit を伸ばす時の先回りの上限 (log と page。 歩幅で倍々に伸ばすと、 page を詰めて足す file の後ろに数 MB の穴を作る)。
+const GROW_AHEAD: usize = 64 * 1024;
+/// 書き出しの段 (`SegmentMap::mark_dirty_level`): 記録の page の中身と header → 目次の page → 目次の目次。
+const LEVEL_LEAF: usize = 1;
+const LEVEL_TOP: usize = 2;
 
 const KIND_OWN: u32 = 1;
 const KIND_TRANSLATED: u32 = 2;
 
-/// `prev.seg` の大きさ (header + log の 2 区画 + 32 B / 場所)。
-pub(crate) fn segment_len(entities: u32) -> usize {
-    ARRAY_OFF + SLOT_ENTRY * entities as usize
+/// 場所 `slots` 個を覆う page の数 (記録の page と目次の page)。
+fn max_pages(slots: u32) -> usize {
+    slots.div_ceil(PAGE_SLOTS) as usize + slots.div_ceil(LEAF_SLOTS) as usize
 }
 
+/// 目次の目次の長さ (page の境まで。 予約 2^28 場所で 8 KiB、 u32 の全部で 128 KiB)。
+fn top_len(slots: u32) -> usize {
+    (slots.div_ceil(LEAF_SLOTS) as usize * 4).div_ceil(PAGE) * PAGE
+}
+
+/// page の始まり (目次の目次の後ろ)。
+fn data_off(slots: u32) -> usize {
+    TOP_OFF + top_len(slots)
+}
+
+/// `prev.seg` の大きさの上限 (予約): header + log の 2 区画 + 目次の目次 + 全部の page (= 32 B / 場所 + 目次)。 file は使った page
+/// の分だけ伸びる。 前の形 (`PRV4`、 header + log + 32 B × 場所) もこの中に収まる。
+pub(crate) fn segment_len(entities: u32) -> usize {
+    data_off(entities) + max_pages(entities) * PAGE
+}
+
+/// `PRV4` の場所 `slot` の件の位置。
 #[inline]
-fn record_off(slot: u32) -> usize {
+fn legacy_off(slot: u32) -> usize {
     ARRAY_OFF + SLOT_ENTRY * slot as usize
 }
 
 #[inline]
 fn log_off(half: u32, i: u32) -> usize {
     PREV_HEADER + half as usize * LOG_HALF + ENTRY * i as usize
+}
+
+/// commit を `end` まで (先回りは [`GROW_AHEAD`] まで、 region の外へは伸ばさない)。 commit 済みなら atomic の load だけ。
+fn commit_to(r: &Region, end: usize) -> std::io::Result<()> {
+    if r.is_committed(end) {
+        return Ok(());
+    }
+    if end > r.len() {
+        return Err(std::io::Error::new(std::io::ErrorKind::OutOfMemory, "prev.seg: past the reservation"));
+    }
+    r.ensure_committed_window((end + GROW_AHEAD).min(r.len()).max(end), end.saturating_sub(SLOT_ENTRY.max(ENTRY)))
 }
 
 /// (場所, 記録) の並び。
@@ -287,6 +349,189 @@ fn decode(w: &[u32; WORDS]) -> Option<(u32, u64, PrevRecord)> {
     Some((w[7], u64::from(w[8]) | (u64::from(w[10]) << 32), PrevRecord { kind, gone: w[0], peer: w[1], number: w[2], tomb }))
 }
 
+// [`upgrade_file`] の途中で止める所 (test 用。 `Some(n)`: n 番目の段の前で Err を返す。 1 = 写しを rename する前、 2 = rename の後・
+// directory の fsync の前)。
+#[cfg(test)]
+thread_local! {
+    pub(crate) static UPGRADE_STOP: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn upgrade_stop(at: u8) -> std::io::Result<()> {
+    if UPGRADE_STOP.with(|s| s.get()) == Some(at) {
+        return Err(std::io::Error::other(format!("test: prev.seg upgrade stops before step {at}")));
+    }
+    Ok(())
+}
+
+/// 前の形 (`PRV4` / `PRV3`) の `prev.seg` を `PRV5` に上げる (書ける open が `prev.seg` を開く前に、 #1075)。 上げたら Ok(true)。
+/// 前の形でない / 場所の bit が合わない (開く時に 0 から始める) / unix でない時は Ok(false)。
+///
+/// 写しを横の file (`prev.seg.up`) に作って fsync し、 `before_replace` (manifest から `prev.seg` の長さを外す: 写しは前の file より
+/// 短い。 manifest は segment の長さの下限で、 短い file を 「途中で切れた写し」 と見て DB を開かない) の後に rename で置き換えて
+/// directory を fsync する。 どこで落ちても `prev.seg` は前の形か上げた形のどちらか (横の file は次に開く時に消す)。 写すのは
+/// header の周期 (書き出した周期・一杯だった周期)、 log の 2 区画 (そのまま)、 配列の読める件 (場所の page に、 場所の順に詰める。
+/// 目次の page は要る所で足す)。
+/// 配列の読めない件 (書きかけ / check の合わない件) は写さない (前の形でも記録なしと読んだ)。
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn upgrade_file(
+    path: &std::path::Path,
+    bits: u32,
+    slots: u32,
+    before_replace: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        upgrade_file_unix(path, bits, slots, before_replace)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, bits, slots, before_replace);
+        Ok(false)
+    }
+}
+
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+fn upgrade_file_unix(
+    path: &std::path::Path,
+    bits: u32,
+    slots: u32,
+    before_replace: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<bool> {
+    use std::os::unix::fs::FileExt;
+    let up = path.with_extension("seg.up");
+    match std::fs::remove_file(&up) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let old = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let len = old.metadata()?.len() as usize;
+    if len < PREV_HEADER {
+        return Ok(false);
+    }
+    let mut header = vec![0u8; PREV_HEADER];
+    old.read_exact_at(&mut header, 0)?;
+    let u32_at = |off: usize| u32::from_le_bytes(header[off..off + 4].try_into().unwrap());
+    let u64_at = |off: usize| u64::from_le_bytes(header[off..off + 8].try_into().unwrap());
+    let (persisted, overflow) = match &header[..4] {
+        m if m == MAGIC_PRV4 && u32_at(H_BITS) == bits => (u64_at(H_PERSISTED), u64_at(H_OVERFLOW)),
+        m if m == MAGIC_PRV3 && u32_at(PRV3_BITS) == bits => (u64::from(u32_at(PRV3_PERSISTED)), u64::from(u32_at(PRV3_OVERFLOW))),
+        _ => return Ok(false),
+    };
+    // log の 2 区画 (file の長さまで、 残りは 0)
+    let mut log = vec![0u8; ARRAY_OFF - PREV_HEADER];
+    let log_len = len.min(ARRAY_OFF).saturating_sub(PREV_HEADER);
+    old.read_exact_at(&mut log[..log_len], PREV_HEADER as u64)?;
+    // 配列の読める件 (場所, 32 B)。 穴 (書いていない所) は飛ばして読む
+    let mut kept: Vec<(u32, [u8; SLOT_ENTRY])> = Vec::new();
+    let end = len.min(legacy_off(slots));
+    let mut chunk = vec![0u8; 1 << 20];
+    let mut at = ARRAY_OFF;
+    while at < end {
+        let data = next_data(&old, at, end);
+        if data >= end {
+            break;
+        }
+        // 件の境に揃える
+        let from = ARRAY_OFF + (data - ARRAY_OFF) / SLOT_ENTRY * SLOT_ENTRY;
+        let n = chunk.len().min(end - from);
+        old.read_exact_at(&mut chunk[..n], from as u64)?;
+        for (i, e) in chunk[..n].chunks_exact(SLOT_ENTRY).enumerate() {
+            let slot = ((from - ARRAY_OFF) / SLOT_ENTRY + i) as u32;
+            let mut w = [0u32; SLOT_WORDS];
+            for (k, x) in w.iter_mut().enumerate() {
+                *x = u32::from_le_bytes(e[4 * k..4 * k + 4].try_into().unwrap());
+            }
+            if w[0] & SLOT_CHECK != 0 && decode_slot(slot, bits, &w).is_some() {
+                kept.push((slot, e.try_into().unwrap()));
+            }
+        }
+        at = from + n;
+    }
+    drop(old);
+    // 上げた形: header → log → 目次の目次 → page (目次の page と記録の page を、 場所の順に要る所で足す)
+    let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&up)?;
+    let mut top: Vec<(usize, u32)> = Vec::new();
+    let mut pages: Vec<u8> = Vec::new();
+    let (mut leaf_at, mut data) = (0usize, None::<u32>);
+    for (slot, e) in &kept {
+        let t = (slot / LEAF_SLOTS) as usize;
+        if top.last().is_none_or(|&(q, _)| q != t) {
+            pages.resize(pages.len() + PAGE, 0);
+            top.push((t, (pages.len() / PAGE) as u32));
+            leaf_at = pages.len() - PAGE;
+        }
+        let p = slot / PAGE_SLOTS;
+        if data != Some(p) {
+            pages.resize(pages.len() + PAGE, 0);
+            let n = (pages.len() / PAGE) as u32;
+            let w = leaf_at + 4 * (p % LEAF_WORDS) as usize;
+            pages[w..w + 4].copy_from_slice(&n.to_le_bytes());
+            data = Some(p);
+        }
+        let at = pages.len() - PAGE + SLOT_ENTRY * (slot % PAGE_SLOTS) as usize;
+        pages[at..at + SLOT_ENTRY].copy_from_slice(e);
+    }
+    let mut h = vec![0u8; PREV_HEADER];
+    h[..4].copy_from_slice(&MAGIC);
+    h[H_BITS..H_BITS + 4].copy_from_slice(&bits.to_le_bytes());
+    h[H_PERSISTED..H_PERSISTED + 8].copy_from_slice(&persisted.to_le_bytes());
+    h[H_OVERFLOW..H_OVERFLOW + 8].copy_from_slice(&overflow.to_le_bytes());
+    h[H_SLOTS..H_SLOTS + 4].copy_from_slice(&slots.to_le_bytes());
+    h[H_PAGES..H_PAGES + 4].copy_from_slice(&((pages.len() / PAGE) as u32).to_le_bytes());
+    file.write_all_at(&h, 0)?;
+    // log は書いてある 4 KiB だけ (書いていない所は穴のまま)
+    for (i, block) in log.chunks(PAGE).enumerate() {
+        if block.iter().any(|&b| b != 0) {
+            file.write_all_at(block, (PREV_HEADER + i * PAGE) as u64)?;
+        }
+    }
+    for &(t, n) in &top {
+        file.write_all_at(&n.to_le_bytes(), (TOP_OFF + 4 * t) as u64)?;
+    }
+    if !pages.is_empty() {
+        file.write_all_at(&pages, data_off(slots) as u64)?;
+    }
+    enchudb_oplog::io_point("prev.upgrade_sync")?;
+    file.sync_all()?;
+    // 電源断の模擬: 上げた file は write で書いたので、 書き出した中身をここで控える (mmap の msync の控えはこの後に重なる)
+    #[cfg(feature = "crashsim")]
+    enchudb_oplog::crashsim::file_synced(&up);
+    drop(file);
+    #[cfg(test)]
+    upgrade_stop(1)?;
+    before_replace()?;
+    enchudb_oplog::io_point("prev.upgrade_rename")?;
+    // 電源断の模擬: 置き換えで手放す前の形の file の控えを捨てる (inode の番号は次に作った file に渡る)
+    #[cfg(feature = "crashsim")]
+    enchudb_oplog::crashsim::releasing(path, || std::fs::rename(&up, path))?;
+    #[cfg(not(feature = "crashsim"))]
+    std::fs::rename(&up, path)?;
+    #[cfg(test)]
+    upgrade_stop(2)?;
+    if let Some(d) = path.parent() {
+        crate::db_files::sync_dir_plain(d, "prev.upgrade_dir_sync")?;
+    }
+    Ok(true)
+}
+
+/// `at` 以降で最初に中身のある位置 (`end` まで。 穴を飛ばす。 分からなければ `at`)。
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+fn next_data(f: &std::fs::File, at: usize, end: usize) -> usize {
+    use std::os::fd::AsRawFd;
+    // SAFETY: 開いている file の fd を渡すだけ (位置を動かすが、 この file は read_at でしか読まない)
+    let r = unsafe { libc::lseek(f.as_raw_fd(), at as libc::off_t, libc::SEEK_DATA) };
+    if r < 0 {
+        // ENXIO = 後ろに中身が無い
+        return if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENXIO) { end } else { at };
+    }
+    (r as usize).max(at)
+}
+
 /// `prev.seg` (世代を持たない DB / 開けなかった DB は off = 書かない・読むと None)。 [`crate::generation::Generations`] が持つ
 /// (Engine に欄を足すと書き手の欄と同じ cache line に並びうる、 generation.rs の `Engine::generations` の doc)。
 pub(crate) struct PrevSlots {
@@ -300,6 +545,12 @@ pub(crate) struct PrevSlots {
     epoch: AtomicU64,
     /// 行の番号 (世代 | 場所) の場所の bit (header と同じ。 配列の記録は世代だけを持つ)
     bits: AtomicU32,
+    /// page の目次が覆う場所の数 (header と同じ、 `PRV5`)
+    slots: AtomicU32,
+    /// 前の形 `PRV4` のまま使う (上げられなかった / readonly の open。 場所ごとの配列は場所の並び)
+    legacy: std::sync::atomic::AtomicBool,
+    /// page を足す書き手を 1 本にする (足すのは page を初めて使う時だけ)
+    grow: std::sync::Mutex<()>,
     /// 今の周期の区画に次に積む場所
     head: AtomicU32,
     /// 区画ごとの記録の周期の最大
@@ -341,6 +592,9 @@ impl PrevSlots {
             epoch_gate: crate::publish_gate::PublishGate::new(),
             epoch: AtomicU64::new(1),
             bits: AtomicU32::new(0),
+            slots: AtomicU32::new(0),
+            legacy: std::sync::atomic::AtomicBool::new(false),
+            grow: std::sync::Mutex::new(()),
             head: AtomicU32::new(0),
             half_max: [AtomicU64::new(0), AtomicU64::new(0)],
             persisted: AtomicU64::new(0),
@@ -533,25 +787,29 @@ impl PrevSlots {
         self.log_full.load(Ordering::Relaxed)
     }
 
-    /// 開いた v15 の DB の `prev.seg` (行の番号の場所の bit は `bits`)。 header が合わない (作った直後に落ちた / 前の binary の残り /
-    /// 前の形 `PRV1` / `PRV2` / 場所の bit が違う) 時は、 `writable` なら中身を 0 に戻して使う (記録なし、 [`Self::prepare`])、 readonly
-    /// なら使わない。 前の形 `PRV3` (場所の bit が合う) は、 `writable` なら header を写して記録ごと使う (review946d [N3])。 使えない
-    /// 時は None、 header を書き換えた (0 に戻した / 写した) 時は Some(true) (呼び手は header の page を書き出す)。 `flush` は
-    /// `prev.seg` の範囲 (off, len) を書き出す。
+    /// 開いた v15 の DB の `prev.seg` (行の番号の場所の bit は `bits`、 DB の予約は `slots` 場所)。 header が合わない (作った直後に
+    /// 落ちた / 前の binary の残り / 前の形 `PRV1` / `PRV2` / 場所の bit か予約が違う) 時は、 `writable` なら中身を 0 に戻して使う
+    /// (記録なし、 [`Self::prepare`])、 readonly なら使わない。 前の形 `PRV4` (場所の bit が合う) は前の形のまま使う (書ける open は
+    /// 先に [`upgrade_file`] で `PRV5` に上げる。 ここに来るのは上げられなかった時と readonly)。 `PRV3` は、 `writable` なら header を
+    /// `PRV4` の形に写して使う (review946d [N3])。 使えない時は None、 header を書き換えた (0 に戻した / 写した) 時は Some(true)
+    /// (呼び手は header の page を書き出す)。 `flush` は `prev.seg` の範囲 (off, len) を書き出す。
     pub(crate) fn attach(
         &self,
         region: Region,
         writable: bool,
         bits: u32,
+        slots: u32,
         flush: impl Fn(usize, usize) -> std::io::Result<()>,
     ) -> Option<bool> {
         let committed = region.committed_len() >= PREV_HEADER;
         let magic = if committed { region.read_atomic(0, 4) } else { Vec::new() };
-        let ok = magic == MAGIC && region.as_atomic_u32(H_BITS).load(Ordering::Relaxed) == bits;
-        if ok {
-            let _ = self.region.set(region);
-            self.bits.store(bits, Ordering::Relaxed);
-            self.load_state();
+        let bits_ok = committed && region.as_atomic_u32(H_BITS).load(Ordering::Relaxed) == bits;
+        if magic == MAGIC && bits_ok && region.as_atomic_u32(H_SLOTS).load(Ordering::Relaxed) == slots {
+            self.use_region(region, bits, slots, false);
+            return Some(false);
+        }
+        if magic == MAGIC_PRV4 && bits_ok {
+            self.use_region(region, bits, slots, true);
             return Some(false);
         }
         if !writable {
@@ -562,31 +820,52 @@ impl PrevSlots {
         // 全部落とした)
         if magic == MAGIC_PRV3 && region.as_atomic_u32(PRV3_BITS).load(Ordering::Relaxed) == bits {
             Self::upgrade_prv3_header(&region, bits);
-            let _ = self.region.set(region);
-            self.bits.store(bits, Ordering::Relaxed);
-            self.load_state();
+            self.use_region(region, bits, slots, true);
             return Some(true);
         }
         // review946c [I]: 前の中身 (前の形の header / 場所の bit の違う header) を捨てる時は言う
         if committed && region.as_atomic_u32(0).load(Ordering::Relaxed) != 0 {
             // 場所の bit の位置は形ごと (`PRV1` / `PRV2` は持たない)
             let their_bits = match magic.as_slice() {
-                m if m == MAGIC => Some(H_BITS),
+                m if m == MAGIC || m == MAGIC_PRV4 => Some(H_BITS),
                 m if m == MAGIC_PRV3 => Some(PRV3_BITS),
                 _ => None,
             }
             .map_or_else(String::new, |off| format!(", slot bits {}", region.as_atomic_u32(off).load(Ordering::Relaxed)));
+            let their_slots = if magic == MAGIC {
+                format!(", {} slots", region.as_atomic_u32(H_SLOTS).load(Ordering::Relaxed))
+            } else {
+                String::new()
+            };
             eprintln!(
-                "warning: prev.seg ({}{their_bits}) does not match this binary ({}, slot bits {bits}); starting it over \
-                 (reuse records of an unclean shutdown before this open are dropped)",
+                "warning: prev.seg ({}{their_bits}{their_slots}) does not match this binary ({}, slot bits {bits}, {slots} slots); \
+                 starting it over (reuse records of an unclean shutdown before this open are dropped)",
                 String::from_utf8_lossy(&magic),
                 String::from_utf8_lossy(&MAGIC),
             );
         }
-        self.prepare(region, bits, flush).is_ok().then_some(true)
+        self.prepare(region, bits, slots, flush).is_ok().then_some(true)
     }
 
-    /// review946d [N3]: `PRV3` の header (4 = 書き出した周期 u32、 8 = 一杯だった周期 u32、 12 = 場所の bit) を `PRV4` の形に写す。
+    /// 開いた (header の合う) region を使う: `PRV5` は印を page ごとに持たせ (目次は中身の後に書き出す)、 周期を決める。
+    fn use_region(&self, region: Region, bits: u32, slots: u32, legacy: bool) {
+        if !legacy {
+            region.track_dirty_pages();
+        }
+        let _ = self.region.set(region);
+        self.bits.store(bits, Ordering::Relaxed);
+        self.slots.store(slots, Ordering::Relaxed);
+        self.legacy.store(legacy, Ordering::Relaxed);
+        self.load_state();
+    }
+
+    /// 前の形 `PRV4` のまま使っているか (観測・試験用)。
+    pub(crate) fn is_legacy(&self) -> bool {
+        self.legacy.load(Ordering::Relaxed)
+    }
+
+    /// review946d [N3]: `PRV3` の header (4 = 書き出した周期 u32、 8 = 一杯だった周期 u32、 12 = 場所の bit) を `PRV4` の形に写す
+    /// ([`upgrade_file`] で `PRV5` に上げられなかった時。 次の書ける open がもう一度上げる)。
     /// 3 欄を読んでから新しい位置に置き、 magic を最後に書く (header の page は呼び手が書き出す)。 書き換えの途中の page が先に disk に
     /// 届いた像 (magic は `PRV3`、 場所の bit の位置に周期の上位 = 0) は、 次に開く時に場所の bit が合わず 0 から始める (前と同じ)。
     fn upgrade_prv3_header(region: &Region, bits: u32) {
@@ -595,7 +874,7 @@ impl PrevSlots {
         region.as_atomic_u64(H_OVERFLOW).store(overflow, Ordering::Relaxed);
         region.as_atomic_u64(H_PERSISTED).store(persisted, Ordering::Relaxed);
         region.as_atomic_u32(H_BITS).store(bits, Ordering::Relaxed);
-        region.write_atomic(0, &MAGIC);
+        region.write_atomic(0, &MAGIC_PRV4);
         region.mark_dirty(0, PREV_HEADER);
     }
 
@@ -609,6 +888,7 @@ impl PrevSlots {
         &self,
         region: Region,
         bits: u32,
+        slots: u32,
         flush: impl Fn(usize, usize) -> std::io::Result<()>,
     ) -> std::io::Result<()> {
         region.ensure_committed(PREV_HEADER)?;
@@ -620,9 +900,13 @@ impl PrevSlots {
         }
         region.write_atomic(0, &MAGIC);
         region.as_atomic_u32(H_BITS).store(bits, Ordering::Relaxed);
+        region.as_atomic_u32(H_SLOTS).store(slots, Ordering::Relaxed);
         region.mark_dirty(0, PREV_HEADER);
+        region.track_dirty_pages();
         let _ = self.region.set(region);
         self.bits.store(bits, Ordering::Relaxed);
+        self.slots.store(slots, Ordering::Relaxed);
+        self.legacy.store(false, Ordering::Relaxed);
         self.epoch.store(1, Ordering::Relaxed);
         self.head.store(0, Ordering::Relaxed);
         self.persisted.store(0, Ordering::Relaxed);
@@ -703,11 +987,136 @@ impl PrevSlots {
         self.head.store(ends[(epoch % 2) as usize], Ordering::Relaxed);
     }
 
-    /// 記録のありうる場所の上限 (配列の commit 済みの範囲)。
-    pub(crate) fn slots_end(&self) -> u32 {
-        let Some(r) = self.region.get() else { return 0 };
-        let len = r.committed_len().min(r.len());
-        (len.saturating_sub(ARRAY_OFF) / SLOT_ENTRY).min(u32::MAX as usize) as u32
+    /// 場所 `slot` の配列の件の位置 (読む時)。 `PRV5` は目次の目次 → 目次の page → 記録の page と引く: page の無い場所 (使い回した
+    /// 記録の無い場所) / 範囲の外 / commit の外は None (記録なし)。
+    fn slot_at(&self, r: &Region, slot: u32) -> Option<usize> {
+        if self.legacy.load(Ordering::Relaxed) {
+            let off = legacy_off(slot);
+            return (off + SLOT_ENTRY <= r.len() && r.is_committed(off + SLOT_ENTRY)).then_some(off);
+        }
+        let slots = self.slots.load(Ordering::Relaxed);
+        if slot >= slots {
+            return None;
+        }
+        let leaf = Self::page_off(r, slots, Self::load_word(r, Self::top_word(slot))?)?;
+        let page = Self::page_off(r, slots, r.as_atomic_u32(Self::leaf_word(leaf, slot)).load(Ordering::Acquire))?;
+        Some(page + SLOT_ENTRY * (slot % PAGE_SLOTS) as usize)
+    }
+
+    /// 場所 `slot` の目次の目次の語の位置。
+    fn top_word(slot: u32) -> usize {
+        TOP_OFF + 4 * (slot / LEAF_SLOTS) as usize
+    }
+
+    /// 目次の page `leaf` の、 場所 `slot` の記録の page の語の位置。
+    fn leaf_word(leaf: usize, slot: u32) -> usize {
+        leaf + 4 * ((slot / PAGE_SLOTS) % LEAF_WORDS) as usize
+    }
+
+    /// 語 (commit の外は None)。
+    fn load_word(r: &Region, off: usize) -> Option<u32> {
+        r.is_committed(off + 4).then(|| r.as_atomic_u32(off).load(Ordering::Acquire))
+    }
+
+    /// page の番号 `n` の page の位置。 0 (page なし) / 足した page の外 / commit の外は None。
+    fn page_off(r: &Region, slots: u32, n: u32) -> Option<usize> {
+        if n == 0 || n as usize > max_pages(slots) || n > r.as_atomic_u32(H_PAGES).load(Ordering::Acquire) {
+            return None;
+        }
+        let off = data_off(slots) + (n as usize - 1) * PAGE;
+        (off + PAGE <= r.len() && r.is_committed(off + PAGE)).then_some(off)
+    }
+
+    /// file の後ろに 0 で埋めた page を 1 つ足し (前に落ちた時に足しかけた page の残りを引き継がない)、 header の page の数を
+    /// 進める (中身と同じ段で書き出す = 指す語より先)。 (番号, 位置)。 足せない (予約の外 / 空き不足) は None。 `grow` を握って呼ぶ。
+    fn add_page(r: &Region, slots: u32) -> Option<(u32, usize)> {
+        let n = r.as_atomic_u32(H_PAGES).load(Ordering::Relaxed) + 1;
+        if n as usize > max_pages(slots) {
+            return None;
+        }
+        let page = data_off(slots) + (n as usize - 1) * PAGE;
+        commit_to(r, page + PAGE).ok()?;
+        r.fill_at(page, PAGE, 0);
+        r.mark_dirty(page, PAGE);
+        r.as_atomic_u32(H_PAGES).store(n, Ordering::Release);
+        r.mark_dirty(H_PAGES, 4);
+        Some((n, page))
+    }
+
+    /// 場所 `slot` の配列の件の位置 (書く時)。 `PRV5` で場所の page が無ければ足す (目次の page が無ければそれも): page を 0 で埋めて
+    /// 足してから、 指す語を置く。 書き出しは段で 記録の page の中身と header → 目次の page → 目次の目次 (`SegmentMap::track_dirty_pages`、
+    /// 目次だけ届いて page の無い像を作らない)。 足せない (予約の外 / 空き不足) は None。
+    fn slot_for_write(&self, r: &Region, slot: u32) -> Option<usize> {
+        if self.legacy.load(Ordering::Relaxed) {
+            // 前の形: 場所の並びのまま (commit は歩幅で伸ばす、 前と同じ)
+            let off = legacy_off(slot);
+            return (off + SLOT_ENTRY <= r.len() && r.ensure_committed(off + SLOT_ENTRY).is_ok()).then_some(off);
+        }
+        if let Some(off) = self.slot_at(r, slot) {
+            return Some(off);
+        }
+        let slots = self.slots.load(Ordering::Relaxed);
+        if slot >= slots {
+            return None;
+        }
+        let _one = self.grow.lock().unwrap_or_else(|p| p.into_inner());
+        // 待つ間に同じ page を別の書き手が足した
+        if let Some(off) = self.slot_at(r, slot) {
+            return Some(off);
+        }
+        let top = Self::top_word(slot);
+        let leaf = match Self::page_off(r, slots, Self::load_word(r, top).unwrap_or(0)) {
+            Some(leaf) => leaf,
+            None => {
+                let (n, leaf) = Self::add_page(r, slots)?;
+                r.as_atomic_u32(top).store(n, Ordering::Release);
+                r.mark_dirty_level(top, 4, LEVEL_TOP);
+                leaf
+            }
+        };
+        let (n, page) = Self::add_page(r, slots)?;
+        let w = Self::leaf_word(leaf, slot);
+        r.as_atomic_u32(w).store(n, Ordering::Release);
+        r.mark_dirty_level(w, 4, LEVEL_LEAF);
+        Some(page + SLOT_ENTRY * (slot % PAGE_SLOTS) as usize)
+    }
+
+    /// 配列の件を全部なめる (場所, 位置)。 `PRV5` は目次にある page だけ、 `PRV4` は commit 済みの範囲。
+    fn each_slot_entry(&self, r: &Region, mut f: impl FnMut(u32, usize)) {
+        if self.legacy.load(Ordering::Relaxed) {
+            let len = r.committed_len().min(r.len());
+            let end = (len.saturating_sub(ARRAY_OFF) / SLOT_ENTRY).min(u32::MAX as usize) as u32;
+            for slot in 0..end {
+                f(slot, legacy_off(slot));
+            }
+            return;
+        }
+        let slots = self.slots.load(Ordering::Relaxed);
+        for t in 0..slots.div_ceil(LEAF_SLOTS) {
+            let first = t * LEAF_SLOTS;
+            let Some(leaf) = Self::load_word(r, Self::top_word(first)).and_then(|n| Self::page_off(r, slots, n)) else {
+                continue;
+            };
+            for i in 0..LEAF_WORDS {
+                let base = first + i * PAGE_SLOTS;
+                if base >= slots {
+                    break;
+                }
+                let n = r.as_atomic_u32(leaf + 4 * i as usize).load(Ordering::Acquire);
+                let Some(page) = Self::page_off(r, slots, n) else { continue };
+                for k in 0..PAGE_SLOTS.min(slots - base) {
+                    f(base + k, page + SLOT_ENTRY * k as usize);
+                }
+            }
+        }
+    }
+
+    /// 足した page の数 (`PRV5`、 観測・試験用)。
+    pub(crate) fn pages(&self) -> u32 {
+        match self.region.get() {
+            Some(r) if !self.legacy.load(Ordering::Relaxed) => r.as_atomic_u32(H_PAGES).load(Ordering::Relaxed),
+            _ => 0,
+        }
     }
 
     /// 使い回しの後始末 (memory の効果と [`Self::write`]) の間持つ ([`Self::begin_persist`] が周期を進める間は待つ)。 `prev.seg` が
@@ -725,11 +1134,10 @@ impl PrevSlots {
         let Some(r) = self.region.get() else { return false };
         // 門の中: 周期は動かない (閉じている間だけ進む)
         let epoch = self.epoch.load(Ordering::Acquire);
-        // commit は gen.seg と同じく歩幅で伸ばす (`ensure_committed`)。 page ごとに伸ばす `ensure_committed_sparse` は、 使い回す
-        // 場所が上へ進む間 page ごとに file を伸ばして空きを見に行き、 名前のある表の 「消して足す」 が 1 回 +0.5 µs だった
-        let off = record_off(slot);
-        let in_array = off + SLOT_ENTRY <= r.len() && r.ensure_committed(off + SLOT_ENTRY).is_ok();
-        if in_array {
+        // #1075: 場所の page を引く (無ければ file の後ろに足す)。 前は場所の並びの配列を、 使い回した場所の最大まで歩幅で伸ばした
+        let off = self.slot_for_write(r, slot);
+        let in_array = off.is_some();
+        if let Some(off) = off {
             Self::put_words(r, off, &encode_slot(slot, self.bits.load(Ordering::Relaxed), epoch, rec));
         }
         let half = (epoch % 2) as u32;
@@ -739,7 +1147,7 @@ impl PrevSlots {
         } else {
             LOG_ENTRIES
         };
-        let in_log = i < LOG_ENTRIES && r.ensure_committed(log_off(half, i) + ENTRY).is_ok();
+        let in_log = i < LOG_ENTRIES && commit_to(r, log_off(half, i) + ENTRY).is_ok();
         if in_log {
             Self::put_words(r, log_off(half, i), &encode(slot, epoch, rec));
             let m = &self.half_max[half as usize];
@@ -767,10 +1175,7 @@ impl PrevSlots {
     /// [`Self::read`] と、 記録の周期の下位 32 bit。
     fn read_slot(&self, slot: u32) -> Option<(u32, PrevRecord)> {
         let r = self.region.get()?;
-        let off = record_off(slot);
-        if off + SLOT_ENTRY > r.len() || !r.is_committed(off + SLOT_ENTRY) {
-            return None;
-        }
+        let off = self.slot_at(r, slot)?;
         // 書いていない場所 (check の欄が 0) は残りを読まない
         if r.as_atomic_u32(off).load(Ordering::Relaxed) & SLOT_CHECK == 0 {
             return None;
@@ -816,13 +1221,12 @@ impl PrevSlots {
                 let d = lo.wrapping_sub(persisted as u32);
                 (d != 0 && d <= width).then(|| persisted + u64::from(d))
             };
-            for slot in 0..self.slots_end() {
-                let off = record_off(slot);
+            self.each_slot_entry(r, |slot, off| {
                 // 書いていない場所 (check の欄が 0) と窓の外の周期の記録は残りを読まない
                 if r.as_atomic_u32(off).load(Ordering::Relaxed) & SLOT_CHECK == 0
                     || in_window(r.as_atomic_u32(off + SLOT_ENTRY - 4).load(Ordering::Relaxed)).is_none()
                 {
-                    continue;
+                    return;
                 }
                 if let Some((epoch, rec)) = Self::words_at::<SLOT_WORDS>(r, off)
                     .and_then(|w| decode_slot(slot, bits, &w))
@@ -831,7 +1235,7 @@ impl PrevSlots {
                     out.push(((epoch, 1, 0, slot), slot, rec));
                     logged.push((slot, rec, epoch));
                 }
-            }
+            });
         }
         out.sort_unstable_by_key(|&(k, _, _)| k);
         (out.into_iter().map(|(_, slot, rec)| (slot, rec)).collect(), logged)
@@ -945,6 +1349,11 @@ mod tests {
         Ok(())
     }
 
+    /// 場所 `slot` の配列の件の位置 (page のある場所)。
+    fn off_of(p: &PrevSlots, slot: u32) -> usize {
+        p.slot_at(p.region.get().unwrap(), slot).expect("場所の page がある")
+    }
+
     fn own(slot: u32, g: u32, wall: u64) -> PrevRecord {
         PrevRecord {
             kind: PrevKind::Own,
@@ -955,11 +1364,36 @@ mod tests {
         }
     }
 
+    /// #1075 の値段: bridge の宛名の引き (`record_of`) 1 回。 場所 2^20 の 1 万か所に記録がある segment を、 記録のある場所と無い場所で
+    /// 引く。 `cargo test --release -p enchudb-engine --lib prev_slots::tests::bench_record_of -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_record_of() {
+        const SLOTS: u32 = 1 << 20;
+        let mut buf = vec![0u64; segment_len(SLOTS).div_ceil(8)];
+        let p = PrevSlots::off();
+        p.prepare(region(&mut buf), 24, SLOTS, no_flush).unwrap();
+        let slot = |i: u32| i.wrapping_mul(2_654_435_761) % SLOTS;
+        for i in 0..10_000 {
+            assert!(p.write(slot(i), &own(slot(i), 1, 1)));
+        }
+        for (name, f) in [("hit", &(|i: u32| slot(i % 10_000)) as &dyn Fn(u32) -> u32), ("miss", &|i: u32| slot(10_000 + i % 100_000))] {
+            let n = 4_000_000u32;
+            let t = std::time::Instant::now();
+            let mut found = 0u32;
+            for i in 0..n {
+                let s = f(i);
+                found += u32::from(std::hint::black_box(p.record_of(s, (1 << 24) | s)).is_some());
+            }
+            println!("record_of {name}: {:.1} ns ({found} found)", t.elapsed().as_nanos() as f64 / f64::from(n));
+        }
+    }
+
     #[test]
     fn a_record_reads_back_and_a_torn_one_does_not() {
         let mut buf = vec![0u64; segment_len(64).div_ceil(8)];
         let p = PrevSlots::off();
-        p.prepare(region(&mut buf), 24, no_flush).unwrap();
+        p.prepare(region(&mut buf), 24, 64, no_flush).unwrap();
         assert_eq!(p.read(3), None, "書いていない場所は記録なし");
         let rec = own(3, 2, 1_234);
         assert!(p.write(3, &rec));
@@ -976,7 +1410,7 @@ mod tests {
         assert_eq!(p.unpersisted(), vec![(3, rec), (3, tr)], "log には 2 件とも順に残る");
         // 書きかけ (版数の 1 byte だけ違う) は記録と読まない
         let r = p.region.get().unwrap();
-        r.write_at(record_off(3) + 13, &[0xAA]);
+        r.write_at(off_of(&p, 3) + 13, &[0xAA]);
         assert_eq!(p.read(3), None, "check の合わない記録を読んだ");
         r.write_at(log_off(1, 0) + 13, &[0xAA]);
         assert_eq!(p.unpersisted(), vec![(3, tr)], "check の合わない log の件を読んだ");
@@ -990,7 +1424,7 @@ mod tests {
     fn a_record_says_whether_its_epoch_was_written_out() {
         let mut buf = vec![0u64; segment_len(64).div_ceil(8)];
         let p = PrevSlots::off();
-        p.prepare(region(&mut buf), 24, no_flush).unwrap();
+        p.prepare(region(&mut buf), 24, 64, no_flush).unwrap();
         let (a, b) = (own(3, 1, 10), own(4, 1, 20));
         assert!(p.write(3, &a));
         assert_eq!(p.record_at(3, a.gone), Some((a, false)), "書き出していない周期の記録");
@@ -1035,7 +1469,7 @@ mod tests {
     fn a_persist_during_the_open_does_not_cover_the_records() {
         let mut buf = vec![0u64; segment_len(16).div_ceil(8)];
         let p = PrevSlots::off();
-        p.prepare(region(&mut buf), 24, no_flush).unwrap();
+        p.prepare(region(&mut buf), 24, 16, no_flush).unwrap();
         let a = own(3, 1, 10);
         assert!(p.write(3, &a));
         p.hold_open();
@@ -1057,7 +1491,7 @@ mod tests {
         for bits in [24u32, 26] {
             let mut buf = vec![0u64; segment_len(64).div_ceil(8)];
             let p = PrevSlots::off();
-            p.prepare(region(&mut buf), bits, no_flush).unwrap();
+            p.prepare(region(&mut buf), bits, 64, no_flush).unwrap();
             let top = (1u32 << (32 - bits)) - 1;
             let tr = PrevRecord {
                 kind: PrevKind::Translated,
@@ -1070,12 +1504,12 @@ mod tests {
             assert_eq!(p.read(5), Some(tr), "場所の bit {bits}");
             let r = p.region.get().unwrap();
             // 別の場所の位置に写した件
-            let entry = r.read_atomic(record_off(5), SLOT_ENTRY);
-            r.write_at(record_off(6), &entry);
+            let entry = r.read_atomic(off_of(&p, 5), SLOT_ENTRY);
+            r.write_at(off_of(&p, 6), &entry);
             assert_eq!(p.read(6), None, "別の場所に写した件を読んだ");
             // 語ごとに 1 bit 変えた件
             for i in 0..SLOT_WORDS {
-                let w = r.as_atomic_u32(record_off(5) + 4 * i);
+                let w = r.as_atomic_u32(off_of(&p, 5) + 4 * i);
                 let old = w.load(Ordering::Relaxed);
                 w.store(old ^ (1 << 7), Ordering::Relaxed);
                 assert_eq!(p.read(5), None, "配列の語 {i} を変えた件を読んだ");
@@ -1097,15 +1531,15 @@ mod tests {
     fn attach_starts_over_a_segment_without_the_header_only_when_writable() {
         let mut buf = vec![0u64; segment_len(8).div_ceil(8)];
         let p = PrevSlots::off();
-        assert_eq!(p.attach(region(&mut buf), false, 24, no_flush), None, "readonly で header の無い segment を使った");
+        assert_eq!(p.attach(region(&mut buf), false, 24, 8, no_flush), None, "readonly で header の無い segment を使った");
         assert!(!p.active());
         let q = PrevSlots::off();
-        assert_eq!(q.attach(region(&mut buf), true, 24, no_flush), Some(true));
+        assert_eq!(q.attach(region(&mut buf), true, 24, 8, no_flush), Some(true));
         let rec = PrevRecord { kind: PrevKind::Translated, gone: 1, peer: 2, number: 5, tomb: Hlc { wall: 1, logical: 0, peer: 2 } };
         assert!(q.write(1, &rec));
         // もう一度開く (header がある) と記録が読める
         let again = PrevSlots::off();
-        assert_eq!(again.attach(region(&mut buf), false, 24, no_flush), Some(false));
+        assert_eq!(again.attach(region(&mut buf), false, 24, 8, no_flush), Some(false));
         assert_eq!(again.read(1), Some(rec));
         assert_eq!(again.unpersisted(), vec![(1, rec)]);
     }
@@ -1116,7 +1550,7 @@ mod tests {
     fn only_records_after_the_persisted_epoch_come_back() {
         let mut buf = vec![0u64; segment_len(16).div_ceil(8)];
         let p = PrevSlots::off();
-        p.prepare(region(&mut buf), 24, no_flush).unwrap();
+        p.prepare(region(&mut buf), 24, 16, no_flush).unwrap();
         assert_eq!(p.begin_persist(), None, "記録が無ければ覆う物は無い");
         let (a, b, c, d) = (own(1, 1, 10), own(1, 2, 20), own(2, 1, 30), own(3, 1, 40));
         assert!(p.write(1, &a)); // 周期 1
@@ -1134,7 +1568,7 @@ mod tests {
         assert_eq!(p.unpersisted(), vec![(1, b), (2, c), (3, d)]);
         // 開き直す: 周期は記録の最大 (3) の次 = 4 (区画 0)。 区画 0 の書き出していない周期 2 の記録の後ろから積む
         let again = PrevSlots::off();
-        assert_eq!(again.attach(region(&mut buf), true, 24, no_flush), Some(false));
+        assert_eq!(again.attach(region(&mut buf), true, 24, 16, no_flush), Some(false));
         assert_eq!(again.unpersisted(), vec![(1, b), (2, c), (3, d)]);
         let e = own(4, 1, 50);
         assert!(again.write(4, &e));
@@ -1154,7 +1588,7 @@ mod tests {
     fn a_hole_in_the_log_does_not_hide_the_records_behind_it() {
         let mut buf = vec![0u64; segment_len(16).div_ceil(8)];
         let p = PrevSlots::off();
-        p.prepare(region(&mut buf), 24, no_flush).unwrap();
+        p.prepare(region(&mut buf), 24, 16, no_flush).unwrap();
         let recs: Vec<PrevRecord> = (0..4).map(|s| own(s, 1, u64::from(s) + 10)).collect();
         for (s, r) in recs.iter().enumerate() {
             assert!(p.write(s as u32, r));
@@ -1170,7 +1604,7 @@ mod tests {
         assert!(p.write(8, &x));
         want.push((8, x));
         let again = PrevSlots::off();
-        assert_eq!(again.attach(region(&mut buf), true, 24, no_flush), Some(false));
+        assert_eq!(again.attach(region(&mut buf), true, 24, 16, no_flush), Some(false));
         assert_eq!(again.unpersisted(), want);
         assert_eq!(again.head.load(Ordering::Relaxed), 4, "開き直した後に積む位置が穴の後ろの記録より前");
         for s in [5u32, 6] {
@@ -1189,7 +1623,7 @@ mod tests {
         let n = LOG_ENTRIES + 2;
         let mut buf = vec![0u64; segment_len(n + 8).div_ceil(8)];
         let p = PrevSlots::off();
-        p.prepare(region(&mut buf), 24, no_flush).unwrap();
+        p.prepare(region(&mut buf), 24, n + 8, no_flush).unwrap();
         // 古い件: 周期 1 の配列の記録 (書き出し済み)
         let old = own(n + 1, 1, 5);
         assert!(p.write(n + 1, &old));
@@ -1217,7 +1651,7 @@ mod tests {
         };
         check(&p);
         let again = PrevSlots::off();
-        assert_eq!(again.attach(region(&mut buf), true, 24, no_flush), Some(false));
+        assert_eq!(again.attach(region(&mut buf), true, 24, n + 8, no_flush), Some(false));
         check(&again);
         assert_eq!(again.epoch.load(Ordering::Relaxed), (1 << 32) + 1, "開き直した周期");
         let e = again.begin_persist().unwrap();
@@ -1231,7 +1665,7 @@ mod tests {
         let mut buf = vec![0u64; segment_len(8).div_ceil(8)];
         {
             let p = PrevSlots::off();
-            p.prepare(region(&mut buf), 24, no_flush).unwrap();
+            p.prepare(region(&mut buf), 24, 8, no_flush).unwrap();
             assert!(p.write(3, &own(3, 1, 7)));
         }
         // 前の形の header (`PRV2`、 件の形が違う) と前の件
@@ -1250,28 +1684,64 @@ mod tests {
             Ok(())
         };
         let q = PrevSlots::off();
-        assert_eq!(q.attach(r, true, 24, flush), Some(true));
+        assert_eq!(q.attach(r, true, 24, 8, flush), Some(true));
         assert!(flushed.get() > log_off(1, 0), "前提: 前の件の所まで書き出した");
         assert_eq!(q.unpersisted(), vec![], "前の形の件を読んだ");
         assert_eq!(q.read(3), None);
     }
 
-    /// review946d [N3]: 前の形 `PRV3` (この PR の途中の binary、 周期 u32) の file は、 書ける open が header を写して記録ごと使う
-    /// (件の形は `PRV4` と bit まで同じ = 2^32 より前の周期の件は今の binary が書く物と同じ)。 場所の bit が違う `PRV3` と readonly は
-    /// 今まで通り (0 から始める / 使わない)。
+    /// 前の形 `PRV4` の像 (場所の並びの配列、 `slots` 場所): header だけ置いて前の形のまま開き、 前の形の書き手 (場所の並びに書く)
+    /// で記録を書く。 場所 3 (周期 1、 書き出す) と、 場所 5 と遠い場所 (周期 2、 書き出していない)。 (像, 書き出していない記録,
+    /// 遠い場所)。
+    fn prv4_image(slots: u32) -> (Vec<u64>, Vec<(u32, PrevRecord)>, u32) {
+        let mut buf = vec![0u64; segment_len(slots).div_ceil(8)];
+        let far = slots - 2;
+        let r = region(&mut buf);
+        r.write_atomic(0, &MAGIC_PRV4);
+        r.as_atomic_u32(H_BITS).store(24, Ordering::Relaxed);
+        let p = PrevSlots::off();
+        assert_eq!(p.attach(r, true, 24, slots, no_flush), Some(false));
+        assert!(p.is_legacy(), "前提: 前の形のまま開いた");
+        assert!(p.write(3, &own(3, 1, 7))); // 周期 1 (書き出す)
+        let e = p.begin_persist().unwrap();
+        assert!(p.end_persist(e));
+        assert!(p.write(5, &own(5, 1, 9))); // 周期 2 (書き出していない = 落ちた像で戻す)
+        assert!(p.write(far, &own(far, 2, 11)));
+        let want = p.unpersisted();
+        assert_eq!(want, vec![(5, own(5, 1, 9)), (far, own(far, 2, 11))]);
+        // 前の形の配列は場所の並び
+        assert_eq!(p.slot_at(p.region.get().unwrap(), far), Some(legacy_off(far)));
+        (buf, want, far)
+    }
+
+    /// #1075: 前の形 `PRV4` は、 上げられなかった書ける open と readonly の open が前の形のまま使う (記録を落とさない)。
+    #[test]
+    fn a_prv4_segment_is_used_in_its_form_until_it_is_upgraded() {
+        let (mut buf, want, far) = prv4_image(4096);
+        for writable in [false, true] {
+            let q = PrevSlots::off();
+            assert_eq!(q.attach(region(&mut buf), writable, 24, 4096, no_flush), Some(false), "writable {writable}");
+            assert!(q.is_legacy());
+            assert_eq!(q.unpersisted(), want);
+            assert_eq!(q.read(3), Some(own(3, 1, 7)));
+            assert_eq!(q.read(far), Some(own(far, 2, 11)));
+            assert_eq!(q.epoch.load(Ordering::Relaxed), 3);
+        }
+        // 場所の bit が違う `PRV4` は readonly なら使わない、 書けるなら 0 から始める (`PRV5`)
+        assert_eq!(PrevSlots::off().attach(region(&mut buf), false, 20, 4096, no_flush), None);
+        let other = PrevSlots::off();
+        assert_eq!(other.attach(region(&mut buf), true, 20, 4096, no_flush), Some(true));
+        assert!(!other.is_legacy());
+        assert_eq!(other.unpersisted(), vec![]);
+        assert_eq!(other.read(3), None);
+    }
+
+    /// review946d [N3]: 前の形 `PRV3` (周期 u32) の file は、 書ける open が header を `PRV4` の形に写して記録ごと使う (件の形は `PRV4`
+    /// と bit まで同じ。 #1075: `PRV5` へは file ごと写して上げる [`upgrade_file`] が先に上げる。 ここに来るのは上げられなかった時)。
+    /// 場所の bit が違う `PRV3` と readonly は今まで通り (0 から始める / 使わない)。
     #[test]
     fn a_prv3_file_keeps_its_records() {
-        let mut buf = vec![0u64; segment_len(8).div_ceil(8)];
-        let want = {
-            let p = PrevSlots::off();
-            p.prepare(region(&mut buf), 24, no_flush).unwrap();
-            assert!(p.write(3, &own(3, 1, 7))); // 周期 1 (書き出す)
-            let e = p.begin_persist().unwrap();
-            assert!(p.end_persist(e));
-            assert!(p.write(5, &own(5, 1, 9))); // 周期 2 (書き出していない = 落ちた像で戻す)
-            p.unpersisted()
-        };
-        assert_eq!(want, vec![(5, own(5, 1, 9))], "前提: 書き出していない記録が 1 つ");
+        let (mut buf, want, _) = prv4_image(64);
         // header を `PRV3` の形に書き直す (4 = 書き出した周期 u32、 8 = 一杯だった周期 u32、 12 = 場所の bit)
         let to_prv3 = |buf: &mut [u64], bits: u32| {
             let r = region(buf);
@@ -1285,23 +1755,232 @@ mod tests {
         };
         let saved = buf.clone();
         to_prv3(&mut buf, 24);
-        assert_eq!(PrevSlots::off().attach(region(&mut buf), false, 24, no_flush), None, "readonly で `PRV3` を使った");
+        assert_eq!(PrevSlots::off().attach(region(&mut buf), false, 24, 64, no_flush), None, "readonly で `PRV3` を使った");
         let q = PrevSlots::off();
-        assert_eq!(q.attach(region(&mut buf), true, 24, no_flush), Some(true), "写した header を書き出させない");
+        assert_eq!(q.attach(region(&mut buf), true, 24, 64, no_flush), Some(true), "写した header を書き出させない");
+        assert!(q.is_legacy());
         assert_eq!(q.unpersisted(), want, "`PRV3` の書き出していない記録を落とした");
         assert_eq!(q.read(3), Some(own(3, 1, 7)), "`PRV3` の配列の記録を落とした");
         assert_eq!(q.epoch.load(Ordering::Relaxed), 3, "写した後の周期");
         assert_eq!(buf, saved, "写した header が `PRV4` の header と違う");
         // 開き直しても同じ (`PRV4` として開く)
         let again = PrevSlots::off();
-        assert_eq!(again.attach(region(&mut buf), true, 24, no_flush), Some(false));
+        assert_eq!(again.attach(region(&mut buf), true, 24, 64, no_flush), Some(false));
         assert_eq!(again.unpersisted(), want);
         // 場所の bit が違う `PRV3` は 0 から始める
         to_prv3(&mut buf, 20);
         let other = PrevSlots::off();
-        assert_eq!(other.attach(region(&mut buf), true, 24, no_flush), Some(true));
+        assert_eq!(other.attach(region(&mut buf), true, 24, 64, no_flush), Some(true));
         assert_eq!(other.unpersisted(), vec![], "場所の bit が違う `PRV3` の記録を読んだ");
         assert_eq!(other.read(3), None);
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("enchu_prevslots_{}_{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// file `path` を `slots` 場所の予約の大きさの buffer に読む (残りは 0)。
+    fn load(path: &std::path::Path, slots: u32) -> Vec<u64> {
+        let bytes = std::fs::read(path).unwrap();
+        let mut buf = vec![0u64; segment_len(slots).div_ceil(8)];
+        region(&mut buf).write_at(0, &bytes);
+        buf
+    }
+
+    fn bytes_of(buf: &[u64], len: usize) -> Vec<u8> {
+        buf.iter().flat_map(|w| w.to_le_bytes()).take(len).collect()
+    }
+
+    /// #1075: `PRV4` / `PRV3` の file を `PRV5` に写して上げる: 周期・log・配列の記録 (書き出した / 書き出していない) が同じに読め、
+    /// 配列は記録のある場所の page だけになる (遠い場所の記録で file が伸びない)。 写しの途中 (rename の前 / 後) で止まっても、 file は
+    /// 前の形か上げた形のどちらかで、 次の open がやり直す / そのまま使う。 場所の bit の違う file と `PRV5` は触らない。
+    #[test]
+    fn a_previous_form_file_is_upgraded_by_a_copy_and_a_rename() {
+        const SLOTS: u32 = 1_000_000;
+        let dir = scratch("upgrade");
+        let path = dir.join("prev.seg");
+        let (buf, want, far) = prv4_image(SLOTS);
+        let legacy_len = legacy_off(far) + SLOT_ENTRY;
+        let legacy = bytes_of(&buf, legacy_len);
+        let check = |path: &std::path::Path| {
+            let mut b = load(path, SLOTS);
+            let q = PrevSlots::off();
+            assert_eq!(q.attach(region(&mut b), true, 24, SLOTS, no_flush), Some(false), "上げた file を `PRV5` として開けない");
+            assert!(!q.is_legacy());
+            assert_eq!(q.pages(), 4, "記録のある場所の page (場所 3 / 5 の page と遠い場所の page) と、 その目次の page だけ");
+            assert_eq!(q.unpersisted(), want, "書き出していない記録が変わった");
+            assert_eq!(q.read(3), Some(own(3, 1, 7)), "書き出した周期の配列の記録を落とした");
+            assert_eq!(q.read(5), Some(own(5, 1, 9)));
+            assert_eq!(q.read(far), Some(own(far, 2, 11)));
+            assert_eq!(q.read(4), None);
+            assert_eq!(q.read(far - PAGE_SLOTS), None);
+            assert_eq!(q.epoch.load(Ordering::Relaxed), 3, "周期が変わった");
+            assert_eq!(q.persisted.load(Ordering::Relaxed), 1, "書き出した周期が変わった");
+        };
+        let replaced = std::cell::Cell::new(0);
+        let before = || {
+            replaced.set(replaced.get() + 1);
+            Ok(())
+        };
+        // rename の前で止まる: 前の形のまま、 横の写しだけ残る。 次の open が消して上げ直す
+        std::fs::write(&path, &legacy).unwrap();
+        UPGRADE_STOP.with(|s| s.set(Some(1)));
+        assert!(upgrade_file(&path, 24, SLOTS, before).is_err());
+        UPGRADE_STOP.with(|s| s.set(None));
+        assert_eq!(std::fs::read(&path).unwrap(), legacy, "rename の前に止まったのに前の形の file が変わった");
+        assert!(path.with_extension("seg.up").exists(), "前提: 横の写しが残る");
+        assert_eq!(replaced.get(), 0, "rename の前に manifest を下げた");
+        assert!(upgrade_file(&path, 24, SLOTS, before).unwrap());
+        assert_eq!(replaced.get(), 1, "rename の前に manifest を下げていない");
+        assert!(!path.with_extension("seg.up").exists(), "横の写しが残った");
+        check(&path);
+        let len = std::fs::metadata(&path).unwrap().len() as usize;
+        assert_eq!(len, data_off(SLOTS) + 4 * PAGE, "上げた file の長さ");
+        assert!(len < legacy_len, "前提: 遠い場所の記録で伸びた前の形より短い");
+        assert!(!upgrade_file(&path, 24, SLOTS, before).unwrap(), "`PRV5` をもう一度上げた");
+        // rename の後で止まる: 上げた形 (次の open はそのまま使う)
+        std::fs::write(&path, &legacy).unwrap();
+        UPGRADE_STOP.with(|s| s.set(Some(2)));
+        assert!(upgrade_file(&path, 24, SLOTS, || Ok(())).is_err());
+        UPGRADE_STOP.with(|s| s.set(None));
+        assert!(!upgrade_file(&path, 24, SLOTS, || Ok(())).unwrap());
+        check(&path);
+        // `PRV3` も上げる
+        let mut b3 = buf.clone();
+        {
+            let r = region(&mut b3);
+            let (persisted, overflow) = (1u32, 0u32);
+            r.as_atomic_u64(H_PERSISTED).store(0, Ordering::Relaxed);
+            r.as_atomic_u32(PRV3_PERSISTED).store(persisted, Ordering::Relaxed);
+            r.as_atomic_u32(PRV3_OVERFLOW).store(overflow, Ordering::Relaxed);
+            r.as_atomic_u32(PRV3_BITS).store(24, Ordering::Relaxed);
+            r.write_atomic(0, &MAGIC_PRV3);
+        }
+        std::fs::write(&path, bytes_of(&b3, legacy_len)).unwrap();
+        assert!(upgrade_file(&path, 24, SLOTS, || Ok(())).unwrap());
+        check(&path);
+        // 場所の bit の違う file は触らない (開く時に 0 から始める)
+        std::fs::write(&path, &legacy).unwrap();
+        assert!(!upgrade_file(&path, 20, SLOTS, || panic!("上げない file で manifest を下げた")).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), legacy);
+        // manifest を下げられなければ置き換えない
+        assert!(upgrade_file(&path, 24, SLOTS, || Err(std::io::Error::other("下げられない"))).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), legacy, "manifest を下げられないのに置き換えた");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #1075: 記録は使い回した場所の page にだけ書き、 page (と、 その目次の page) は file の後ろへ詰めて足す (場所の最大で伸びない)。
+    /// page の無い場所は記録なし。 同じ page の場所は同じ page に。
+    #[test]
+    fn records_take_a_page_only_where_a_slot_was_reused() {
+        const SLOTS: u32 = 10_000_000;
+        let mut buf = vec![0u64; segment_len(SLOTS).div_ceil(8)];
+        let p = PrevSlots::off();
+        p.prepare(region(&mut buf), 24, SLOTS, no_flush).unwrap();
+        let far = SLOTS - 1;
+        assert_eq!(p.read(far), None);
+        assert!(p.write(far, &own(far, 1, 5)));
+        assert_eq!(p.pages(), 2, "目次の page と記録の page");
+        assert_eq!(
+            p.slot_at(p.region.get().unwrap(), far),
+            Some(data_off(SLOTS) + PAGE + SLOT_ENTRY * (far % PAGE_SLOTS) as usize),
+            "目次の page の次の page"
+        );
+        assert!(p.write(3, &own(3, 1, 6)));
+        assert!(p.write(4, &own(4, 1, 7)));
+        assert_eq!(p.pages(), 4, "同じ page の場所に page を足した");
+        assert!(p.write(far - 1, &own(far - 1, 1, 8)));
+        assert!(p.write(PAGE_SLOTS * 2, &own(PAGE_SLOTS * 2, 1, 9)));
+        assert_eq!(p.pages(), 5, "目次の page のある場所に目次の page を足した");
+        assert_eq!(p.read(far), Some(own(far, 1, 5)));
+        assert_eq!(p.read(3), Some(own(3, 1, 6)));
+        assert_eq!(p.read(far - PAGE_SLOTS), None, "page の無い場所を記録と読んだ");
+        assert_eq!(p.read(PAGE_SLOTS), None);
+        assert_eq!(p.read(5), None);
+        assert!(!p.write(SLOTS, &own(SLOTS, 1, 9)) || p.read(SLOTS).is_none(), "予約の外の場所を配列に書いた");
+        // 開き直しても同じ
+        let again = PrevSlots::off();
+        assert_eq!(again.attach(region(&mut buf), true, 24, SLOTS, no_flush), Some(false));
+        assert_eq!(again.pages(), 5);
+        assert_eq!(again.read(far - 1), Some(own(far - 1, 1, 8)));
+        assert_eq!(again.read(4), Some(own(4, 1, 7)));
+        // 予約の違う `PRV5` は 0 から始める (page の始まりが違う)
+        let other = PrevSlots::off();
+        assert_eq!(other.attach(region(&mut buf), true, 24, SLOTS / 2, no_flush), Some(true));
+        assert_eq!(other.read(4), None);
+    }
+
+    /// #1075: 足す page は 0 で埋める。 前に落ちた時に page の中身だけ届いて目次と page の数が届かなかった像 (page の数は中身と同じ段で
+    /// 書き出すが、 msync の中の順は無い) では、 同じ位置に次の page を足す。 埋めないと、 前の page の場所の記録が残り、 同じ場所の
+    /// page なら check も合う (書いていない場所の記録を読む)。
+    #[test]
+    fn a_new_page_does_not_inherit_a_stale_page_left_behind() {
+        let mut buf = vec![0u64; segment_len(1024).div_ceil(8)];
+        {
+            let p = PrevSlots::off();
+            p.prepare(region(&mut buf), 24, 1024, no_flush).unwrap();
+            assert!(p.write(130, &own(130, 1, 5)));
+            assert!(p.write(131, &own(131, 1, 6)));
+            assert_eq!(p.pages(), 2, "目次の page と記録の page");
+        }
+        // 目次の語と page の数が記録の page の分だけ届かなかった像 (page の中身は残る)
+        let r = region(&mut buf);
+        let leaf = data_off(1024);
+        r.as_atomic_u32(leaf + 4).store(0, Ordering::Relaxed);
+        r.as_atomic_u32(H_PAGES).store(1, Ordering::Relaxed);
+        let q = PrevSlots::off();
+        assert_eq!(q.attach(r, true, 24, 1024, no_flush), Some(false));
+        assert_eq!(q.read(131), None, "目次の無い page の記録を読んだ");
+        assert!(q.write(130, &own(130, 2, 9)));
+        assert_eq!(q.pages(), 2, "前提: 同じ位置に page を足した");
+        assert_eq!(q.read(130), Some(own(130, 2, 9)));
+        assert_eq!(q.read(131), None, "足した page に前の page の記録が残った");
+    }
+
+    /// #1075: 書き出しは 記録の page の中身 (と header の page の数) → 目次の page → 目次の目次 の順 (目次だけ届いて page の無い像を
+    /// 作らない)。 印のある page だけを書き出す (遠い場所の記録の間の page を msync の範囲に入れない)。
+    #[test]
+    fn the_page_contents_are_written_out_before_the_directory() {
+        const SLOTS: u32 = 1_000_000;
+        let dir = scratch("order");
+        let path = dir.join("prev.seg");
+        let seg = std::sync::Arc::new(crate::segment_map::SegmentMap::create(&path, segment_len(SLOTS), 4096).unwrap());
+        let r = unsafe { Region::from_segment(seg.clone(), seg.reserved()) };
+        let p = PrevSlots::off();
+        p.prepare(r, 24, SLOTS, |off, len| seg.flush_aligned(off, len)).unwrap();
+        seg.flush_dirty().unwrap();
+        let _ = crate::segment_map::tests::take_flushed(&path);
+        let ps = crate::segment_map::runtime_page_size();
+        for (i, slot) in [3u32, SLOTS - 1, 4 * PAGE_SLOTS].into_iter().enumerate() {
+            assert!(p.write(slot, &own(slot, 1, 5 + i as u64)));
+            seg.flush_dirty().unwrap();
+            let flushed = crate::segment_map::tests::take_flushed(&path);
+            let r = p.region.get().unwrap();
+            let page = p.slot_at(r, slot).unwrap();
+            let leaf = PrevSlots::page_off(r, SLOTS, r.as_atomic_u32(PrevSlots::top_word(slot)).load(Ordering::Relaxed)).unwrap();
+            let has = |o: usize| move |&(a, n): &(usize, usize)| a <= o / ps * ps && o < a + n;
+            let first = |o: usize| flushed.iter().position(has(o));
+            let last = |o: usize| flushed.iter().rposition(has(o));
+            let (c, h) = (first(page), first(H_PAGES));
+            let (l, t) = (last(PrevSlots::leaf_word(leaf, slot)), last(PrevSlots::top_word(slot)));
+            assert!(c.is_some() && h.is_some() && l.is_some(), "書き出していない: {flushed:x?}");
+            assert!(c < l && h < l, "目次の page を記録の page の中身 / page の数より先に書き出した: {flushed:x?}");
+            if i < 2 {
+                // 目次の page を足した書き込み
+                assert!(t.is_some_and(|t| Some(t) > l), "目次の目次を目次の page より先に書き出した: {flushed:x?}");
+            }
+            let total: usize = flushed.iter().map(|&(_, n)| n).sum();
+            assert!(total <= 6 * ps, "書き出した範囲が広い ({total} B): {flushed:x?}");
+        }
+        assert!(
+            std::fs::metadata(&path).unwrap().len() as usize <= data_off(SLOTS) + 5 * PAGE + GROW_AHEAD,
+            "file が使った page より伸びた"
+        );
+        drop(p);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// log の区画が一杯の周期は配列にだけ書き、 その周期を書き出す前に開くと配列から戻す。
@@ -1310,7 +1989,7 @@ mod tests {
         let n = LOG_ENTRIES + 2;
         let mut buf = vec![0u64; segment_len(n).div_ceil(8)];
         let p = PrevSlots::off();
-        p.prepare(region(&mut buf), 24, no_flush).unwrap();
+        p.prepare(region(&mut buf), 24, n, no_flush).unwrap();
         for s in 0..n {
             assert!(p.write(s, &own(s, 1, u64::from(s) + 1)));
         }

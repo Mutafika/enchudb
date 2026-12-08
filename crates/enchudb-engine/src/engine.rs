@@ -3296,6 +3296,24 @@ mod write_out_fault {
 }
 
 /// test 用 (#1057): この thread の次の `mark_session_dirty` の書き出しが失敗する (1 回だけ)。
+/// test 用 (#1075): この thread の次の open を、 `prev.seg` を上げた直後 (manifest を書き直す前) で止める (落ちた像)。
+#[cfg(test)]
+mod prev_upgrade_stop {
+    use std::cell::Cell;
+
+    thread_local! {
+        static NEXT: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn stop_next() {
+        NEXT.with(|c| c.set(true));
+    }
+
+    pub(super) fn take() -> bool {
+        NEXT.with(|c| c.replace(false))
+    }
+}
+
 #[cfg(test)]
 mod session_dirty_fault {
     use std::cell::Cell;
@@ -18322,12 +18340,32 @@ impl Engine {
                 // 前の住人の記録 (`prev.seg`)。 有れば開く。 無い時 (前の binary が作った v15 の DB / sync しない DB) は、 sync する DB
                 // なら表の定義を読んだ後に作る (`ensure_prev_seg`、 review946c [I])。 開けなくても開く (記録を書かない = 落ちた時に
                 // 使い回しの退避を失う前の形、 #914 の窓だけ残る)
+                // #1075: 前の形 (`PRV4` / `PRV3`) は、 書ける open が開く前に `PRV5` に上げる (写して rename。 上げられなければ前の形の
+                // まま使い、 次に開く時にもう一度)
+                if !readonly {
+                    let up = crate::prev_slots::upgrade_file(&set.prev_path(), u32::from(layout.gen_bits), layout.reserve_entities, || {
+                        set.forget_manifest_len(SegmentKind::Prev)
+                    });
+                    if let Err(e) = up {
+                        eprintln!("warning: prev.seg could not be upgraded to PRV5 (kept in the previous form): {e}");
+                    }
+                    #[cfg(test)]
+                    if prev_upgrade_stop::take() {
+                        return Err("test: stopped right after the prev.seg upgrade".into());
+                    }
+                }
                 match set.open_prev(layout.segment_reserve(SegmentKind::Prev), false) {
                     Ok(true) => {
                         // 0 から始めた / 前の形 (`PRV3`) から写した header は書き出す (記録の page だけ届いて header の無い像を
                         // 作らない、 review946 [10])
                         let flush = |off, len| set.flush_kind(SegmentKind::Prev, off, len);
-                        match generations.prev.attach(set.region(SegmentKind::Prev), !readonly, u32::from(layout.gen_bits), flush) {
+                        match generations.prev.attach(
+                            set.region(SegmentKind::Prev),
+                            !readonly,
+                            u32::from(layout.gen_bits),
+                            layout.reserve_entities,
+                            flush,
+                        ) {
                             Some(true) => {
                                 if let Err(e) = set.flush_kind(SegmentKind::Prev, 0, crate::prev_slots::PREV_HEADER) {
                                     eprintln!("warning: prev.seg header could not be written out: {e}");
@@ -27699,7 +27737,9 @@ impl Engine {
         if !set.create_prev(crate::prev_slots::segment_len(reserve))? {
             return Ok(());
         }
-        gens.prev.prepare(set.region(SegmentKind::Prev), gens.bits(), |off, len| set.flush_kind(SegmentKind::Prev, off, len))?;
+        gens.prev.prepare(set.region(SegmentKind::Prev), gens.bits(), reserve, |off, len| {
+            set.flush_kind(SegmentKind::Prev, off, len)
+        })?;
         set.flush_kind(SegmentKind::Prev, 0, crate::prev_slots::PREV_HEADER)
     }
 
@@ -29678,6 +29718,13 @@ impl Engine {
         self.generations().prev.restored()
     }
 
+    /// #1075: `prev.seg` の形 (前の形 `PRV4` のまま使っているか, `PRV5` の足した page の数)。 `prev.seg` が無ければ None (試験用)。
+    #[doc(hidden)]
+    pub fn prev_seg_form(&self) -> Option<(bool, u32)> {
+        let p = &self.generations().prev;
+        p.active().then(|| (p.is_legacy(), p.pages()))
+    }
+
     /// 場所 (`eid_slot`) の `prev.seg` の記録 (前の住人の identity の peer・番号・削除の版数・自分の行か)。 無い / 世代を持たない DB は
     /// None (試験用)。
     #[doc(hidden)]
@@ -30200,7 +30247,7 @@ impl Engine {
             // (review946c [I]。 後から sync を始めた DB は `enable_sync_tables` / 開く時に作る)
             if !self.generations().prev.active() && self.sync_tables_on() {
                 set.ensure_prev(crate::prev_slots::segment_len(l.reserve_entities))?;
-                self.generations().prev.prepare(set.region(SegmentKind::Prev), bits, |off, len| {
+                self.generations().prev.prepare(set.region(SegmentKind::Prev), bits, l.reserve_entities, |off, len| {
                     set.flush_kind(SegmentKind::Prev, off, len)
                 })?;
                 // header は記録より先に disk へ (review946 [10])
@@ -44818,6 +44865,53 @@ mod cell_version_tests {
 
 #[cfg(test)]
 mod tests {
+    /// #1075: `prev.seg` を前の形から上げると file は短くなる (前の形は使い回した場所の最大まで伸びた)。 manifest (segment の長さの
+    /// 下限) が前の長さを覚えたまま落ちると、 次の open は 「途中で切れた segment」 で DB を開かない。 上げる前に manifest から
+    /// `prev.seg` の長さを外す: 上げた直後 (manifest を書き直す前) に止めた像も開ける。
+    #[test]
+    fn an_open_stopped_right_after_the_prev_seg_upgrade_opens_again() {
+        let dir = std::env::temp_dir().join(format!("enchu_issue1075_manifest_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.to_str().unwrap().to_string();
+        {
+            let mut eng = Engine::create_with_capacity(&path, 1024).unwrap();
+            eng.define_table("t", 1).unwrap();
+            eng.define_himo_in("t", "k", ValueType::Number, 0).unwrap();
+            eng.enable_sync_tables().unwrap();
+            eng.flush().unwrap();
+            eng.persist_tables().unwrap();
+            let eng = Engine::concurrentize_with_oplog(eng, 4 << 20).unwrap();
+            eng.set_peer_id(1);
+            let x = eng.entity_in("t").unwrap();
+            eng.tie_to(x, "t.k", 7u32);
+            eng.delete(x);
+            let y = eng.entity_in("t").unwrap();
+            eng.tie_to(y, "t.k", 8u32);
+            assert_eq!(eng.eid_slot(y), eng.eid_slot(x), "前提: 場所を使い回した");
+            eng.oplog_sync().unwrap();
+        }
+        // 前の形の header と、 前の形の長さ (使い回した場所の最大まで伸びた見かけ) と、 それを覚えた manifest
+        let prev = dir.join("prev.seg");
+        let mut bytes = std::fs::read(&prev).unwrap();
+        bytes[..4].copy_from_slice(b"PRV4");
+        bytes[24..32].fill(0);
+        std::fs::write(&prev, &bytes).unwrap();
+        const OLD_LEN: u64 = 64 << 20;
+        std::fs::OpenOptions::new().write(true).open(&prev).unwrap().set_len(OLD_LEN).unwrap();
+        let mut lens: Vec<(String, u64)> = crate::segments::verify_manifest(&dir).unwrap().expect("前提: manifest がある");
+        lens.retain(|(r, _)| r != "prev.seg");
+        lens.push(("prev.seg".into(), OLD_LEN));
+        crate::segments::write_manifest_entries_for_test(&dir, &lens).unwrap();
+        prev_upgrade_stop::stop_next();
+        assert!(Engine::open_concurrent_with_oplog(&path, 4 << 20).is_err(), "前提: 上げた直後で止めた");
+        assert!(std::fs::metadata(&prev).unwrap().len() < OLD_LEN, "前提: 上げて file が短くなった");
+        assert_eq!(&std::fs::read(&prev).unwrap()[..4], b"PRV5");
+        let eng = Engine::open_concurrent_with_oplog(&path, 4 << 20);
+        assert!(eng.is_ok(), "上げた直後の像を開けない: {:?}", eng.err());
+        drop(eng);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 
     use super::*;
 

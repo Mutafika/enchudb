@@ -56,7 +56,7 @@ pub enum SegmentKind {
     Tomb,
     /// #731: 場所ごとの世代 (1 B / 場所、 `crate::generation`)。 最初に場所を使い回した時に作る (file version 15)。
     Gen,
-    /// 場所を使い回した時の前の住人の記録 (header + log 2 MiB + 32 B / 場所、 `crate::prev_slots`)。 file version 15 の DB だけ、 `gen.seg` と一緒に作る
+    /// 場所を使い回した時の前の住人の記録 (header + log 2 MiB + page の目次 + 使い回した場所の page、 `crate::prev_slots`)。 file version 15 の DB だけ、 `gen.seg` と一緒に作る
     /// (前の binary が作った v15 の DB は開く時に作る)。 packed には入れない
     Prev,
     Himo(u32),
@@ -764,6 +764,28 @@ impl SegmentSet {
             .collect()
     }
 
+    /// #1075: manifest から `kind` の長さを外して書き、 directory を fsync する (その segment を短い file に置き換える前: manifest は
+    /// 長さの下限なので、 置き換えた後に前の長さが残っていると 「途中で切れた写し」 と見て DB を開かない)。 manifest を読めて
+    /// いない (無い / 壊れている = 開く時に確かめない) か、 `kind` が載っていなければ何もしない。
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn forget_manifest_len(&self, kind: SegmentKind) -> io::Result<()> {
+        let mut last = self.last_manifest.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(entries) = last.as_mut() else { return Ok(()) };
+        let rel = kind.rel_path().to_string_lossy().into_owned();
+        if !entries.iter().any(|(r, _)| *r == rel) {
+            return Ok(());
+        }
+        let kept: Vec<(String, u64)> = entries.iter().filter(|(r, _)| *r != rel).cloned().collect();
+        write_manifest_entries(&self.dir, &kept)?;
+        *entries = kept;
+        crate::db_files::sync_dir_plain(&self.dir, "segments.manifest_dir_sync")
+    }
+
+    /// `prev.seg` の path。
+    pub fn prev_path(&self) -> PathBuf {
+        Self::path_of(&self.dir, SegmentKind::Prev)
+    }
+
     /// 現在の segment 長を manifest sidecar (`segments`) に焼く。
     ///
     /// flush の最後に呼ぶ。 「この時点で各 segment はこの長さだった」 という記録で、
@@ -906,6 +928,12 @@ fn manifest_path(dir: &Path) -> PathBuf {
 
 /// #847: 開いたままの DB の書き出しが manifest を作り直す間隔 ([`SegmentSet::write_manifest_paced`])。
 const MANIFEST_PACE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// test 用: manifest を `lens` で書く (前の binary が書いた manifest の像を作る)。
+#[cfg(test)]
+pub(crate) fn write_manifest_entries_for_test(dir: &Path, lens: &[(String, u64)]) -> io::Result<()> {
+    write_manifest_entries(dir, lens)
+}
 
 fn write_manifest_entries(dir: &Path, lens: &[(String, u64)]) -> io::Result<()> {
     let mut out = String::from(MANIFEST_V1);

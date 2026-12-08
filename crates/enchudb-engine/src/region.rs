@@ -224,6 +224,24 @@ impl Region {
         self.len
     }
 
+    /// #1075: 印を page ごとに、 書き出しの段ごとに持たせる (`SegmentMap::track_dirty_pages`)。 grower が無ければ何もしない。
+    pub fn track_dirty_pages(&self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(g) = &self.grower {
+            g.track_dirty_pages();
+        }
+    }
+
+    /// [`Self::mark_dirty`] の、 書き出しの段 `level` を言う版 (`SegmentMap::mark_dirty_level`)。
+    #[inline]
+    pub fn mark_dirty_level(&self, off_in_region: usize, len: usize, level: usize) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(g) = &self.grower {
+            g.mark_dirty_level(self.file_offset + off_in_region, len, level);
+        }
+        let _ = (off_in_region, len, level);
+    }
+
     /// region 内 [off_in_region, off_in_region+len) に書き込んだ事を grower に
     /// 通知 (= dirty range 記録)。 grower が無い場合は no-op。
     ///
