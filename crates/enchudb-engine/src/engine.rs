@@ -19236,7 +19236,7 @@ impl Engine {
                     }
                 );
             }
-            self.tie_to_by_id(row_eid, peer_id_hid, rec.author_peer);
+            self.tie_reserved_by_id(row_eid, peer_id_hid, rec.author_peer);
             // DecodedOp variant を tag (Tie=0, Untie=1, Delete=2, Content=3, Commit=4, Vocab=5, TieNamed=6, TieLeaf=7, TieRef=8, Alias=9)
             // #183: Tie → TieRef へ書き換えて発送した record は payload に合わせて 8。
             let op_type = if sent_as_tie_ref {
@@ -19255,10 +19255,10 @@ impl Engine {
                     enchudb_oplog::oplog::DecodedOp::Alias { .. } => 9,
                 }
             };
-            self.tie_to_by_id(row_eid, op_type_hid, op_type);
+            self.tie_reserved_by_id(row_eid, op_type_hid, op_type);
             // hlc.wall は u64 ms-since-epoch、 下位 32bit のみ保持 (= ~50 日サイクル
             // で wrap するが、 lsn 順序で query するので debug/filter 程度の用途)
-            self.tie_to_by_id(row_eid, hlc_wall_lo_hid, rec.hlc.wall as u32);
+            self.tie_reserved_by_id(row_eid, hlc_wall_lo_hid, rec.hlc.wall as u32);
             #[cfg(not(target_arch = "wasm32"))]
             let in_ring = match ring_slot {
                 // 試験: payload をどこにも書けなかった行 (#985: 覚えはその行を数えない)
@@ -19266,7 +19266,7 @@ impl Engine {
                 _ if payload_fault => true,
                 Some((r, at_hid, off)) => match r.write(off, lsn, &wire_payload) {
                     Ok(handle) => {
-                        self.tie_to_by_id(row_eid, at_hid, handle);
+                        self.tie_reserved_by_id(row_eid, at_hid, handle);
                         true
                     }
                     Err(e) => {
@@ -19291,7 +19291,7 @@ impl Engine {
             // lsn を commit marker にすると 「索引に載っている row は必ず完成している」
             // が成立する。 engine 内の `set_cell` (値 → HLC の順) と同じ規則で、
             // 逆順にすると 「識別子だけ新しい」 窓ができる、 も同じ。
-            self.tie_to_by_id(row_eid, lsn_hid, lsn);
+            self.tie_reserved_by_id(row_eid, lsn_hid, lsn);
             // #843: ring の行のいちばん新しい版数を覚える (止まった周が ring を読み直さないため)
             self.ring_newest.lock().unwrap_or_else(|p| p.into_inner()).note(rec.hlc);
             // #985: 版数の最小の覚えも (lsn を書いた後に触る = 触る前に始まった読み直しはこの行を見る)。 読み直しと同じ読み (行の
@@ -33183,6 +33183,36 @@ impl Engine {
         self.note_local_card(eid, himo_id, || crate::pk_former::Card::Value(value), hlc);
         self.note_local_name(eid, himo_id, value, hlc);
         Ok(())
+    }
+
+    /// #1018 (0.39): bridge が `_sync_ops` の行 (予約の表、 bridge が払い出して lsn を書くまで bridge だけが書く行) の Number の列に
+    /// 書く。 [`Self::try_tie_to_by_id`] の予約の表の道と同じ書き込み (列の幅・列の場所の確保・行の lock の下の `set_cell_in`、 版数は
+    /// `Hlc::ZERO`、 WAL に積まない) から、 予約の表の行で答えの変わらない確かめを除いた形:
+    /// - 世代の照合 (`app_slot` と、 lock の下の `lock_app_row` の照合のやり直し): 予約の表は世代を持たない (場所の世代は 0 のまま、
+    ///   `crate::generation` の doc) ので、 照合はいつも通る
+    /// - 別名 (#612): 畳むのはアプリの表の行だけ
+    /// - 名前の記録と名前の束ね (`note_local_name` / `note_local_card`): 予約の表は主キーを持たず、 行を名前で束ねない
+    /// - 回収する辞書の押さえ: Number の列は辞書を使わない
+    /// - #1066 の断り: 予約の表の行は断らない
+    ///
+    /// 前はアプリの書き込みの道を通り、 bridge の 1 record (5 列) で 0.37.4 より 1 件あたり 4,000 命令ほど多かった (lock の下の照合の
+    /// やり直し・束ねの filter の読み、 #1018 の内訳の 2)。
+    fn tie_reserved_by_id(&self, eid: enchudb_oplog::EntityId, himo_id: u16, value: impl CellValue) {
+        let hid = himo_id as usize;
+        debug_assert!(self.himo_is_in_engine_internal_table(hid), "予約の表の紐 {himo_id} でない");
+        debug_assert!(!self.vocab_tracks(hid), "予約の表の Number の列 {himo_id} でない");
+        self.check_writable();
+        let slot = self.slot_unchecked(eid);
+        let Some(value) = self.cell_value(value) else { return };
+        if !self.fits(hid, value) || self.ensure_cell_room(hid, slot).is_err() {
+            return;
+        }
+        let row = self.row_locks.write(slot);
+        let written = self.set_cell_in(Some(&row), slot, himo_id, value, enchudb_oplog::Hlc::ZERO);
+        drop(row);
+        if !written {
+            self.warn_local_write_rejected(slot, himo_id, enchudb_oplog::Hlc::ZERO);
+        }
     }
 
     /// 定義済みの紐にentity参照を張る。&selfで呼べる。
