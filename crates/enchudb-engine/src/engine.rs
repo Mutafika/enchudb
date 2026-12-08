@@ -1129,7 +1129,6 @@ type TablesSidecar = (Vec<TableDef>, Vec<OrderDecl>, Vec<u16>, Vec<AnswerDecl>, 
 ///   his_magic: "HIS1" (4)
 ///   his_count: u32
 ///   [(himo: u32, horizon: u64)] × his_count
-
 fn serialize_history_decls(decls: &[HistDecl], out: &mut Vec<u8>) {
     if decls.is_empty() {
         return;

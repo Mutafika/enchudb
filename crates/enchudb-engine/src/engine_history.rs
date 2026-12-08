@@ -190,6 +190,8 @@ impl Engine {
         #[cfg(not(target_arch = "wasm32"))]
         if matches!(self.backing, Backing::Segments(_)) {
             let _def = self.himo_def_lock.lock().unwrap_or_else(|p| p.into_inner());
+            // header は backing 越しに書く。 書き込みの lock で header の他の書き手 (layout を書きで取る) と並べる
+            #[allow(clippy::readonly_write_lock)]
             let layout = self.layout.write().unwrap();
             let buf = self.backing.header_mut(layout.header_size);
             let cur = u32::from_le_bytes(buf[H_VERSION..H_VERSION + 4].try_into().unwrap());

@@ -95,7 +95,6 @@ fn as_of_between_and_all() {
     let e = t.for_system_time_as_of(starts - 1).get(a, "status").unwrap_err();
     assert!(e.to_string().contains("before the kept history"), "{e}");
     assert!(matches!(then.get(a, "nope"), Err(TemporalError::Schema(_))));
-    drop(t);
     drop(db);
     let _ = std::fs::remove_dir_all(&path);
 }
@@ -135,7 +134,6 @@ fn delete_history_before() {
     assert!(vs[0].from_horizon && vs.iter().skip(1).all(|v| !v.from_horizon), "{vs:?}");
     assert!(vs.len() < 13, "古い版が残った: {vs:?}");
     assert_eq!(vs.last().unwrap().value, Some(Value::Number(100 + 110)));
-    drop(t);
     drop(db);
     let _ = std::fs::remove_dir_all(&path);
 }
