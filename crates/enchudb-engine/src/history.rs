@@ -1428,8 +1428,15 @@ impl HistCol {
     }
 
     /// entry `idx` (flags の立った物だけ。 `VOID` も返す)。 区間が無い / 捨てた位置は None。
+    ///
+    /// 境より前は区間の pointer を読まない: 古い区間を捨てる側は境を見せてから世代を進め、 前の世代の読み手だけを待って区間を外す。
+    /// 世代を進めた後に掴んだ読み手も、 鎖をたどる時に境より前の entry を先読みする (`floor` は prev と飛び先を両方先に読む) ので、
+    /// pointer を読んだ後に外されると外した map を読む
     #[inline]
     fn valid(&self, idx: u32) -> Option<Entry> {
+        if idx < self.boundary() {
+            return None;
+        }
         let m = self.sec(idx >> self.shift)?;
         let off = (idx & ((1 << self.shift) - 1)) as usize * ENTRY;
         if off + ENTRY > m.committed() {
