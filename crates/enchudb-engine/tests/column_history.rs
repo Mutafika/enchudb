@@ -586,8 +586,8 @@ fn declarations_that_are_refused() {
 #[test]
 fn standalone_flush_then_crash_keeps_history() {
     // 子 process: 単独で開いて flush した後に書き、 閉じずに落ちる (abort)
-    if let Ok(dir) = std::env::var("SPINW_FLUSHCRASH_CHILD") {
-        let a: EntityId = std::env::var("SPINW_ROW").unwrap().parse().unwrap();
+    if let Ok(dir) = std::env::var("COLHIST_FLUSHCRASH_CHILD") {
+        let a: EntityId = std::env::var("COLHIST_ROW").unwrap().parse().unwrap();
         let mut eng = Engine::open_standalone(&dir).unwrap();
         eng.flush().unwrap();
         eng.tie_to(a, V, 2u32);
@@ -604,8 +604,8 @@ fn standalone_flush_then_crash_keeps_history() {
     };
     let st = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "standalone_flush_then_crash_keeps_history", "--nocapture", "--test-threads", "1"])
-        .env("SPINW_FLUSHCRASH_CHILD", p.to_str().unwrap())
-        .env("SPINW_ROW", a.to_string())
+        .env("COLHIST_FLUSHCRASH_CHILD", p.to_str().unwrap())
+        .env("COLHIST_ROW", a.to_string())
         .status()
         .unwrap();
     assert!(!st.success(), "前提: 子が落ちた");
@@ -1290,7 +1290,7 @@ fn drop_while_writers_and_readers_run() {
 /// 始まりより後の書き込みは残り、 各行の最新 = cell、 始まりの時点の答えは捨てる前と同じ。
 #[test]
 fn drop_then_crash_replays_only_after_the_horizon() {
-    if let Ok(dir) = std::env::var("SPINW_DROPCRASH_CHILD") {
+    if let Ok(dir) = std::env::var("COLHIST_DROPCRASH_CHILD") {
         let eng = reopen(Path::new(&dir));
         let rows: Vec<EntityId> = (0..ROWS).map(|_| eng.entity_in("t").unwrap()).collect();
         for k in 0..12u32 {
@@ -1317,7 +1317,7 @@ fn drop_then_crash_replays_only_after_the_horizon() {
     drop(create_sections(&p, false, Some(4)));
     let st = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "drop_then_crash_replays_only_after_the_horizon", "--nocapture", "--test-threads", "1"])
-        .env("SPINW_DROPCRASH_CHILD", p.to_str().unwrap())
+        .env("COLHIST_DROPCRASH_CHILD", p.to_str().unwrap())
         .status()
         .unwrap();
     assert!(!st.success(), "前提: 子が落ちた");
@@ -1359,8 +1359,8 @@ fn drop_then_crash_replays_only_after_the_horizon() {
 #[test]
 #[cfg(feature = "crashsim")]
 fn crash_in_the_middle_of_dropping() {
-    if let Ok(dir) = std::env::var("SPINW_DROPMID_CHILD") {
-        let at: u8 = std::env::var("SPINW_DROPMID_AT").unwrap().parse().unwrap();
+    if let Ok(dir) = std::env::var("COLHIST_DROPMID_CHILD") {
+        let at: u8 = std::env::var("COLHIST_DROPMID_AT").unwrap().parse().unwrap();
         let eng = reopen(Path::new(&dir));
         let rows: Vec<EntityId> = (0..ROWS).map(|_| eng.entity_in("t").unwrap()).collect();
         let mut times = Vec::new();
@@ -1389,8 +1389,8 @@ fn crash_in_the_middle_of_dropping() {
         drop(create_sections(&p, false, Some(4)));
         let st = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "crash_in_the_middle_of_dropping", "--nocapture", "--test-threads", "1"])
-            .env("SPINW_DROPMID_CHILD", p.to_str().unwrap())
-            .env("SPINW_DROPMID_AT", at.to_string())
+            .env("COLHIST_DROPMID_CHILD", p.to_str().unwrap())
+            .env("COLHIST_DROPMID_AT", at.to_string())
             .status()
             .unwrap();
         assert!(!st.success(), "前提: 子が落ちた ({at})");
@@ -1526,7 +1526,7 @@ fn drop_survives_reopen() {
 /// 落ちた後の繋ぎ直しは値の変わらない entry (書き直し) を外す (`VOID`): 数えた entry の数は変更の数。
 #[test]
 fn crash_relink_voids_rewrites() {
-    if let Ok(dir) = std::env::var("SPINW_REWRITE_CHILD") {
+    if let Ok(dir) = std::env::var("COLHIST_REWRITE_CHILD") {
         let eng = reopen(Path::new(&dir));
         let a = eng.entity_in("t").unwrap();
         eng.tie_to(a, V, 1u32);
@@ -1542,7 +1542,7 @@ fn crash_relink_voids_rewrites() {
     drop(create(&p, false));
     let st = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "crash_relink_voids_rewrites", "--nocapture", "--test-threads", "1"])
-        .env("SPINW_REWRITE_CHILD", p.to_str().unwrap())
+        .env("COLHIST_REWRITE_CHILD", p.to_str().unwrap())
         .status()
         .unwrap();
     assert!(!st.success(), "前提: 子が落ちた");
@@ -1591,7 +1591,7 @@ fn drop_stops_at_the_settled_line_while_a_write_is_in_flight() {
 /// 前の値として続け (b の外しを 「最初の値なし」 として落とさない)、 WAL の再生の書き直しは土台と同じ値なので足さない。
 #[test]
 fn drop_then_crash_keeps_rewrites_and_removals() {
-    if let Ok(dir) = std::env::var("SPINW_DROPREWRITE_CHILD") {
+    if let Ok(dir) = std::env::var("COLHIST_DROPREWRITE_CHILD") {
         let eng = reopen(Path::new(&dir));
         let a = eng.entity_in("t").unwrap();
         let b = eng.entity_in("t").unwrap();
@@ -1620,7 +1620,7 @@ fn drop_then_crash_keeps_rewrites_and_removals() {
     drop(create_sections(&p, false, Some(4)));
     let st = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "drop_then_crash_keeps_rewrites_and_removals", "--nocapture", "--test-threads", "1"])
-        .env("SPINW_DROPREWRITE_CHILD", p.to_str().unwrap())
+        .env("COLHIST_DROPREWRITE_CHILD", p.to_str().unwrap())
         .status()
         .unwrap();
     assert!(!st.success(), "前提: 子が落ちた");
@@ -1682,16 +1682,16 @@ mod marks {
     fn run_child(test: &str, p: &Path, rounds: u32, ckpt_at: u32, drop_at: Option<u32>) {
         let st = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", test, "--nocapture", "--test-threads", "1"])
-            .env("SPINW_MARK_CHILD", p.to_str().unwrap())
-            .env("SPINW_MARK_ARGS", format!("{rounds} {ckpt_at} {}", drop_at.map_or(-1, i64::from)))
+            .env("COLHIST_MARK_CHILD", p.to_str().unwrap())
+            .env("COLHIST_MARK_ARGS", format!("{rounds} {ckpt_at} {}", drop_at.map_or(-1, i64::from)))
             .status()
             .unwrap();
         assert!(!st.success(), "前提: 子が落ちた");
     }
 
     fn maybe_child() {
-        if let Ok(dir) = std::env::var("SPINW_MARK_CHILD") {
-            let a: Vec<i64> = std::env::var("SPINW_MARK_ARGS").unwrap().split(' ').map(|x| x.parse().unwrap()).collect();
+        if let Ok(dir) = std::env::var("COLHIST_MARK_CHILD") {
+            let a: Vec<i64> = std::env::var("COLHIST_MARK_ARGS").unwrap().split(' ').map(|x| x.parse().unwrap()).collect();
             child(Path::new(&dir), a[0] as u32, a[1] as u32, (a[2] >= 0).then_some(a[2] as u32));
         }
     }
@@ -1829,7 +1829,7 @@ mod marks {
 #[test]
 #[cfg(feature = "crashsim")]
 fn crash_after_a_rolled_back_write_relinks_the_slot() {
-    if let Ok(dir) = std::env::var("SPINW_ROLLBACK_CHILD") {
+    if let Ok(dir) = std::env::var("COLHIST_ROLLBACK_CHILD") {
         let eng = reopen(Path::new(&dir));
         let a = eng.entity_in("t").unwrap();
         eng.tie_to(a, V, 1u32);
@@ -1845,7 +1845,7 @@ fn crash_after_a_rolled_back_write_relinks_the_slot() {
     drop(create(&p, false));
     let st = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "crash_after_a_rolled_back_write_relinks_the_slot", "--nocapture", "--test-threads", "1"])
-        .env("SPINW_ROLLBACK_CHILD", p.to_str().unwrap())
+        .env("COLHIST_ROLLBACK_CHILD", p.to_str().unwrap())
         .status()
         .unwrap();
     assert!(!st.success(), "前提: 子が落ちた");
