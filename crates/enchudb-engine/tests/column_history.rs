@@ -15,6 +15,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// 子 process を落とす (閉じずに死ぬ。 page cache は残る)。 abort にしないのは core を吐かせないため: heads の予約 (場所の全部 × 32 B
+/// = 128 GiB の NORESERVE) を抱えた process の core は、 core を pipe で受ける machine (CI の runner) で長くかかって disk を埋める
+fn die() -> ! {
+    #[cfg(unix)]
+    unsafe {
+        libc::_exit(101)
+    }
+    #[cfg(not(unix))]
+    std::process::abort()
+}
+
 const CAP: usize = 4 * 1024 * 1024;
 const V: &str = "t.v";
 const W: &str = "t.w";
@@ -592,7 +603,7 @@ fn standalone_flush_then_crash_keeps_history() {
         eng.flush().unwrap();
         eng.tie_to(a, V, 2u32);
         eng.tie_to(a, V, 3u32);
-        std::process::abort();
+        die();
     }
     let s = Scratch::new("flushcrash");
     let p = s.db();
@@ -1310,7 +1321,7 @@ fn drop_then_crash_replays_only_after_the_horizon() {
             eng.tie_to(e, V, 4u32);
         }
         std::fs::write(Path::new(&dir).join("want.txt"), format!("{} {mid} {}", r.horizon, want.join(","))).unwrap();
-        std::process::abort();
+        die();
     }
     let s = Scratch::new("dropcrash");
     let p = s.db();
@@ -1535,7 +1546,7 @@ fn crash_relink_voids_rewrites() {
         eng.tie_to(a, V, 2u32);
         eng.tie_to(a, V, 3u32);
         std::fs::write(Path::new(&dir).join("row.txt"), a.to_string()).unwrap();
-        std::process::abort();
+        die();
     }
     let s = Scratch::new("rewritecrash");
     let p = s.db();
@@ -1613,7 +1624,7 @@ fn drop_then_crash_keeps_rewrites_and_removals() {
         eng.tie_to(a, V, 3u32);
         eng.untie(b, V);
         std::fs::write(Path::new(&dir).join("rows.txt"), format!("{a} {b} {}", r.horizon)).unwrap();
-        std::process::abort();
+        die();
     }
     let s = Scratch::new("droprewrite");
     let p = s.db();
@@ -1676,7 +1687,7 @@ mod marks {
             }
         }
         std::fs::write(dir.join("answers.txt"), lines.join("\n")).unwrap();
-        std::process::abort();
+        die();
     }
 
     fn run_child(test: &str, p: &Path, rounds: u32, ckpt_at: u32, drop_at: Option<u32>) {
@@ -1838,7 +1849,7 @@ fn crash_after_a_rolled_back_write_relinks_the_slot() {
         eng.history_test_fail_next_cell_write(V).unwrap();
         eng.tie_to(a, V, 3u32);
         std::fs::write(Path::new(&dir).join("row.txt"), a.to_string()).unwrap();
-        std::process::abort();
+        die();
     }
     let s = Scratch::new("rollbackcrash");
     let p = s.db();
