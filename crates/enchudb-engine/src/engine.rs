@@ -1120,12 +1120,12 @@ fn serialize_tables_with(
 type OrderDecl = (u16, u16, Vec<u64>);
 /// 宣言された答え 1 つ: (名前, 形)。
 type AnswerDecl = (String, crate::live::AnswerSpec);
-/// 履歴の宣言 1 つ: (紐, 地平 = 宣言の時刻 (`crate::history::pack`))。
+/// 履歴の宣言 1 つ: (紐, 始まり = 宣言の時刻 (`crate::history::pack`))。
 pub(crate) type HistDecl = (u16, u64);
 /// `{db}/tables` の中身: (table 定義, 並びの索引の宣言, 位置の印を持つ紐, 宣言された答え, 履歴の宣言)。
 type TablesSidecar = (Vec<TableDef>, Vec<OrderDecl>, Vec<u16>, Vec<AnswerDecl>, Vec<HistDecl>);
 
-/// 履歴の宣言 ([`Engine::declare_history`]、 スピン 案 W の試作)。 ANS1 の後ろ (= 書いた物の末尾)。 宣言が無ければ書かない。
+/// 履歴の宣言 ([`Engine::declare_history`])。 ANS1 の後ろ (= 書いた物の末尾)。 宣言が無ければ書かない。
 ///   his_magic: "HIS1" (4)
 ///   his_count: u32
 ///   [(himo: u32, horizon: u64)] × his_count
@@ -1821,7 +1821,7 @@ pub(crate) struct LocalApply<'a> {
     intents: Intents<'a>,
     /// `IN_LOCAL_APPLY` を上げたか
     counted: bool,
-    /// スピン 案 W の試作: 書きかけを数えている履歴の列 (WAL に積む前 = HLC を取る前から、 当て終えるまで。 確定の線
+    /// 列の履歴: 書きかけを数えている履歴の列 (WAL に積む前 = HLC を取る前から、 当て終えるまで。 確定の線
     /// `HistCol::settled` がこの書き込みの時刻を越えない)。 宣言の無い列では空 (確保しない)
     #[cfg(not(target_arch = "wasm32"))]
     hist: Option<&'a crate::history::HistCol>,
@@ -3044,7 +3044,7 @@ pub mod write_out_hook {
         DeleteGateLeft,
         /// 0.37: `body_msync` が本体を書き出し終えた後 (書き出しが届かせた bridge の位置を置く前)
         WrittenOut,
-        /// スピン 案 W の試作: 本体の書き出しの最後、 tomb.seg の後・履歴の置き場 (`hist/`) を書き出す前
+        /// 列の履歴: 本体の書き出しの最後、 tomb.seg の後・履歴の置き場 (`hist/`) を書き出す前
         BeforeHistory,
         /// #731: v15 に移る時、 `gen.seg` を書き出した後 (header に場所の bit と version 15 を書く前)
         GenerationsBeforeHeader,
@@ -16194,7 +16194,7 @@ pub struct Engine {
     live: std::sync::Arc<crate::live::LiveRegistry>,
     /// 宣言された答え (`declare_answer`): 名前・形・engine が持つ購読。 形は `{db}/tables` の `ANS1` に保存する。
     answers: std::sync::Mutex<Vec<AnswerEntry>>,
-    /// 履歴を宣言した列 (`declare_history`、 スピン 案 W の試作)。 宣言の無い engine は atomic 1 回で抜ける
+    /// 履歴を宣言した列 (`declare_history`)。 宣言の無い engine は atomic 1 回で抜ける
     hist: crate::history::Histories,
     /// 行ごとの書き込みの版 (#206 / #135)。 cell を書く経路は全部ここを握る (`crate::row_lock`)。
     row_locks: crate::row_lock::RowLocks,
@@ -17179,7 +17179,7 @@ impl Engine {
         let eng = eng.relog_before_standalone_session(path, wal_len)?;
         // #976 の読み直し 2 [B2]: WAL を再生しない open は、 記録から戻した所で前の住人の後始末が揃う (`prev.seg` の周期を進め始める)
         eng.finish_open_restores();
-        // スピン 案 W の試作: 再生の後に履歴の集まりを cell と揃える (この後の書き出しが届かせる)
+        // 列の履歴: 再生の後に履歴の集まりを cell と揃える (この後の書き出しが届かせる)
         eng.settle_history_at_open();
         Ok(eng)
     }
@@ -18857,7 +18857,7 @@ impl Engine {
     /// 書けない (この build phase の残り・`open_standalone`・`concurrentize` (WAL なし)・`from_bytes` / wasm の書き込みは
     /// `FaultKind::NoWal` で断る)。 版数の無い初期の行が要るなら、 有効にする前に書く。
     pub fn enable_sync_tables(&mut self) -> Result<(), String> {
-        // スピン 案 W の試作: 履歴を宣言した DB は sync しない (次の切れ)
+        // 列の履歴: 履歴を宣言した DB は sync しない (次の切れ)
         #[cfg(not(target_arch = "wasm32"))]
         if self.hist.any() {
             return Err("enable_sync_tables: the DB has history columns (declare_history), which do not sync yet".into());
@@ -37849,7 +37849,7 @@ impl Engine {
                 // 読み直し 2 [B1] / [B2] / [R2]: 再生が生かした場所の使い回しが外した別名を外し、 版数の索引を捨て、 `prev.seg` の周期を
                 // 進め始める
                 eng.finish_open_restores();
-                // スピン 案 W の試作: 再生の後に履歴の集まりを cell と揃える (この後の書き出しが届かせる)
+                // 列の履歴: 再生の後に履歴の集まりを cell と揃える (この後の書き出しが届かせる)
                 eng.settle_history_at_open();
                 // #451: 本体にあって oplog / `_sync_ops` に無い自分の write を作り直して載せる (下の書き出しが届かせる)
                 let relogged = eng.relog_unlogged_writes(&w);
@@ -37890,7 +37890,7 @@ impl Engine {
                 eng.finish_reconcile(Some(&w));
                 eng.finish_prev_restores();
                 eng.finish_open_restores();
-                // スピン 案 W の試作: 再生の後に履歴の集まりを cell と揃える (この後の書き出しが届かせる)
+                // 列の履歴: 再生の後に履歴の集まりを cell と揃える (この後の書き出しが届かせる)
                 eng.settle_history_at_open();
                 let relogged = eng.relog_unlogged_writes(&w);
                 eng.generations().forget_relog_gens();
@@ -39065,7 +39065,7 @@ impl Engine {
                 eng.finish_reconcile(Some(&w));
                 eng.finish_prev_restores();
                 eng.finish_open_restores();
-                // スピン 案 W の試作: 再生の後に履歴の集まりを cell と揃える (この後の書き出しが届かせる)
+                // 列の履歴: 再生の後に履歴の集まりを cell と揃える (この後の書き出しが届かせる)
                 eng.settle_history_at_open();
                 let relogged = eng.relog_unlogged_writes(&w);
                 eng.generations().forget_relog_gens();
@@ -39089,7 +39089,7 @@ impl Engine {
                 eng.finish_reconcile(Some(&w));
                 eng.finish_prev_restores();
                 eng.finish_open_restores();
-                // スピン 案 W の試作: 再生の後に履歴の集まりを cell と揃える (この後の書き出しが届かせる)
+                // 列の履歴: 再生の後に履歴の集まりを cell と揃える (この後の書き出しが届かせる)
                 eng.settle_history_at_open();
                 let relogged = eng.relog_unlogged_writes(&w);
                 eng.generations().forget_relog_gens();
@@ -39512,7 +39512,7 @@ impl Engine {
         // #833: 裏の thread を持つ engine を値で受けた = `Arc` から取り出されている (thread は前の住所を指したまま)
         assert!(!eng.moved_out_of_arc(), "{MOVED_OUT_OF_ARC}");
 
-        // スピン 案 W の試作: WAL の時計を履歴の時計より先へ (WAL の無い session が engine の時計で付けた時刻は壁時計より先に出うる。
+        // 列の履歴: WAL の時計を履歴の時計より先へ (WAL の無い session が engine の時計で付けた時刻は壁時計より先に出うる。
         // 後の WAL の書き込みの時刻が、 同じ行の前の entry より戻らないように)
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(wal) = oplog.as_ref() {
@@ -40578,7 +40578,7 @@ impl Engine {
         }
         // tomb.seg (列の段の後に置いた tombstone と、 使い回しが 0 にした所)
         self.write_out_tombs(set, all, true)?;
-        // 履歴の置き場 (スピン 案 W の試作)。 列の後 (電源断の後の食い違いは開く時の突き合わせが揃える)
+        // 履歴の置き場 。 列の後 (電源断の後の食い違いは開く時の突き合わせが揃える)
         #[cfg(feature = "crashsim")]
         write_out_hook::call(write_out_hook::Phase::BeforeHistory);
         self.write_out_history(all || catch_up)?;
@@ -41074,7 +41074,7 @@ impl Engine {
         if self.is_readonly() {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "enable_vocab_reclaim: readonly open"));
         }
-        // スピン 案 W の試作: 履歴を宣言した Tag の列があれば断る (語の番号が使い回されると、 履歴の値が別の語を指す。 宣言の時と同じ)
+        // 列の履歴: 履歴を宣言した Tag の列があれば断る (語の番号が使い回されると、 履歴の値が別の語を指す。 宣言の時と同じ)
         #[cfg(not(target_arch = "wasm32"))]
         if self.hist.declared().iter().any(|&h| self.value_types.get(h as usize) == Some(&ValueType::Tag)) {
             return Err(io::Error::new(
@@ -41487,7 +41487,7 @@ impl Engine {
         if let Backing::Segments(set) = &self.backing {
             set.write_manifest()?;
         }
-        // スピン 案 W の試作: 閉じる時に履歴の場所ごとの最新を置く (開く時に貼る)
+        // 列の履歴: 閉じる時に履歴の場所ごとの最新を置く (開く時に貼る)
         if closing {
             self.persist_history_heads();
         }

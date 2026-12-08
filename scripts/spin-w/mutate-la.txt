@@ -1,5 +1,0 @@
-baseline: pass 148 秒 → 1 run の上限 475 秒
-  killed 147s            R5 宣言の間に 「履歴なし」 を見た書き込みを見直さない
-  killed 128s            R6 書きかけを WAL に積む前から数えない (LocalApply で数えない)
-  killed 155s            LocalApply が 2 本目からの履歴の列の書きかけを終えない
-killed 3 / survived 0 / その他 0

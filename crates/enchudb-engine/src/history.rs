@@ -1,4 +1,4 @@
-//! 履歴 (スピン 案 W の試作、 branch `proto/spin-w`): 宣言した列 (`Engine::declare_history`) の書き込みを、 カード (identity =
+//! 列の履歴 (SQL:2011 の system-versioned の列): 宣言した列 (`Engine::declare_history`) の書き込みを、 行 (identity =
 //! eid の世代 | 場所) ごとの集まりとして持つ。
 //!
 //! - **本体 = identity ごとの書き込みの集まり** (時刻, 値)。 列 (cell) と円柱は集まりから作る今の値のキャッシュで、 今まで通り
@@ -11,7 +11,7 @@
 //! - 時刻 = WAL の record の HLC を詰めた数 ([`pack`]) + 更新の回数 (`depth` = その identity のその列の何回目の entry か、
 //!   宣言の時の値 (`BASE`) / 最初の entry が 0)
 //! - 同じ書き込みは (identity, 列, 時刻) で 1 つ: 足す前に同じ時刻の entry を探して、 あれば足さない (WAL の再生・当て直し)
-//! - デッキ単位の読み (時点 t に 「列 = v」 だったカードの束) は、 値ごとの差分の並び (時刻, eid, 入った / 出た) を **最初に
+//! - 時点の等値の読み (時点 t に 「列 = v」 だった行の集まり) は、 値ごとの差分の並び (時刻, eid, 入った / 出た) を **最初に
 //!   見た時に** entry を全部なめて作り、 後は書き手が足す ([`HistCol::pull_at`])。 見ていない値は並べない
 //!
 //! ## 時刻の分からない entry (`OBSERVED`)
@@ -76,11 +76,11 @@ pub mod flag {
     pub const FIRST: u32 = 0x20;
     /// 行の削除で外れた
     pub const DELETE: u32 = 0x10;
-    /// 宣言の時に在った値 (時刻 = 宣言の時刻 = 地平)
+    /// 宣言の時に在った値 (時刻 = 宣言の時刻 = 始まり)
     pub const BASE: u32 = 0x08;
     /// 開く時の突き合わせで捨てた entry (cell に届かなかった書き込み)。 鎖から外す
     pub const VOID: u32 = 0x04;
-    /// 使わない (前の試作の 「溜めた」 印。 file の上では立たない。 繋ぎ直しは落とす)
+    /// 使わない (前の形の 「溜めた」 印。 file の上では立たない。 繋ぎ直しは落とす)
     pub const PEND: u32 = 0x02;
     /// 書き手が糸なしで足した entry (場所は `jump` に置く)。 裏の係か読み手が位置の順に繋いで落とす (`HistCol::catch_up`)
     pub const LAZY: u32 = 0x01;
@@ -101,7 +101,7 @@ pub fn unpack(t: u64) -> enchudb_oplog::Hlc {
 pub enum HistError {
     /// 紐が無い / 履歴を宣言していない
     NotDeclared,
-    /// 時点が地平 (宣言の時刻) より前
+    /// 時点が始まり (宣言の時刻) より前
     TooOld { horizon: u64 },
     /// readonly で開いた process で、 場所ごとの最新を戻せなかった (書き手が開いている / きれいに閉じていない)。 繋ぎ直せない (entry を
     /// 書く) ので答えない (前は 「値なし」 を Ok で返した)
@@ -114,7 +114,7 @@ impl From<TooOld> for HistError {
     }
 }
 
-/// 時点が地平 (宣言の時刻) より前: その時点の値は持っていない。
+/// 時点が始まり (宣言の時刻) より前: その時点の値は持っていない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TooOld {
     pub horizon: u64,
@@ -455,8 +455,8 @@ impl std::hash::Hasher for U64Hash {
     }
 }
 
-/// 測り用の数え口 (`--features spin-w-bench` の build だけ)。 thread ごとに数える (裏の係の分は入らない)。
-#[cfg(feature = "spin-w-bench")]
+/// 測り用の数え口 (`--features column-history-bench` の build だけ)。 thread ごとに数える (裏の係の分は入らない)。
+#[cfg(feature = "column-history-bench")]
 pub mod probe {
     use std::cell::Cell;
     thread_local! {
@@ -478,13 +478,13 @@ pub mod probe {
     }
 }
 
-#[cfg(feature = "spin-w-bench")]
+#[cfg(feature = "column-history-bench")]
 macro_rules! probe {
     ($c:ident, $n:expr) => {
         probe::bump(&probe::$c, $n)
     };
 }
-#[cfg(not(feature = "spin-w-bench"))]
+#[cfg(not(feature = "column-history-bench"))]
 macro_rules! probe {
     ($c:ident, $n:expr) => {};
 }
@@ -564,7 +564,7 @@ pub struct HistCol {
     dir: PathBuf,
     /// 場所を取った entry の数 (書きかけを含む)
     len: Pad<AtomicU32>,
-    /// 地平 (宣言の時刻、 古い区間を捨てたら捨てた entry の時刻の最大)。 これより前の時点は答えない
+    /// 始まり (宣言の時刻、 古い区間を捨てたら捨てた entry の時刻の最大)。 これより前の時点は答えない
     horizon: AtomicU64,
     /// 見た最大の時刻 (時刻の分からない entry に付ける今)
     clock: AtomicU64,
@@ -608,15 +608,15 @@ pub struct HistCol {
     settled: Pad<AtomicU64>,
     /// 書いた entry の時刻の最大 (書き手が RMW なしで上げる。 時計の読みは末尾をなめない)
     top: Pad<AtomicU64>,
-    /// 古い区間を捨てた列 (WAL の再生が地平以前の record を足さない)
+    /// 古い区間を捨てた列 (WAL の再生が始まり以前の record を足さない)
     trimmed: AtomicBool,
     /// heads を変えた場所 (前の印から。 繋ぐ lock の下で足す)。 書き出しで差分の log に書き足す
     head_dirty: Mutex<Vec<u32>>,
-    /// デッキの log に書き足す待ち (繋ぐ lock の下で足す)
+    /// 値の行集合の log に書き足す待ち (繋ぐ lock の下で足す)
     deck_pending: Mutex<Vec<DeckOp>>,
     /// 書き出した印: heads の差分の log がこの位置まで (この位置より前の entry は繋いで書き出した)
     mark: AtomicU32,
-    /// デッキの log の印 (None = log が無い / 読めなかった)
+    /// 値の行集合の log の印 (None = log が無い / 読めなかった)
     deck_mark: Mutex<Option<u32>>,
     /// 開く時に log から読んでいない並び (値 → log の件の (offset, 長さ))。 最初に問われた時に読む (開く時に全部を読まない)
     deck_lazy: Mutex<HashMap<u64, Vec<(u64, u32)>>>,
@@ -643,14 +643,14 @@ impl Drop for HistCol {
     }
 }
 
-/// 案 E の係が動き出す遅れ (件) と、 末尾から空けておく件数。 書き手の書いている所に近づくと cache line を取り合う (書き手が遅くなる)。
+/// 繋ぐ係が動き出す遅れ (件) と、 末尾から空けておく件数。 書き手の書いている所に近づくと cache line を取り合う (書き手が遅くなる)。
 /// 読み手は末尾まで自分で繋ぐ。
 const LINKER_START: u32 = 4096;
 const LINKER_GAP: u32 = 256;
-/// 案 E の係が lock を握ったまま繋ぐ件数の上限 (読み手を待たせる長さ)。
+/// 繋ぐ係が lock を握ったまま繋ぐ件数の上限 (読み手を待たせる長さ)。
 const LINK_CHUNK: u32 = 256;
 
-/// 案 E の値ごとの差分の並び: 差分 (時刻の順) と、 差分の位置 i の時点の束 (eid の昇順) の控え。
+/// 値ごとの差分の並び: 差分 (時刻の順) と、 差分の位置 i の時点の束 (eid の昇順) の控え。
 #[derive(Default, Clone)]
 struct EDeck {
     diffs: Vec<Diff>,
@@ -740,7 +740,7 @@ impl EDeck {
         EDeck { diffs, snaps, floor: 0 }
     }
 
-    /// 時刻 `h` 以下の差分を最初の束に畳む (古い区間を捨てた時: 地平 h 以後の答えは同じ)。
+    /// 時刻 `h` 以下の差分を最初の束に畳む (古い区間を捨てた時: 始まり h 以後の答えは同じ)。
     fn compact(&mut self, h: u64, kmin: usize) {
         let k = self.diffs.partition_point(|x| x.time <= h);
         if k == 0 {
@@ -823,7 +823,7 @@ fn read_records(b: &[u8], from: usize) -> Vec<(u32, &[u8], usize)> {
 const HLOG_MAGIC: &[u8; 4] = b"HIL1";
 const HLOG_HEADER: usize = 32;
 const HLOG_DELTA: u32 = 1;
-/// デッキの log の header と件の種類。
+/// 値の行集合の log の header と件の種類。
 const DECK_MAGIC: &[u8; 4] = b"HDK1";
 const DECK_HEADER: usize = 32;
 const DECK_OBSERVE: u32 = 1;
@@ -831,7 +831,7 @@ const DECK_DIFFS: u32 = 2;
 const DECK_MARK: u32 = 3;
 const DECK_RESET: u32 = 4;
 
-/// デッキの log に書き足す待ちの 1 件 (繋ぐ lock の下で足す)。
+/// 値の行集合の log に書き足す待ちの 1 件 (繋ぐ lock の下で足す)。
 enum DeckOp {
     /// 値 v を見始めた (その時の並び: 最初の束 + 差分 + 控えより前を捨てた時刻)
     Observe(u64, EDeck),
@@ -893,7 +893,7 @@ fn read_observe(pay: &[u8]) -> Option<(u64, EDeck)> {
     Some((v, EDeck { diffs, snaps, floor }))
 }
 
-/// デッキの書き足し待ちを log の件に (差分は値ごとにまとめる。 順は保つ: 見始め・全部捨てたの前後で区切る)。
+/// 値の行集合の書き足し待ちを log の件に (差分は値ごとにまとめる。 順は保つ: 見始め・全部捨てたの前後で区切る)。
 fn encode_deck_ops(ops: &[DeckOp], out: &mut Vec<u8>) {
     let mut run: Vec<(u64, Vec<Diff>)> = Vec::new();
     let flush = |run: &mut Vec<(u64, Vec<Diff>)>, out: &mut Vec<u8>| {
@@ -976,7 +976,7 @@ impl BaseRec {
     }
 }
 
-/// 古い区間を捨てた後の状態: 残した最初の位置 (区間の頭)、 地平 (捨てた entry の時刻の最大)、 土台 (eid の順)。 読み手は 1 回の読みの
+/// 古い区間を捨てた後の状態: 残した最初の位置 (区間の頭)、 始まり (捨てた entry の時刻の最大)、 土台 (eid の順)。 読み手は 1 回の読みの
 /// 間これを 1 つ掴む (境と土台が食い違わない)。
 struct Trimmed {
     boundary: u32,
@@ -1094,14 +1094,14 @@ impl HistCol {
         let c = HistCol::new(dir, hid, meta, shift, heads, horizon, false);
         c.write_header(0);
         c.meta.flush(0, HEADER)?;
-        // heads の差分の log (土台の heads は空 = 印 0) とデッキの log (印 0)
+        // heads の差分の log (土台の heads は空 = 印 0) と値の行集合の log (印 0)
         c.reset_hlog(0)?;
         c.rewrite_decks(0)?;
         c.restored_mark.store(0, Ordering::Release);
         Ok(c)
     }
 
-    /// 古い区間を捨てた列 (地平以前の書き込みは全部土台に入っている: WAL の再生が地平以前の record を足さない)。
+    /// 古い区間を捨てた列 (始まり以前の書き込みは全部土台に入っている: WAL の再生が始まり以前の record を足さない)。
     pub fn trimmed(&self) -> bool {
         self.trimmed.load(Ordering::Relaxed)
     }
@@ -1387,7 +1387,7 @@ impl HistCol {
     }
 
     fn write_header(&self, len: u32) {
-        // 宣言の地平は magic を書く前に読む (初めて書く時は header が空: 今の地平)
+        // 宣言の始まりは magic を書く前に読む (初めて書く時は header が空: 今の始まり)
         let decl = self.declared_horizon();
         let h = unsafe { std::slice::from_raw_parts_mut(self.meta.base(), 40) };
         h[0..4].copy_from_slice(MAGIC);
@@ -1395,13 +1395,13 @@ impl HistCol {
         h[8..12].copy_from_slice(&u32::from(self.hid).to_le_bytes());
         h[12..16].copy_from_slice(&0u32.to_le_bytes());
         h[16..24].copy_from_slice(&u64::from(len).to_le_bytes());
-        // 宣言の地平 (捨てた後の地平は土台の file)
+        // 宣言の始まり (捨てた後の始まりは土台の file)
         h[24..32].copy_from_slice(&decl.to_le_bytes());
         h[32..36].copy_from_slice(&self.shift.to_le_bytes());
         self.meta.mark_dirty(0, 40);
     }
 
-    /// 宣言の地平 (header に置いた値。 古い区間を捨てても変わらない: 宣言 (`{db}/tables` の HIS1) と同じ)。
+    /// 宣言の始まり (header に置いた値。 古い区間を捨てても変わらない: 宣言 (`{db}/tables` の HIS1) と同じ)。
     pub fn declared_horizon(&self) -> u64 {
         let h = unsafe { std::slice::from_raw_parts(self.meta.base(), 32) };
         let stored = u64::from_le_bytes(h[24..32].try_into().unwrap());
@@ -1471,7 +1471,7 @@ impl HistCol {
         self.write_body(idx, e);
     }
 
-    /// `top` を見ずに書く (案 E の係: 時刻は書き手が足した時に `top` に入れた)。
+    /// `top` を見ずに書く (繋ぐ係: 時刻は書き手が足した時に `top` に入れた)。
     fn write_body(&self, idx: u32, e: &Entry) {
         let p = self.ptr(idx);
         unsafe {
@@ -1604,7 +1604,7 @@ impl HistCol {
             self.heads.persist(&head_path(&self.dir, self.hid), u64::from(l))?;
             self.reset_hlog(l)?;
         }
-        // デッキの log が並びの 2 倍より大きければ書き直す
+        // 値の行集合の log が並びの 2 倍より大きければ書き直す
         let size = std::fs::metadata(deck_path(&self.dir, self.hid)).map(|m| m.len()).unwrap_or(0);
         let live: usize = self.edecks.read().unwrap_or_else(|p| p.into_inner()).values().map(|d| d.diffs.len() * 16 + 64).sum();
         if size > 2 * live as u64 + 4096 && self.deck_lazy.lock().unwrap_or_else(|p| p.into_inner()).is_empty() {
@@ -1767,21 +1767,21 @@ impl HistCol {
         (self.boundary()..self.len()).filter_map(|i| self.valid(i).filter(|e| e.eid == eid).map(|e| (i, e.flags, e.depth, e.prev, e.time, e.value))).collect()
     }
 
-    /// 案 E の控えの間隔の下限。
+    /// 控えの間隔の下限。
     pub fn set_e_kmin(&self, k: usize) {
         let _one = self.apply_lock.lock().unwrap_or_else(|p| p.into_inner());
         self.e_kmin.store(k.max(1), Ordering::Release);
         self.forget_decks();
     }
 
-    /// 案 E: (係の今の遅れ, 遅れの最大, 差分の並びの memory)。
+    /// (係の今の遅れ, 遅れの最大, 差分の並びの memory)。
     pub fn e_stats(&self) -> (u32, u32, usize) {
         let lag = self.len().saturating_sub(self.linked_upto.load(Ordering::Acquire));
         let b = self.edecks.read().unwrap_or_else(|p| p.into_inner()).values().map(|d| d.bytes()).sum();
         (lag, self.e_lag_max.swap(0, Ordering::AcqRel), b)
     }
 
-    /// 測り用: 案 E の値ごとの (値, 差分の数, 差分の容量, 控えの数, 控えの eid の数の合計)。
+    /// 測り用: 値ごとの (値, 差分の数, 差分の容量, 控えの数, 控えの eid の数の合計)。
     pub fn e_deck_detail(&self) -> Vec<DeckDetail> {
         let decks = self.edecks.read().unwrap_or_else(|p| p.into_inner());
         let mut v: Vec<_> = decks
@@ -1794,7 +1794,7 @@ impl HistCol {
 
     /// 測り用: entry の file の random な場所を `n` 回、 前の読みの値で次の場所を決めて読む (糸をたどるのと同じ、 待ちが重ならない読み)。
     /// 1 回の ns。
-    #[cfg(feature = "spin-w-bench")]
+    #[cfg(feature = "column-history-bench")]
     pub fn probe_dependent_reads(&self, n: u32) -> f64 {
         let lo = self.boundary();
         let len = self.len().saturating_sub(lo).max(1);
@@ -1870,12 +1870,12 @@ impl HistCol {
         Ok(true)
     }
 
-    /// 案 E の係: [繋いだ所, len) を位置の順に繋ぐ (書き終わっていない entry の手前で止まる)。 繋いだ数。 読み手も呼ぶ (手伝う)。
+    /// 繋ぐ係: [繋いだ所, len) を位置の順に繋ぐ (書き終わっていない entry の手前で止まる)。 繋いだ数。 読み手も呼ぶ (手伝う)。
     pub fn catch_up(&self) -> usize {
         self.catch_up_behind(0, 0)
     }
 
-    /// 案 E の係の 1 回: 遅れが `start` 件に届いていなければ何もしない。 繋ぐのは末尾から `gap` 件手前まで (書き手が書いている entry と同じ
+    /// 繋ぐ係の 1 回: 遅れが `start` 件に届いていなければ何もしない。 繋ぐのは末尾から `gap` 件手前まで (書き手が書いている entry と同じ
     /// cache line を係が読み書きして行き来させないように)。
     fn catch_up_behind(&self, start: u32, gap: u32) -> usize {
         let n = self.len.load(Ordering::SeqCst);
@@ -1934,7 +1934,7 @@ impl HistCol {
         }
     }
 
-    /// 案 E: 糸なしの entry `idx` を繋ぎ、 見た値の差分の並びに足す。
+    /// 糸なしの entry `idx` を繋ぎ、 見た値の差分の並びに足す。
     fn apply_e(&self, idx: u32, mut e: Entry) -> io::Result<()> {
         let slot = e.jump;
         let extra = e.flags & (flag::OBSERVED | flag::DELETE | flag::BASE);
@@ -1980,7 +1980,7 @@ impl HistCol {
         Ok(())
     }
 
-    /// 案 E: 時点 `t` に値 `v` だった eid。 末尾を繋いでから、 値の差分の並び (無ければ係を止めて作る。 書き手は止めない) の手前の控え
+    /// 時点 `t` に値 `v` だった eid。 末尾を繋いでから、 値の差分の並び (無ければ係を止めて作る。 書き手は止めない) の手前の控え
     /// + K 以内の差分。
     pub fn pull_at_e(&self, v: u64, t: u64) -> Result<Vec<u32>, TooOld> {
         if t < self.horizon() {
@@ -2006,7 +2006,7 @@ impl HistCol {
         }
     }
 
-    /// 案 E: 値 `vs` (まだ並びの無い物) の差分の並びを 1 回の走査で作る。 作った数を返す。 書き手も係も止めない: 繋いだ所 n0 までを lock の
+    /// 値 `vs` (まだ並びの無い物) の差分の並びを 1 回の走査で作る。 作った数を返す。 書き手も係も止めない: 繋いだ所 n0 までを lock の
     /// 外でなめ、 係を止めて (apply_lock) [n0, 繋いだ所) をなめてから入れる (入れた後に繋いだ entry は係が足す)。
     pub fn observe_e(&self, vs: &[u64]) -> usize {
         {
@@ -2086,13 +2086,13 @@ impl HistCol {
         self.catch_up();
     }
 
-    /// identity `eid` (場所 `slot`) の時点 `t` の値。 `t` が地平より前なら [`TooOld`]。
+    /// identity `eid` (場所 `slot`) の時点 `t` の値。 `t` が始まりより前なら [`TooOld`]。
     pub fn value_at(&self, slot: u32, eid: u32, t: u64) -> Result<At, TooOld> {
         self.drain();
         if t < self.horizon() {
             return Err(TooOld { horizon: self.horizon() });
         }
-        // 鎖を捨てた区間までたどった (残した entry がどれも t より後 / 残した entry が無い) 時の答えは土台 (捨てた中の最新 = 地平以前)
+        // 鎖を捨てた区間までたどった (残した entry がどれも t より後 / 残した entry が無い) 時の答えは土台 (捨てた中の最新 = 始まり以前)
         let base = |next: Option<Entry>| match self.base_of(eid) {
             Some(b) if b.time <= t => {
                 At { value: (b.value != ABSENT).then_some(b.value), seq: Some(b.fd & DEPTH_MASK), uncertain: next.is_some_and(|n| n.flags & flag::OBSERVED != 0) }
@@ -2200,7 +2200,7 @@ impl HistCol {
     }
 
 
-    // ─── 「ここまで作った」 印 (鎖とデッキを file に置き、 開く時は印より後だけを足す) ───
+    // ─── 「ここまで作った」 印 (鎖と値の行集合を file に置き、 開く時は印より後だけを足す) ───
 
     /// 開く時: heads の土台 (きれいに閉じた時の file、 印 S) を貼り、 差分の log を S から順に当てて最後の印 M を返す。 各差分は当てる前に
     /// entry と突き合わせる (heads の写しと entry が違えば、 そこで止める)。 土台も log も無ければ None。
@@ -2292,7 +2292,7 @@ impl HistCol {
         write_atomic_parts(&hlog_path(&self.dir, self.hid), &[&h])
     }
 
-    /// 開く時: デッキの log の件の頭だけを最後の印までなめて、 値ごとの件の場所を覚える (中身は最初に問われた時に読む:
+    /// 開く時: 値の行集合の log の件の頭だけを最後の印までなめて、 値ごとの件の場所を覚える (中身は最初に問われた時に読む:
     /// [`Self::load_lazy`])。 確かめは最後から 2 つ目の印より後の件だけ (それより前は書き足した時に fsync した)。 印より後の切れた /
     /// 壊れた書き足しは捨てる。
     fn load_decks(&self) {
@@ -2426,7 +2426,7 @@ impl HistCol {
         self.edecks.read().unwrap_or_else(|p| p.into_inner()).len() + self.deck_lazy.lock().unwrap_or_else(|p| p.into_inner()).len()
     }
 
-    /// デッキの log を今の並び (と印 `l`) で書き直す (呼び手が繋ぐ lock を持つ / 書き手の居ない所)。 書き足し待ちは捨てる (今の並びに入っている)。
+    /// 値の行集合の log を今の並び (と印 `l`) で書き直す (呼び手が繋ぐ lock を持つ / 書き手の居ない所)。 書き足し待ちは捨てる (今の並びに入っている)。
     fn rewrite_decks(&self, l: u32) -> io::Result<u64> {
         if self.readonly {
             return Ok(0);
@@ -2461,7 +2461,7 @@ impl HistCol {
         Ok(b.len() as u64)
     }
 
-    /// 開いた後 (書き手、 WAL の再生の前): 戻せた印 M より後の entry を糸なしに戻し (次に繋ぐ)、 デッキの印が M より前なら間の差分を
+    /// 開いた後 (書き手、 WAL の再生の前): 戻せた印 M より後の entry を糸なしに戻し (次に繋ぐ)、 値の行集合の印が M より前なら間の差分を
     /// 足す。 戻せなかった時は全部を繋ぎ直し、 土台を置き直す。 (繋ぎ直した数, 全部を繋ぎ直したか)。
     pub fn finish_open(&self, slot_of: impl Fn(u32) -> u32) -> io::Result<(u32, bool)> {
         if self.readonly {
@@ -2568,7 +2568,7 @@ impl HistCol {
         // 繋ぎ直しで外した entry は鎖から外れている (全部を繋ぎ直す要は無い)
         self.voided.store(false, Ordering::Release);
         self.disordered.store(false, Ordering::Release);
-        // 3. デッキ: 印より前の所から末尾までの差分を足す (同じ差分は並びが落とす)。 log が無ければ並びは無い
+        // 3. 値の行集合: 印より前の所から末尾までの差分を足す (同じ差分は並びが落とす)。 log が無ければ並びは無い
         let dm = *self.deck_mark.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(dm) = dm {
             let vs: Vec<u64> = {
@@ -2609,7 +2609,7 @@ impl HistCol {
         Ok((top - from, false))
     }
 
-    /// 全部を繋ぎ直した後: 今の heads を土台 (印 = 繋いだ所) に置き、 差分の log とデッキの log を置き直す。
+    /// 全部を繋ぎ直した後: 今の heads を土台 (印 = 繋いだ所) に置き、 差分の log と値の行集合の log を置き直す。
     pub fn rebase(&self) -> io::Result<()> {
         if self.readonly {
             return Ok(());
@@ -2637,7 +2637,7 @@ impl HistCol {
         self.reset_hlog(l)?;
         self.head_dirty.lock().unwrap_or_else(|p| p.into_inner()).clear();
         self.mark.store(l, Ordering::Release);
-        // デッキの log の印が l より前なら、 書き足し待ちを書いて印を l に (heads と揃える)
+        // 値の行集合の log の印が l より前なら、 書き足し待ちを書いて印を l に (heads と揃える)
         let ops = std::mem::take(&mut *self.deck_pending.lock().unwrap_or_else(|p| p.into_inner()));
         let mut b = Vec::new();
         encode_deck_ops(&ops, &mut b);
@@ -2652,7 +2652,7 @@ impl HistCol {
         Ok(())
     }
 
-    /// 書き出した印 (この位置より前の entry の糸・heads・デッキは file にある)。
+    /// 書き出した印 (この位置より前の entry の糸・heads・値の行集合は file にある)。
     pub fn checkpoint_mark(&self) -> u32 {
         self.mark.load(Ordering::Acquire)
     }
@@ -2681,8 +2681,8 @@ impl HistCol {
         Ok(())
     }
 
-    /// 書き出し: 印 L (繋いだ所) を決めて、 entry (区間) → デッキの log (L までの書き足し + 印) → heads の差分の log (L の heads の変わった
-    /// 場所だけ + 印) → header の順に書く。 L より前の糸・heads・デッキは file に揃う (開く時は L より後だけを繋ぎ直す)。 heads の file は
+    /// 書き出し: 印 L (繋いだ所) を決めて、 entry (区間) → 値の行集合の log (L までの書き足し + 印) → heads の差分の log (L の heads の変わった
+    /// 場所だけ + 印) → header の順に書く。 L より前の糸・heads・値の行集合は file に揃う (開く時は L より後だけを繋ぎ直す)。 heads の file は
     /// msync しない (書き出しのたびに page が書き込みを止める形に戻り、 係が場所ごとに fault を払うのを避ける): 変わった場所の 32 B だけを
     /// log に書き足す。
     pub fn write_out(&self, all: bool) -> io::Result<()> {
@@ -2690,7 +2690,7 @@ impl HistCol {
             return Ok(());
         }
         let _ck = self.ckpt_lock.lock().unwrap_or_else(|p| p.into_inner());
-        // 印 L と、 L までの heads の変わった場所・デッキの書き足しを繋ぐ lock の下で取る (係が止まっている = L の状態)
+        // 印 L と、 L までの heads の変わった場所・値の行集合の書き足しを繋ぐ lock の下で取る (係が止まっている = L の状態)
         let (l, slots, recs, ops) = {
             let _one = self.apply_lock.lock().unwrap_or_else(|p| p.into_inner());
             let l = self.linked_upto.load(Ordering::Acquire);
@@ -2732,7 +2732,7 @@ impl HistCol {
         use std::io::Write;
         // 1. entry (L より前の糸を file に)
         self.flush_sections(all)?;
-        // 2. デッキの書き足しと印
+        // 2. 値の行集合の書き足しと印
         let dm = *self.deck_mark.lock().unwrap_or_else(|p| p.into_inner());
         if !ops.is_empty() || dm != Some(l) {
             let mut b = Vec::new();
@@ -3045,7 +3045,7 @@ impl HistCol {
     }
 
     /// 場所 `slot` の鎖を、 鎖でたどれる entry と `also` (鎖から届かない、 今足した entry) から繋ぎ直す (時刻の戻る entry を足した
-    /// 時、 行の lock の下)。 その間の読み手は途中の糸を見うる (開く道の再生・突き合わせだけが通る。 試作の限り)。
+    /// 時、 行の lock の下)。 その間の読み手は途中の糸を見うる (開く道の再生・突き合わせだけが通る。 今の形の限り)。
     fn relink_slot(&self, slot: u32, also: u32) -> io::Result<()> {
         let mut seen = std::collections::HashSet::new();
         let mut items: Vec<(u32, u64, u32)> = Vec::new();
@@ -3109,8 +3109,8 @@ impl HistCol {
     /// 呼び手が決める)。 残した区間は写さない。
     ///
     /// 1. 頭から、 全部が繋いだ・書いた区間で、 entry の時刻の最大が min(t, 確定の線) 以下の区間を数える (捨てる区間)
-    /// 2. 捨てる区間の中の identity ごとの最新の entry を土台にする (前の土台に重ねる)。 新しい地平 = 捨てた entry の時刻の最大
-    /// 3. 土台の file を置く (一時の名前 → fsync → 付け替え: ここが確定)。 読みに新しい境・土台・地平を見せる
+    /// 2. 捨てる区間の中の identity ごとの最新の entry を土台にする (前の土台に重ねる)。 新しい始まり = 捨てた entry の時刻の最大
+    /// 3. 土台の file を置く (一時の名前 → fsync → 付け替え: ここが確定)。 読みに新しい境・土台・始まりを見せる
     /// 4. 前の境を見ていた読み手 (`quiesce` = 掴んだ読み手が居なくなるのを待つ) と繋ぐ係 (lock) が居なくなってから、 区間の map を
     ///    外して file を消す
     ///
@@ -3182,7 +3182,7 @@ impl HistCol {
         #[cfg(feature = "crashsim")]
         self.test_abort_point(2);
         let bases = next.base.len() as u64;
-        // 見せる: 境・土台は 1 つの物で入れ替える (読み手は 1 回の読みの間 1 つを掴む)。 地平は後 (地平より後の読みは新しい境で答えられる)
+        // 見せる: 境・土台は 1 つの物で入れ替える (読み手は 1 回の読みの間 1 つを掴む)。 始まりは後 (始まりより後の読みは新しい境で答えられる)
         let old = self.trim.swap(Box::into_raw(Box::new(next)), Ordering::AcqRel);
         self.trimmed.store(true, Ordering::Release);
         self.horizon.fetch_max(h, Ordering::AcqRel);
@@ -3216,7 +3216,7 @@ impl HistCol {
             self.test_abort_point(3);
         }
         // 区間の file の無い番号 (作る前に捨てた) は無い: 区間は書いた所までしか作らない
-        // デッキは捨てた区間に合わせて古い差分を最初の束に畳み (地平以後の答えは同じ)、 log を書き直す (並びの大きさ。 履歴全体を
+        // 値の行集合は捨てた区間に合わせて古い差分を最初の束に畳み (始まり以後の答えは同じ)、 log を書き直す (並びの大きさ。 履歴全体を
         // なめない)
         {
             let _one = self.apply_lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -3264,7 +3264,7 @@ impl HistCol {
 /// [`HistCol::drop_before`] の報告。
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct DropReport {
-    /// 新しい地平 (捨てた entry の時刻の最大)
+    /// 新しい始まり (捨てた entry の時刻の最大)
     pub horizon: u64,
     /// 捨てた区間の数と entry の数
     pub sections: u32,
@@ -3423,7 +3423,7 @@ impl Histories {
         }
     }
 
-    /// 切り分け用: 案 E のまま係を止める / 動かす、 周期 (µs) と動き出す遅れ (件) を変える。
+    /// 切り分け用: 係を止める / 動かす、 周期 (µs) と動き出す遅れ (件) を変える。
     pub fn tune_linker(&self, hid: usize, run: bool, period_us: Option<u64>, start: Option<u32>) {
         let Some(a) = self.owned.lock().unwrap_or_else(|p| p.into_inner()).iter().rev().find(|c| c.hid as usize == hid).cloned() else {
             return;
@@ -3593,7 +3593,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// 案 E の値の並び: 差分が時刻の順でなく届く (控えより前に入る) 時も、 時点ごとの束が素直に数えた物と同じ。
+    /// 値ごとの並び: 差分が時刻の順でなく届く (控えより前に入る) 時も、 時点ごとの束が素直に数えた物と同じ。
     #[test]
     fn edeck_out_of_order_diffs() {
         let mut x = 0x1234_5678_9ABC_DEF0u64;
@@ -3651,7 +3651,7 @@ mod tests {
         }
     }
 
-    /// 案 E の最初の並び: 走査の後・lock の前に係が繋いだ entry も並びに入る。
+    /// 最初の並び: 走査の後・lock の前に係が繋いだ entry も並びに入る。
     #[test]
     fn edeck_observe_picks_up_links_during_scan() {
         let d = tmp("e_observe_mid");
@@ -3738,7 +3738,7 @@ mod tests {
         assert_eq!(c.value_at(5, 5, 4000).unwrap().value, Some(199));
         assert_eq!(c.value_at(5, y, 4000).unwrap().value, None);
         assert_eq!(c.value_at(5, y, 5000).unwrap().value, Some(1000));
-        // デッキ
+        // 値の行集合
         assert_eq!(c.pull_at_e(199, 3000).unwrap(), vec![5]);
         assert!(c.note(5, y, Some(199), 6000, 0).unwrap());
         let mut deck = c.pull_at_e(199, 6000).unwrap();

@@ -2,7 +2,7 @@
 //!
 //! - file version: 宣言のある DB だけ v16 (旧 binary に開かせない)、 宣言を全部外すと元の version に戻る (宣言の無い DB は 1 byte も
 //!   変わらない)。 宣言のある間に上がった他の印 (v15 の世代) は外した後も残る
-//! - 組んでいない列 (#1081: 円柱を組まずに列をなめて答える): 時点の読み (`pull_at` / `value_at`) は円柱を読まず、 今の時点のデッキが
+//! - 組んでいない列 (#1081: 円柱を組まずに列をなめて答える): 時点の読み (`pull_at` / `value_at`) は円柱を読まず、 今の時点の値の行集合が
 //!   列をなめた答え・組んだ後の答えと同じ。 履歴の読みが円柱を組ませない
 //! - 写し (`snapshot_export`) を書き手と並べて取っても、 写し先の履歴の最新 = 写し先の cell
 
@@ -164,7 +164,7 @@ fn stray_v16_without_declarations_goes_back_on_open() {
     drop(eng);
 }
 
-/// #1081: 組んでいない列 (円柱を組まずに列をなめる) でも、 時点の読みは円柱に頼らない。 今の時点のデッキは列をなめた `pull` と同じで、
+/// #1081: 組んでいない列 (円柱を組まずに列をなめる) でも、 時点の読みは円柱に頼らない。 今の時点の値の行集合は列をなめた `pull` と同じで、
 /// 履歴の読みは円柱を組ませない。 組んだ後も同じ答え。
 #[test]
 fn history_reads_on_an_unbuilt_column() {
@@ -191,7 +191,7 @@ fn history_reads_on_an_unbuilt_column() {
             at.sort_unstable();
             let mut cur = eng.pull(V, v as u32);
             cur.sort_unstable();
-            assert_eq!(at, cur, "{label}: 値 {v} の今の時点のデッキ = 今の列");
+            assert_eq!(at, cur, "{label}: 値 {v} の今の時点の値の行集合 = 今の列");
         }
         for &e in rows.iter().step_by(97) {
             let want = eng.history(e, V).unwrap().last().and_then(|c| c.value);

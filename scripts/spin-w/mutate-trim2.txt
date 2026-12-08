@@ -1,9 +1,0 @@
-baseline: pass 87 秒 → 1 run の上限 291 秒
-  killed 92s             T1 地平を確定の線で抑えない
-  SURVIVED 134s          T15 消えた行の印 (DELETE) を写さない
-  SURVIVED 86s           D1 繋ぎ直しで外す entry を表に出さない (VOID を書かない)
-  killed 16s             D2 位置の順の書きで prev を書かない
-killed 2 / survived 2 / その他 0
-  生き残り: T15 消えた行の印 (DELETE) を写さない
-  生き残り: D1 繋ぎ直しで外す entry を表に出さない (VOID を書かない)
-EXIT 1

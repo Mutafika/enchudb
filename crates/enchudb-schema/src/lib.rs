@@ -1601,7 +1601,7 @@ pub struct TableBuilder<'a> {
     orders: Vec<(String, String, Vec<i64>)>,
     /// 位置の印の宣言 (列)。 build でまとめて検査する。
     marks: Vec<String>,
-    /// 履歴の宣言 (列、 スピン 案 W の試作)。 build でまとめて検査する。
+    /// 履歴の宣言 (列)。 build でまとめて検査する。
     history: Vec<String>,
 }
 
@@ -1723,7 +1723,7 @@ impl<'a> TableBuilder<'a> {
         self
     }
 
-    /// 列に履歴を持たせる (row-level history、 試作): 書き込み・外す・行の削除を、 行ごとに (時刻, 値) で残す。 読みは
+    /// 列に履歴を持たせる (SQL:2011 の system-versioned の列): 書き込み・外す・行の削除を、 行ごとに (時刻, 値) で残す。 読みは
     /// [`Table::for_system_time_as_of`] / [`Table::for_system_time_between`] / [`Table::for_system_time_from_to`] /
     /// [`Table::for_system_time_all`] (SQL:2011 の `FOR SYSTEM_TIME`)。 時刻は UNIX epoch からの ms。
     ///
@@ -1731,14 +1731,16 @@ impl<'a> TableBuilder<'a> {
     /// db.table("t").number("id").number("score").primary_key("id").history("id").history("score").build()?;
     /// ```
     ///
-    /// - 履歴の始まり (地平 = horizon) は `build()` で宣言した時。 その時に値のある行は、 その時の値から残る。 それより前の時点を問うと
+    /// - 履歴の始まり (horizon) は `build()` で宣言した時。 その時に値のある行は、 その時の値から残る。 それより前の時点を問うと
     ///   [`TemporalError::BeforeHorizon`]
     /// - WAL は要らない (WAL 付き / 無しどちらでも時刻は壁時計の ms、 開き直しても残る)。 WAL の無い書き込みの時刻は 壁時計の ms と
     ///   列の時計 + 1 の大きい方 (同じ ms に 2 回書くと、 時計が壁時計より少し先に出る)
     /// - 消した行を過去の答え (`where_eq`) から主キーで引き直すなら、 主キーの列にも `.history()` を付ける (消した行の今の値は無い)
     /// - 足すだけ (書かない build は宣言を外さない。 外すのは engine の `drop_history` = 履歴を捨てる)
     /// - 付けられない列 (`build()` が `SchemaError::BadValue` を返す): Leaf の列、 sync する DB (`enable_sync`)、 語を回収する DB の
-    ///   Tag の列、 packed / memory の DB、 readonly で開いた DB、 unix の外 (Windows / wasm)
+    ///   Tag の列、 packed / memory の DB、 readonly で開いた DB、 wasm
+    /// - 宣言のある DB は format v16 になり、 0.38 以前の binary は開かない (書き込みを履歴に足さないため)。 宣言を全部外して
+    ///   (engine の `drop_history`) 閉じると元の format に戻る
     pub fn history(mut self, col: &str) -> Self {
         self.history.push(col.to_string());
         self
@@ -7352,7 +7354,7 @@ impl<'a> Query<'a> {
 
 // ─────────────────────────── 時点の読み (SQL:2011 の FOR SYSTEM_TIME) ───────────────────────────
 //
-// スピン 案 W の試作: `.history(col)` を宣言した列の、 過去の時点の値と変更の一覧。 時刻はアプリの壁時計の ms (UNIX epoch)。
+// 列の履歴: `.history(col)` を宣言した列の、 過去の時点の値と変更の一覧。 時刻はアプリの壁時計の ms (UNIX epoch)。
 // 名前は SQL:2011 の system-versioned table の問い (`FOR SYSTEM_TIME AS OF` / `BETWEEN … AND …` / `FROM … TO …` / `ALL`) に揃える。
 
 /// 時点の読みが答えられない理由。
@@ -7533,7 +7535,7 @@ impl<'a> AsOf<'a> {
         let eng = self.db.engine();
         let raw = value_to_raw_for_query(eng, cd, &val.into())?;
         if raw == u64::MAX {
-            // 辞書に無い語 (どの時点にも無い)。 時点が地平より前かは見る
+            // 辞書に無い語 (どの時点にも無い)。 時点が始まりより前かは見る
             let h = eng.history_horizon(&cd.himo_name).map_err(|e| hist_err(col, e))?;
             if self.t < h {
                 return Err(TemporalError::BeforeHorizon { horizon_ms: ms_of_hist_time(h) });

@@ -1,4 +1,0 @@
-writers=8: bulk to ~10 changes per row 10 s
-writers=8 before view: undeclared 1.01 M writes/s (7968 ns/write/thread), declared 0.87 M writes/s (9179 ns/write/thread), extra 1211 ns/write/thread (1.152x), lag max 28834, value_at under writers=2615 ns far_hot=1725 ns
-writers=8 after viewing 1 value: undeclared 1.05 M writes/s (7420 ns/write/thread), declared 0.86 M writes/s (9495 ns/write/thread), extra 2076 ns/write/thread (1.280x), lag max 24017, value_at under writers=8087 ns far_hot=3070 ns
-exit 0

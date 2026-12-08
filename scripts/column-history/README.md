@@ -1,0 +1,61 @@
+# 列の履歴 (system-versioned の列) — 形・決めたこと・測りの script
+
+`Engine::declare_history` / schema の `.history(col)` の作りの要点と、 測り・変異の回し方。 使い方は README の
+「Column history」、 API は rustdoc (`enchudb_engine::history`、 `Engine::declare_history`、 schema の `Table::for_system_time_*`)。
+
+## 形
+
+- 置き場は `{db}/hist/` に列ごと: header (`NNNN.seg`)、 変更の entry の区間 (`NNNN.KKKKKK.sec`、 区間 = entry 2^20 件 = 32 MB)、
+  行ごとの最新 (`NNNN.head.seg` + 書き出しごとの差分の log `NNNN.hlog`)、 値 → 行の並び (`NNNN.deck`)、 古い区間を捨てた時の
+  土台 (`NNNN.base`)
+- entry は 32 B (flags | 回の数、 eid、 同じ行の 1 つ前、 もっと前への飛び糸 (skew binary、 Myers 1983)、 時刻、 値)。 page を
+  またがない。 flags を最後に書く
+- 時刻は WAL の record の HLC を詰めた数 (wall ms << 20 | logical)。 WAL の無い書き込みは engine の時計 (壁時計の ms と列の
+  時計 + 1 の大きい方)。 時刻の分からない engine の中の道 (開く時の突き合わせなど) は 「遅くとも」 の印 (`OBSERVED`) を付け、
+  読みは `uncertain` を立てる
+- 書き手は entry を糸なしで足すだけ。 裏の係と読み手が位置の順に繋ぐ (同じ行の鎖・行ごとの最新・見た値の並び)
+- 値の書き直し (同じ値) は変更でないので足さない (回の数 = 変更の回数)
+- 確定の線 (`history_clock` / schema の `history_now_ms`): この時刻以下の時点の答えは後から変わらない (書きかけを数えて、 0 に
+  戻った時の時計)
+- 古い履歴を捨てる (`delete_history_before`): 頭から、 entry の時刻が全部 min(t, 確定の線) 以下の区間を捨てる。 捨てる区間の中の
+  行ごとの最新を土台に置き (一時の名前 → fsync → 付け替え = 確定)、 区間の file を消す。 書き手は止めない
+
+## 決めたこと
+
+- sync する DB (ホストも) の宣言は断る (受けた書き込みの時刻に peer が入る・LWW で負けた書き込みの扱い・peer の間の始まりの揃え
+  が要る。 次の版で別に作る)
+- 残す長さは DB が持たない。 DB は 「t より古い履歴を区間ごと捨てる」 だけ、 いつ・どれだけはアプリ
+- 版に 「誰が」 は持たせない (アプリの列に履歴を付ければ足りる)
+- 鎖・行ごとの最新・値の並びは 「ここまで作った」 印つきで file に置き、 開く時 / 落ちた後は印より後だけを足す
+- 書き手 8 本の上乗せ (entry の場所を取る `len` の fetch_add の取り合い) は線にしない (既知の値段)。 直すなら WAL に積む所で
+  場所を決める形 (WAL は 1 列 = #506 の決定)
+- 断る: sync する DB、 Leaf の列、 語を回収する DB の Tag の列、 packed / memory の DB、 wasm。 readonly の process は、 書き手が
+  きれいに閉じていない間は履歴の読みが `Unavailable`
+- 宣言のある DB は format v16 (旧 binary は書き込みを履歴に足さず、 `tables` の宣言を落としうるので開かせない)。 上げる前の version
+  を header の 108 に控え、 宣言を全部外したら戻す。 宣言の無い DB は 1 byte も変わらない
+
+## 電源断
+
+1. 開く時: 行ごとの最新を土台 + 差分の log で最後の印まで戻す (差分の糸の指す entry が在って繋いであるかを確かめ、 届いていな
+   ければ前の印)。 印より後の entry だけを繋ぐ (時刻の戻る entry のある行は鎖ごと繋ぎ直す)。 戻せなければ全部を繋ぎ直す
+2. WAL の再生: 書き手の道のとおり足す。 cell が LWW で弾いた record も履歴には足す (書き込みは在った)
+3. 再生の後: 行ごとに cell と履歴の最新を突き合わせ、 違えば cell の値を 「遅くとも」 で足す (entry は外さない)
+
+## 数 (x86 VM 4 vCPU、 行 100 万、 書き手 1 本。 手元の機械の数は PR / CHANGELOG)
+
+| | |
+|---|---|
+| 宣言した列の書き換えの上乗せ (宣言の無い同じ形の列との差) | 見る前 80〜150 ns、 値を見た後 80〜200 ns |
+| disk | 変更 1 回 32 B、 行ごとの最新 32 B / 行 |
+| 時点 t の 1 行 | 1 行 10 回の変更で 0.3〜0.9 µs、 50 回で 1.2〜2 µs (たどる entry の数 × random な読み 1 回) |
+| 時点 t の等値 (値 1000 種、 約 1000 行) | 8〜25 µs。 値 10 種 (約 10 万行) は 1.5〜3 ms |
+| きれいに閉じた後に開く | 1000 万 entry で 4〜14 ms |
+| 落ちた後に開く | 印の後 0 件で 0.5〜0.9 s (cell との突き合わせ: 行の数に比例) |
+| 古い履歴の半分を捨てる | 1 s 弱、 書くのは土台 (24 B / 行) だけ、 書き手は止まらない |
+
+## script
+
+- `bench.sh [runs]`: 宣言の無い DB の書き込み・読み・円柱・開くを前の版 (既定 v0.38.2 の worktree、 無ければ作る) と交互に、
+  宣言した列の数を 3 回。 `ALIGN=1` で関数の置き場所を揃えた組み
+- `local.sh`: 手元の機械で 1 回 (heads の予約の確かめ → 書き手 1 本 → 書き手 8 本 → bench.sh)。 出力は `local-<日時>/` (push しない)
+- `mutations.json`: 変異の並び。 `python3 scripts/mutate.py scripts/column-history/mutations.json -- cargo test --release -q -p enchudb-engine --features crashsim --test column_history`

@@ -1,6 +1,0 @@
-baseline: pass 131 秒 → 1 run の上限 423 秒
-  killed 101s            C1 確定の線が書きかけを見ない
-  killed 18s             C1 確定の線を出す前に末尾を繋がない
-  killed 17s             C1 繋ぐ係が時計 (top) を上げない
-  killed 144s            C1 時刻の分からない entry の前に末尾を繋がない
-killed 4 / survived 0 / その他 0

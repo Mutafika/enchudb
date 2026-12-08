@@ -1,4 +1,4 @@
-//! engine 側の履歴 (スピン 案 W の試作、 置き場と読みは [`crate::history`])。 宣言・書き手の道からの 1 件・WAL の無い書き込みの
+//! engine 側の履歴 (列の履歴、 置き場と読みは [`crate::history`])。 宣言・書き手の道からの 1 件・WAL の無い書き込みの
 //! 断り・開く時の戻し / 繋ぎ直し / cell との突き合わせ・書き出し・読み。
 //!
 //! ## 決めたこと (時刻の分からない道)
@@ -41,12 +41,12 @@ impl Engine {
         if deleting {
             extra |= flag::DELETE;
         }
-        // 詰め直した列の地平以前の時刻の書き込み (WAL の再生): 土台に入っている (詰め直しは確定の線以下で切る: 生きた書き手の時刻は
-        // 地平より後)
+        // 詰め直した列の始まり以前の時刻の書き込み (WAL の再生): 土台に入っている (詰め直しは確定の線以下で切る: 生きた書き手の時刻は
+        // 始まりより後)
         if h.trimmed() && extra & flag::OBSERVED == 0 && time <= h.horizon() {
             return;
         }
-        // 宣言より前の時刻 (宣言が書き手を止めた時に、 WAL に積んで待っていた書き込み): 地平に寄せて 「遅くとも」 (宣言の時の値の後に並ぶ)
+        // 宣言より前の時刻 (宣言が書き手を止めた時に、 WAL に積んで待っていた書き込み): 始まりに寄せて 「遅くとも」 (宣言の時の値の後に並ぶ)
         let (time, extra) = if time <= h.horizon() { (h.horizon(), extra | flag::OBSERVED) } else { (time, extra) };
         if h.note_raw(slot, eid, value, time, extra).is_err() {
             self.record_fault(FaultKind::DiskSpace, "history: cannot grow the history segment — the change is not in the history");
@@ -60,7 +60,7 @@ impl Engine {
         if hlc == Hlc::ZERO {
             return;
         }
-        // 地平 (宣言 / 詰め直しの時刻) 以下の書き込みは土台に入っている (詰め直しは確定の線以下で切り、 その前に file を書き出した)
+        // 始まり (宣言 / 詰め直しの時刻) 以下の書き込みは土台に入っている (詰め直しは確定の線以下で切り、 その前に file を書き出した)
         if history::pack(hlc) <= h.horizon() {
             return;
         }
@@ -74,14 +74,15 @@ impl Engine {
         self.himo_table_get(hid as usize).filter(|&t| t != ANONYMOUS_TABLE).and_then(|t| self.tables.get(t as usize))
     }
 
-    /// 列 (紐) に履歴を持たせる (スピン 案 W の試作): 以後の書き込み・外す・行の削除を、 行の identity (eid = 世代 | 場所) ごとの
-    /// 集まりに (時刻, 値) で足す。 宣言の時に値のある行は、 その値を宣言の時刻 (地平) で入れる。 宣言したら true、 もう宣言して
+    /// 列 (紐) に履歴を持たせる (SQL:2011 の system-versioned の列): 以後の書き込み・外す・行の削除を、 行の identity (eid = 世代 | 場所) ごとの
+    /// 集まりに (時刻, 値) で足す。 宣言の時に値のある行は、 その値を宣言の時刻 (始まり) で入れる。 宣言したら true、 もう宣言して
     /// あれば false。
     ///
     /// - 書き手の居ない時に呼ぶ (宣言の時の値をなめる間の書き込みは、 順序が前後しうる)
     /// - 時刻は書き込みの WAL の record の HLC。 WAL の無い session の書き込みは engine の時計 (壁時計の ms と列の時計の大きい方)
     /// - 断る: sync する DB (`enable_sync_tables`)・Leaf の列・語を回収する DB の Tag の列・表に属さない紐 / 予約の表の紐・
     ///   packed / memory の DB・readonly
+    /// - 宣言のある DB は format v16 (0.38 以前の binary は開かない)。 宣言を全部外すと ([`Self::drop_history`]) 元の format に戻る
     /// - 宣言は `{db}/tables` (`HIS1`、 ANS1 の後ろ) に保存する。 置き場は `{db}/hist/NNNN.seg` と `NNNN.head.seg`
     pub fn declare_history(&self, himo: &str) -> Result<bool, String> {
         self.declare_history_with_sections(himo, history::DEFAULT_SECTION_SHIFT)
@@ -210,7 +211,7 @@ impl Engine {
         Ok(())
     }
 
-    /// 開く道の終わり (書き手): version を宣言に合わせる (宣言の前の版の試作が作った DB / 上げた後・宣言を書く前に落ちた DB)。
+    /// 開く道の終わり (書き手): version を宣言に合わせる (宣言を version に刻む前の形で作った DB / 上げた後・宣言を書く前に落ちた DB)。
     pub(super) fn settle_history_version(&self) {
         if self.is_readonly() {
             return;
@@ -225,7 +226,7 @@ impl Engine {
         self.hist.declared().into_iter().map(|h| self.himo_name_at(h as usize).unwrap_or_default().to_string()).collect()
     }
 
-    /// `{db}/tables` に書く宣言 (紐, 地平)。
+    /// `{db}/tables` に書く宣言 (紐, 始まり)。
     pub(super) fn hist_decls_raw(&self) -> Vec<HistDecl> {
         self.hist.cols().into_iter().map(|c| (c.hid, c.declared_horizon())).collect()
     }
@@ -447,7 +448,7 @@ impl Engine {
         Ok(())
     }
 
-    /// 値 `values` のデッキの差分の並びを 1 回の走査でまとめて作る (最初に見る値がいくつもある時に、 値ごとに全部をなめずに済む)。
+    /// 値 `values` の値の行集合の差分の並びを 1 回の走査でまとめて作る (最初に見る値がいくつもある時に、 値ごとに全部をなめずに済む)。
     /// 作った数を返す。
     #[doc(hidden)]
     pub fn history_observe(&self, himo: &str, values: &[u64]) -> Result<usize, HistError> {
@@ -456,14 +457,14 @@ impl Engine {
         Ok(h.observe_e(values))
     }
 
-    /// 測り用: 作ったデッキの差分の並び・控えを捨てる (memory を返す。 次に見た時に作り直す)。
+    /// 測り用: 作った値の行集合の差分の並び・控えを捨てる (memory を返す。 次に見た時に作り直す)。
     #[doc(hidden)]
     pub fn history_forget_decks(&self, himo: &str) -> Result<(), HistError> {
         self.hist_col(himo)?.forget_all_decks();
         Ok(())
     }
 
-    /// 切り分け用: 案 E の係を止める / 動かす、 周期 (µs) と動き出す遅れ (件) を変える。
+    /// 切り分け用: 繋ぐ係を止める / 動かす、 周期 (µs) と動き出す遅れ (件) を変える。
     #[doc(hidden)]
     pub fn history_tune_linker(&self, himo: &str, run: bool, period_us: Option<u64>, start: Option<u32>) -> Result<(), HistError> {
         let id = self.himo_id(himo).ok_or(HistError::NotDeclared)?;
@@ -478,14 +479,14 @@ impl Engine {
         history::HistCol::layout()
     }
 
-    /// 測り用: 案 E の値ごとの (値, 差分の数, 差分の容量, 控えの数, 控えの eid の数の合計)。
+    /// 測り用: 値ごとの (値, 差分の数, 差分の容量, 控えの数, 控えの eid の数の合計)。
     #[doc(hidden)]
     pub fn history_e_deck_detail(&self, himo: &str) -> Result<Vec<history::DeckDetail>, HistError> {
         Ok(self.hist_col(himo)?.e_deck_detail())
     }
 
     /// 測り用: entry の file の待ちの重ならない random な読み 1 回の ns (`HistCol::probe_dependent_reads`)。
-    #[cfg(feature = "spin-w-bench")]
+    #[cfg(feature = "column-history-bench")]
     #[doc(hidden)]
     pub fn history_probe_dependent_reads(&self, himo: &str, n: u32) -> Result<f64, HistError> {
         Ok(self.hist_col(himo)?.probe_dependent_reads(n))
@@ -522,7 +523,7 @@ impl Engine {
         self.hist_col(himo).map_err(|e| format!("{e:?}"))?.write_out(false).map_err(|e| e.to_string())
     }
 
-    /// 列 `himo` の (書き出した印, 開く時に戻せた印 (None = 全部を繋ぎ直した), デッキの並びの数) (試験・測り用)。
+    /// 列 `himo` の (書き出した印, 開く時に戻せた印 (None = 全部を繋ぎ直した), 値の行集合の並びの数) (試験・測り用)。
     #[doc(hidden)]
     pub fn history_marks(&self, himo: &str) -> Result<(u32, Option<u32>, usize), HistError> {
         let h = self.hist_col(himo)?;
@@ -570,7 +571,7 @@ impl Engine {
         Ok(self.hist_col(himo)?.heads_loaded())
     }
 
-    /// 行 `eid` (世代 | 場所) の列 `himo` の、 時点 `t` (`history::pack` した HLC) の値。 地平より前は `TooOld`。 場所が使い回された後も、
+    /// 行 `eid` (世代 | 場所) の列 `himo` の、 時点 `t` (`history::pack` した HLC) の値。 始まりより前は `TooOld`。 場所が使い回された後も、
     /// 前の住人の eid で前の住人の値を読む。
     pub fn value_at(&self, eid: enchudb_oplog::EntityId, himo: &str, t: u64) -> Result<At, HistError> {
         let h = self.hist_col(himo)?;
@@ -593,7 +594,7 @@ impl Engine {
     /// 時点 `t` に列 `himo` が `value` だった行 (eid、 順不同)。 値ごとに、 最初に見た時に差分の並びを作り、 後は裏の係が足す。
     pub fn pull_at(&self, himo: &str, value: u64, t: u64) -> Result<Vec<enchudb_oplog::EntityId>, HistError> {
         let h = self.hist_col(himo)?;
-        // 今 (列の時計) 以後の時点のデッキは今の円柱そのもの (cell = 集まりの最新)。 差分の並びを読まない
+        // 今 (列の時計) 以後の時点の値の行集合は今の円柱そのもの (cell = 集まりの最新)。 差分の並びを読まない
         h.drain();
         // 今の円柱の近道 (t ≥ 時計) は外した: cell を書いた後・entry を足す前に読むと後の変更を含み、 entry が足された後は消えた (レビュー
         // 1 回目の 6)。 今は entry を cell より先に足し、 確定の線 (`history_clock`) 以下の時点の答えは後から変わらない
@@ -615,14 +616,14 @@ impl Engine {
         Ok((n, obs, eb, hb))
     }
 
-    /// 列 `himo` の地平 (`history::pack` した時刻): これより前の時点の読みは `TooOld`。
+    /// 列 `himo` の始まり (`history::pack` した時刻): これより前の時点の読みは `TooOld`。
     pub fn history_horizon(&self, himo: &str) -> Result<u64, HistError> {
         Ok(self.hist_col(himo)?.horizon())
     }
 
     /// 列 `himo` の時点 `t` (`history::pack`) より古い履歴を区間ごと捨てる (MariaDB の `DELETE HISTORY … BEFORE SYSTEM_TIME`)。
     /// いつ・どれだけ捨てるか (何日分・1 行あたり何回) はアプリが決めて呼ぶ。 entry の時刻が全部 min(t, 確定の線) 以下の区間だけを
-    /// 捨てる (区間は既定 2^20 件)。 新しい地平は捨てた entry の時刻の最大 (≤ t): それより前の時点は `TooOld`。 捨てる区間が無ければ
+    /// 捨てる (区間は既定 2^20 件)。 新しい始まりは捨てた entry の時刻の最大 (≤ t): それより前の時点は `TooOld`。 捨てる区間が無ければ
     /// None。 書き手は止めない。
     pub fn delete_history_before(&self, himo: &str, t: u64) -> Result<Option<history::DropReport>, String> {
         let id = self.himo_id(himo).ok_or_else(|| format!("delete_history_before: unknown column '{himo}'"))?;

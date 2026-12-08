@@ -92,7 +92,7 @@ pub fn legacy_path_for(db_file: &str, name: &str) -> PathBuf {
 /// directory entry が DB 本体 (segment file か `himo/` / `ver/`) か。
 pub fn is_segment_entry(name: &OsStr) -> bool {
     let s = name.to_string_lossy();
-    // `hist/` = 履歴の列の置き場 (`declare_history`、 スピン 案 W の試作)。 写さないと写し先の宣言が file を開けずに捨てられる
+    // `hist/` = 履歴の列の置き場 (`declare_history`、 列の履歴)。 写さないと写し先の宣言が file を開けずに捨てられる
     s.ends_with(".seg") || s == "himo" || s == "ver" || s == "hist"
 }
 

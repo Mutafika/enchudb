@@ -1,4 +1,0 @@
-baseline: pass 92 秒 → 1 run の上限 307 秒
-  killed 80s             P1 差分の糸の先の entry を確かめない
-  killed 60s             P5 遅い道 (鎖ごと) を使わない
-killed 2 / survived 0 / その他 0
