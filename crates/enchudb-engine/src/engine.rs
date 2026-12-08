@@ -49667,3 +49667,45 @@ mod delete_gate_path_tests {
         assert_eq!(after, None, "前提: 1 段目が src の削除より古い dst の cell を落とした");
     }
 }
+
+/// #1016 (0.39): `LocalApply` の thread-local を深さ (`IN_LOCAL_APPLY`) と門 (`LOCAL_APPLY_GATES`) に分けた所。 入れ子の内側は門を
+/// 書き直さず、 内側では門を出ず、 いちばん外を落とすと深さと書き出しの bit が 0 に戻る。
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod local_apply_tls_tests {
+    use super::*;
+
+    #[test]
+    fn a_nested_local_apply_keeps_the_outer_gates_and_the_outer_drop_clears_the_bits() {
+        let path = format!("/tmp/enchudb-latls-{}.db", std::process::id());
+        let _ = crate::db_files::remove_db(&path);
+        let mut eng = Engine::create_with_capacity(&path, 1024).unwrap();
+        eng.define_table("t", 16).unwrap();
+        let x = eng.define_himo_in("t", "x", ValueType::Number, 0).unwrap() as usize;
+        let y = eng.define_himo_in("t", "y", ValueType::Number, 0).unwrap() as usize;
+        let eng = Engine::concurrentize_with_oplog(eng, 1 << 20).unwrap();
+        let gx = eng.himos[x].intent_gate() as *const crate::write_gate::IntentGate;
+        assert_eq!(IN_LOCAL_APPLY.get(), 0);
+        {
+            let outer = eng.local_apply(x);
+            {
+                let _inner = eng.local_apply(y);
+                // 深さ 2: 門を出ない
+                assert!(GatesStepOut::step_out().is_none(), "入れ子の内側で門を出た");
+                // 削除の門の中の物 (#978) も同じ
+                let _settles = LocalApply::deferring_settles(&eng);
+                assert!(GatesStepOut::step_out().is_none());
+            }
+            // 深さ 1 に戻ると、 出るのは外側の門 (内側が書き直していない)
+            let out = GatesStepOut::step_out().expect("深さ 1 で門を出られない");
+            assert_eq!(out.gates, vec![gx], "内側の LocalApply が外側の門を書き直した");
+            drop(out);
+            // 当てる間に語を返した印
+            IN_LOCAL_APPLY.with(|d| d.set(d.get() | WORD_SETTLE_AFTER_APPLY));
+            drop(outer);
+        }
+        assert_eq!(IN_LOCAL_APPLY.get(), 0, "いちばん外を落とした後に深さか書き出しの bit が残った");
+        assert!(GatesStepOut::step_out().is_none());
+        drop(eng);
+        let _ = crate::db_files::remove_db(&path);
+    }
+}
