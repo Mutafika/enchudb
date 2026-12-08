@@ -114,9 +114,21 @@ impl Engine {
         if t.is_reserved() {
             return Err(format!("declare_history: '{himo}' belongs to a reserved (internal) table"));
         }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = shift;
+            return Err("declare_history: history is kept in files next to the DB, which wasm does not have".into());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         let Backing::Segments(set) = &self.backing else {
             return Err("declare_history: history is kept in files next to the DB; a packed or in-memory DB cannot keep history".into());
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        self.declare_history_in(id, set.dir(), shift)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn declare_history_in(&self, id: usize, dir: &std::path::Path, shift: u32) -> Result<bool, String> {
         let horizon = match self.oplog.as_ref() {
             Some(w) => history::pack(w.mint_hlc()),
             None => {
@@ -127,7 +139,7 @@ impl Engine {
                 history::pack(Hlc { wall: ms, logical: 0, peer: 0 })
             }
         };
-        let col = HistCol::create_with(set.dir(), id as u16, horizon, self.max_entities(), shift).map_err(|e| format!("declare_history: {e}"))?;
+        let col = HistCol::create_with(dir, id as u16, horizon, self.max_entities(), shift).map_err(|e| format!("declare_history: {e}"))?;
         {
             // 列の書き手を止める (レビュー 1 回目の 5: 前は書き手と並んで走り、 走査の後・登録の前の書き込みを落とした)。 止めている間に
             // 宣言の時の値を入れて登録する。 止める前に 「履歴なし」 を見て止まった書き手は、 cell を書いた後に見直して足す (`live_set`)
@@ -164,6 +176,7 @@ impl Engine {
         if !self.hist.any() && persisted {
             self.stamp_history_version(false).map_err(|e| format!("drop_history: {e}"))?;
         }
+        #[cfg(not(target_arch = "wasm32"))]
         if let Backing::Segments(set) = &self.backing {
             HistCol::remove_files(set.dir(), id as u16);
         }
@@ -220,6 +233,14 @@ impl Engine {
     /// 開く時 (`{db}/tables` を読んだ後、 WAL の再生の前): 列の file を開く。 きれいに閉じなかった後は鎖を entry から繋ぎ直し
     /// (再生の重複落としが鎖を引く)、 再生の後に cell と突き合わせる印を立てる。 開けない宣言は警告して捨てる。
     pub(super) fn restore_history(&self, decls: Vec<HistDecl>, readonly: bool) {
+        #[cfg(target_arch = "wasm32")]
+        let _ = (decls, readonly);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.restore_history_in(decls, readonly);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn restore_history_in(&self, decls: Vec<HistDecl>, readonly: bool) {
         let Backing::Segments(set) = &self.backing else { return };
         let unclean = self.himo_reg.rebuilt_on_load || self.generations().session_dirty();
         for (h, horizon) in decls {

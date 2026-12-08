@@ -33,7 +33,10 @@
 //! (`Engine::settle_history_at_open`)。 entry は flags を最初の 4 B に置き、 最後に書く (書き出しの写しは低い番地から読むので、
 //! flags が見えた entry は他の欄も書き終わっている)。
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::segment_map::SegmentMap;
+#[cfg(target_arch = "wasm32")]
+use wasm::SegmentMap;
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -160,34 +163,41 @@ struct Diff {
 
 /// heads の 1 場所 (32 B): 最新の entry の糸と写し (書き手が entry を読まずに済むように)。 読み手は糸だけを読む。
 const HEAD: usize = 32;
-#[cfg(unix)]
 const HEADS_MAGIC: &[u8; 4] = b"HIH1";
 /// heads の file の header。 中身は header の後ろから private に貼る (mmap の offset は page の倍数: page は 4 KiB / 16 KiB (Apple
 /// Silicon) / 64 KiB (一部の arm64 Linux) なので、 その全部の倍数の 64 KiB。 前は 4096 で、 16 KiB の page の機械で貼れずに毎回繋ぎ直していた)
-#[cfg(unix)]
 const HEADS_HEADER: usize = 64 * 1024;
 
 /// 場所ごとの最新 (memory の上)。 msync しない (書き出しのたびに page が write-protect に戻り、 書き手が場所ごとに fault を
-/// 払うのを避ける)。 きれいに閉じる時だけ file に置き (`persist`)、 開く時は file を private に貼る (読まずに開く)。 file が
-/// 無い / 合わない (きれいに閉じなかった) 時は entry から作り直す (`HistCol::relink`)。
+/// 払うのを避ける)。 きれいに閉じる時だけ file に置き (`persist`)、 開く時は file を貼る (unix は private に map して読まずに開く、
+/// Windows は読み込む)。 file が無い / 合わない (きれいに閉じなかった) 時は entry から作り直す (`HistCol::relink`)。
+///
+/// 予約: unix は場所の全部 (u32) を NORESERVE の anon で。 Windows は anon の map が予約の全部を commit する (page file に数える) ので、
+/// engine の今の枠の 4 倍 → 枠ちょうど (枠を越えて伸ばした場所は heads を持たず、 次に開く時に繋ぎ直す)。 wasm は持たない (宣言を断る)。
 struct Heads {
     base: *mut u8,
     len: usize,
     /// 触った場所の上限 + 1
     hi: AtomicU32,
+    /// Windows: 予約した anon の map (落とすと返る)
+    #[cfg(windows)]
+    _map: memmap2::MmapMut,
 }
 
 unsafe impl Send for Heads {}
 unsafe impl Sync for Heads {}
 
 impl Heads {
-    /// 場所の全部 (u32、 32 B × 2^32 = 128 GiB の NORESERVE) を予約する。 通らなければ (macOS などで大きな予約を断られた時) `want`
-    /// (engine の今の枠) の 4 倍、 それも通らなければ `want` で予約し直す。 予約の外の場所は heads を持たない (書き手が足した entry は
+    /// 場所を予約する。 大きい順に試し、 通った物を使う (上の doc)。 予約の外の場所は heads を持たない (書き手が足した entry は
     /// 鎖に入らず、 次に開く時に繋ぎ直す: `heads_stale`)。
-    #[cfg(unix)]
+    #[cfg(not(target_arch = "wasm32"))]
     fn reserve(want: u32) -> io::Result<Heads> {
         let mut last = None;
-        for slots in [u32::MAX, want.saturating_mul(4).max(1 << 16), want.max(1)] {
+        #[cfg(unix)]
+        let tries = [u32::MAX, want.saturating_mul(4).max(1 << 16), want.max(1)];
+        #[cfg(windows)]
+        let tries = [want.saturating_mul(4).max(1 << 16), want.max(1)];
+        for slots in tries {
             match Self::anon(slots) {
                 Ok(h) => return Ok(h),
                 Err(e) => last = Some(e),
@@ -196,10 +206,10 @@ impl Heads {
         Err(last.unwrap())
     }
 
-    /// unix の外 (Windows など) は履歴を持てない (heads の予約と貼りに mmap を使う)。 宣言は断る。
-    #[cfg(not(unix))]
+    /// wasm は履歴を持てない (置き場は DB の隣の file)。 宣言は断る。
+    #[cfg(target_arch = "wasm32")]
     fn reserve(_want: u32) -> io::Result<Heads> {
-        Err(io::Error::new(io::ErrorKind::Unsupported, "history is not supported on this platform (it needs a unix target)"))
+        Err(io::Error::new(io::ErrorKind::Unsupported, "history is not supported on this platform (it keeps files next to the DB)"))
     }
 
     /// 予約した場所の数。
@@ -227,19 +237,19 @@ impl Heads {
         Ok(Heads { base: p as *mut u8, len, hi: AtomicU32::new(0) })
     }
 
-    #[cfg(not(unix))]
-    fn load(&self, _path: &Path, _limit: u64) -> Option<u64> {
-        false
+    #[cfg(windows)]
+    fn anon(slots: u32) -> io::Result<Heads> {
+        let len = (slots.max(1) as usize * HEAD).div_ceil(1 << 16) << 16;
+        let mut map = memmap2::MmapMut::map_anon(len)?;
+        Ok(Heads { base: map.as_mut_ptr(), len, hi: AtomicU32::new(0), _map: map })
     }
 
-    /// file `path` の中身を private に貼る。 header の印 `stamp` (entry の数) が合う時だけ。 貼れたら true。
-    #[cfg(unix)]
     /// きれいに閉じた時に置いた heads の file を貼る (印 = その時の entry の数、 `limit` 以下の物だけ)。 貼れたら印。
+    #[cfg(not(target_arch = "wasm32"))]
     fn load(&self, path: &Path, limit: u64) -> Option<u64> {
-        use std::os::unix::io::AsRawFd;
         let f = std::fs::File::open(path).ok()?;
         let mut h = [0u8; 24];
-        if std::os::unix::fs::FileExt::read_exact_at(&f, &mut h, 0).is_err() || &h[0..4] != HEADS_MAGIC {
+        if read_at(&f, &mut h, 0).is_err() || &h[0..4] != HEADS_MAGIC {
             return None;
         }
         let got = u64::from_le_bytes(h[8..16].try_into().unwrap());
@@ -251,42 +261,53 @@ impl Heads {
         if used == 0 {
             return Some(got);
         }
-        let ps = crate::segment_map::runtime_page_size();
-        let map = ((used * HEAD).div_ceil(ps) * ps).min(flen - HEADS_HEADER);
-        let p = unsafe {
-            libc::mmap(
-                self.base as *mut libc::c_void,
-                map,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_FIXED,
-                f.as_raw_fd(),
-                HEADS_HEADER as libc::off_t,
-            )
-        };
-        if p == libc::MAP_FAILED {
-            return None;
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let ps = crate::segment_map::runtime_page_size();
+            let map = ((used * HEAD).div_ceil(ps) * ps).min(flen - HEADS_HEADER);
+            let p = unsafe {
+                libc::mmap(
+                    self.base as *mut libc::c_void,
+                    map,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_FIXED,
+                    f.as_raw_fd(),
+                    HEADS_HEADER as libc::off_t,
+                )
+            };
+            if p == libc::MAP_FAILED {
+                return None;
+            }
+        }
+        #[cfg(windows)]
+        {
+            // 予約は anon の map なので、 file を読み込む (行 100 万で 32 MB)
+            let dst = unsafe { std::slice::from_raw_parts_mut(self.base, used * HEAD) };
+            if read_at(&f, dst, HEADS_HEADER as u64).is_err() {
+                return None;
+            }
         }
         self.hi.store(used as u32, Ordering::Release);
         Some(got)
     }
 
-    #[cfg(not(unix))]
-    fn persist(&self, _path: &Path, _stamp: u64) -> io::Result<()> {
-        Err(io::Error::new(io::ErrorKind::Unsupported, "history is not supported on this platform (it needs a unix target)"))
+    #[cfg(target_arch = "wasm32")]
+    fn load(&self, _path: &Path, _limit: u64) -> Option<u64> {
+        None
     }
 
     /// file に置く (きれいに閉じる時、 書き手の居ない所で)。 header に印 `stamp`。 page の倍数に詰める。
-    #[cfg(unix)]
     fn persist(&self, path: &Path, stamp: u64) -> io::Result<()> {
         let used = self.hi.load(Ordering::Acquire) as usize;
-        let ps = crate::segment_map::runtime_page_size();
+        let ps = page_size();
         let mut head = vec![0u8; HEADS_HEADER];
         head[0..4].copy_from_slice(HEADS_MAGIC);
         head[8..16].copy_from_slice(&stamp.to_le_bytes());
         head[16..24].copy_from_slice(&(used as u64).to_le_bytes());
         let body = unsafe { std::slice::from_raw_parts(self.base, used * HEAD) };
         let pad = vec![0u8; (used * HEAD).div_ceil(ps) * ps - used * HEAD];
-        crate::db_files::write_atomic_parts(path, &[&head, body, &pad])
+        write_atomic_parts(path, &[&head, body, &pad])
     }
 
     #[inline]
@@ -301,6 +322,111 @@ impl Drop for Heads {
         #[cfg(unix)]
         unsafe {
             libc::munmap(self.base as *mut libc::c_void, self.len);
+        }
+    }
+}
+
+/// `f` の `off` から `buf` を埋める (unix の `read_exact_at`、 Windows の `seek_read` を繰り返す)。
+#[cfg(not(target_arch = "wasm32"))]
+fn read_at(f: &std::fs::File, buf: &mut [u8], off: u64) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::FileExt::read_exact_at(f, buf, off)
+    }
+    #[cfg(windows)]
+    {
+        let mut done = 0;
+        while done < buf.len() {
+            match std::os::windows::fs::FileExt::seek_read(f, &mut buf[done..], off + done as u64) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => done += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn read_at(_f: &std::fs::File, _buf: &mut [u8], _off: u64) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+/// file の disk の上の大きさ (unix は割り当てた block、 他は長さ)。
+fn allocated(p: &Path) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(p).map(|m| m.blocks() * 512).unwrap_or(0)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)
+    }
+}
+
+/// heads の file を詰める page の大きさ (unix は実行時の page、 他は 64 KiB)。
+fn page_size() -> usize {
+    #[cfg(unix)]
+    {
+        crate::segment_map::runtime_page_size()
+    }
+    #[cfg(not(unix))]
+    {
+        64 * 1024
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_atomic_parts(path: &Path, parts: &[&[u8]]) -> io::Result<()> {
+    crate::db_files::write_atomic_parts(path, parts)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn write_atomic_parts(_path: &Path, _parts: &[&[u8]]) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+/// wasm: 置き場 (DB の隣の file) を持たない。 型だけ在り、 作れない (`Heads::reserve` が先に断るので、 宣言は通らない)。
+#[cfg(target_arch = "wasm32")]
+mod wasm {
+    use std::io;
+    use std::path::Path;
+
+    /// 作れない (中身が空の型): method は呼ばれない
+    pub(super) struct SegmentMap(std::convert::Infallible);
+
+    impl SegmentMap {
+        pub fn create(_path: &Path, _reserve: usize, _initial: usize) -> io::Result<SegmentMap> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+        pub fn open(_path: &Path, _reserve: usize, _readonly: bool) -> io::Result<SegmentMap> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+        pub fn grow_amortized(&self, _needed: usize) -> io::Result<()> {
+            match self.0 {}
+        }
+        pub fn base(&self) -> *mut u8 {
+            match self.0 {}
+        }
+        pub fn committed(&self) -> usize {
+            match self.0 {}
+        }
+        pub fn flush(&self, _offset: usize, _len: usize) -> io::Result<()> {
+            match self.0 {}
+        }
+        pub fn flush_all(&self) -> io::Result<()> {
+            match self.0 {}
+        }
+        pub fn mark_dirty(&self, _offset: usize, _len: usize) {
+            match self.0 {}
+        }
+        pub fn flush_pending(&self) -> bool {
+            match self.0 {}
+        }
+        pub fn flush_dirty(&self) -> io::Result<()> {
+            match self.0 {}
         }
     }
 }
@@ -1254,18 +1380,10 @@ impl HistCol {
 
     /// 列の file (header・区間・土台) の disk の上の大きさ (割り当てた block)。
     pub fn disk_allocated(&self) -> u64 {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let size = |p: PathBuf| std::fs::metadata(p).map(|m| m.blocks() * 512).unwrap_or(0);
-            size(entry_path(&self.dir, self.hid))
-                + size(base_path(&self.dir, self.hid))
-                + section_files(&self.dir, self.hid).into_iter().map(|k| size(section_path(&self.dir, self.hid, k))).sum::<u64>()
-        }
-        #[cfg(not(unix))]
-        {
-            0
-        }
+        let size = |p: PathBuf| allocated(&p);
+        size(entry_path(&self.dir, self.hid))
+            + size(base_path(&self.dir, self.hid))
+            + section_files(&self.dir, self.hid).into_iter().map(|k| size(section_path(&self.dir, self.hid, k))).sum::<u64>()
     }
 
     fn write_header(&self, len: u32) {
@@ -2171,26 +2289,25 @@ impl HistCol {
         h[0..4].copy_from_slice(HLOG_MAGIC);
         h[4..8].copy_from_slice(&u32::from(self.hid).to_le_bytes());
         h[8..16].copy_from_slice(&u64::from(base).to_le_bytes());
-        crate::db_files::write_atomic_parts(&hlog_path(&self.dir, self.hid), &[&h])
+        write_atomic_parts(&hlog_path(&self.dir, self.hid), &[&h])
     }
 
     /// 開く時: デッキの log の件の頭だけを最後の印までなめて、 値ごとの件の場所を覚える (中身は最初に問われた時に読む:
     /// [`Self::load_lazy`])。 確かめは最後から 2 つ目の印より後の件だけ (それより前は書き足した時に fsync した)。 印より後の切れた /
     /// 壊れた書き足しは捨てる。
     fn load_decks(&self) {
-        use std::os::unix::fs::FileExt;
         let path = deck_path(&self.dir, self.hid);
         let Ok(f) = std::fs::File::open(&path) else { return };
         let flen = f.metadata().map(|m| m.len()).unwrap_or(0);
         let mut h = [0u8; 8];
-        if flen < DECK_HEADER as u64 || f.read_exact_at(&mut h, 0).is_err() || &h[0..4] != DECK_MAGIC || u32::from_le_bytes(h[4..8].try_into().unwrap()) != u32::from(self.hid) {
+        if flen < DECK_HEADER as u64 || read_at(&f, &mut h, 0).is_err() || &h[0..4] != DECK_MAGIC || u32::from_le_bytes(h[4..8].try_into().unwrap()) != u32::from(self.hid) {
             return;
         }
         // 件の頭: (kind, offset, 長さ)
         let mut recs: Vec<(u32, u64, u32)> = Vec::new();
         let mut off = DECK_HEADER as u64;
         while off + 8 <= flen {
-            if f.read_exact_at(&mut h, off).is_err() {
+            if read_at(&f, &mut h, off).is_err() {
                 break;
             }
             let kind = u32::from_le_bytes(h[0..4].try_into().unwrap());
@@ -2207,7 +2324,7 @@ impl HistCol {
         for i in vstart..recs.len() {
             let (_, o, n) = recs[i];
             let mut buf = vec![0u8; 8 + n as usize + 8];
-            let good = f.read_exact_at(&mut buf, o).is_ok() && sum64(&buf[..8 + n as usize]) == u64::from_le_bytes(buf[8 + n as usize..].try_into().unwrap());
+            let good = read_at(&f, &mut buf, o).is_ok() && sum64(&buf[..8 + n as usize]) == u64::from_le_bytes(buf[8 + n as usize..].try_into().unwrap());
             if !good {
                 recs.truncate(i);
                 break;
@@ -2220,17 +2337,17 @@ impl HistCol {
         for &(kind, o, n) in &recs {
             let mut v8 = [0u8; 8];
             match kind {
-                DECK_OBSERVE if f.read_exact_at(&mut v8, o + 8).is_ok() => {
+                DECK_OBSERVE if read_at(&f, &mut v8, o + 8).is_ok() => {
                     index.insert(u64::from_le_bytes(v8), vec![(o, n)]);
                 }
-                DECK_DIFFS if f.read_exact_at(&mut v8, o + 8).is_ok() => {
+                DECK_DIFFS if read_at(&f, &mut v8, o + 8).is_ok() => {
                     if let Some(x) = index.get_mut(&u64::from_le_bytes(v8)) {
                         x.push((o, n));
                     }
                 }
                 DECK_MARK => {
                     let mut m4 = [0u8; 4];
-                    if f.read_exact_at(&mut m4, o + 8).is_ok() {
+                    if read_at(&f, &mut m4, o + 8).is_ok() {
                         mark = u32::from_le_bytes(m4);
                     }
                 }
@@ -2255,7 +2372,6 @@ impl HistCol {
 
     /// まだ log から読んでいない値 `v` の並びを読む (呼び手が繋ぐ lock を持つ)。 読んだら true。
     fn load_lazy(&self, v: u64) -> bool {
-        use std::os::unix::fs::FileExt;
         let Some(recs) = self.deck_lazy.lock().unwrap_or_else(|p| p.into_inner()).remove(&v) else { return false };
         let tail = self.deck_lazy_tail.lock().unwrap_or_else(|p| p.into_inner()).remove(&v).unwrap_or_default();
         let kmin = self.e_kmin.load(Ordering::Relaxed);
@@ -2263,7 +2379,7 @@ impl HistCol {
         let mut deck: Option<EDeck> = None;
         for (o, n) in recs {
             let mut buf = vec![0u8; 8 + n as usize + 8];
-            if f.read_exact_at(&mut buf, o).is_err() || sum64(&buf[..8 + n as usize]) != u64::from_le_bytes(buf[8 + n as usize..].try_into().unwrap()) {
+            if read_at(&f, &mut buf, o).is_err() || sum64(&buf[..8 + n as usize]) != u64::from_le_bytes(buf[8 + n as usize..].try_into().unwrap()) {
                 return false; // 壊れた: 並びは作り直す (最初に見た時のように)
             }
             let kind = u32::from_le_bytes(buf[0..4].try_into().unwrap());
@@ -3094,11 +3210,7 @@ impl HistCol {
         for (s, m) in gone {
             drop(m);
             let path = section_path(&self.dir, self.hid, s);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                freed += std::fs::metadata(&path).map(|m| m.blocks() * 512).unwrap_or(0);
-            }
+            freed += allocated(&path);
             let _ = std::fs::remove_file(&path);
             #[cfg(feature = "crashsim")]
             self.test_abort_point(3);
