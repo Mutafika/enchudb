@@ -3,6 +3,62 @@
 EnchuDB の主要 release ごとの変更を時系列で記録。 0.x 段階につき **semver 厳密
 ではない**が、 patch (z) は非 breaking、 minor (y) は API/format 変更を含む方針。
 
+## Unreleased
+
+### Added: 列の履歴 (system-versioned の列)
+
+列ごとに変更を全部残し、 過去の時点で読む。 読みの形は SQL:2011 の system-versioned table (`FOR SYSTEM_TIME AS OF / BETWEEN /
+FROM ... TO / ALL`) と MariaDB の `DELETE HISTORY ... BEFORE SYSTEM_TIME`。 時刻は UNIX epoch の ms。 sync しない DB だけ。
+
+- 宣言: engine の `Engine::declare_history(col)` / `drop_history(col)` / `history_declarations()`、 schema の
+  `TableBuilder::history(col)` (表を作る時。 外すのは engine の `drop_history`)。 履歴は宣言した時から (既に値のある行は
+  その値から始まる)。 それより前を聞くと `TemporalError::BeforeHorizon`。 WAL は要らない (WAL の無い書き込みは engine の時計で刻む)
+- 読み: 1 行の時点 t の値 (`Engine::value_at` / schema の `for_system_time_as_of(t).get(eid, col)`)、 時点 t にその値だった行の集合
+  (`pull_at` / `.where_eq(col, v)`、 後で消えた行も入る)、 1 行の版の並び (`history` / `for_system_time_all()` /
+  `for_system_time_between(t1, t2)` / `for_system_time_from_to(t1, t2)` の `.versions(eid, col)`: 値・`sys_start_ms`・`sys_end_ms`・
+  消えたか)。 版は列ごと (SQL:2011 は行ごと。 行の時点 t の版 = 各列の時点 t の版)。 版に 「誰が」 は持たない (要るならアプリの列に
+  履歴を付ける)
+- 確定の線: `Engine::history_clock(col)` / schema の `history_now_ms(col)`。 この時刻以下の時点の答えは後から変わらない
+  (書きかけの書き込みがある間、 壁時計より数 ms 遅れうる)
+- 古い履歴を捨てる: `Engine::delete_history_before(col, t)` / schema の `Table::delete_history_before(t_ms)`。 残す長さは DB が持た
+  ない (いつ・どれだけはアプリ)。 entry 約 100 万件の区間ごとに頭から捨てるので、 t より少し古い版が残りうる (`history_starts_at`
+  が今の始まり)。 書き手は止めない
+- 写し: `copy_to` / `snapshot_export` は `hist/` を写し、 写し先の `tables` に宣言 (`HIS1`) を書く。 写し先は写した時点の
+  本体と履歴が揃う (書き手と並べて取っても、 写し先の各行の履歴の最新 = 写し先の cell)
+- 電源断・落ちた後に開く時は、 履歴の糸 (同じ行の鎖・行ごとの最新・値の行集合) を 「ここまで作った」 印から戻し、 WAL の再生の後に
+  cell と突き合わせる。 cell と違う行は cell の値を 「遅くとも」 の印 (`uncertain`) 付きで足す
+- 断る (宣言が理由付きの `Err`): sync する DB (`enable_sync`、 ホストも)、 Leaf の列、 語を回収する DB (`vocab_reclaim`) の Tag の
+  列、 packed / memory の DB、 wasm (wasm は build はできて、 宣言が断る)。 readonly で開いた process は、 書き手がきれいに閉じて
+  いない間は履歴の読みが `Unavailable` (今の値の読みは今まで通り)
+
+### 互換
+
+- **宣言のある DB は file version 16** (`header.seg`)。 0.38.2 以前の binary は開かない (`unsupported EnchuDB file version 16`)。
+  旧 binary に開かせると書き込みを履歴に足さず、 `tables` を書き直す時に宣言 (`HIS1`) を落としうるため
+- 上げる前の version を header の 108 byte 目 (u32) に控える。 宣言のある間に他の理由で上がる印 (v15 の世代など) は控えの方を
+  上げる。 宣言を全部外す (`drop_history`) と控えた version に戻し、 欄を 0 に戻す。 **宣言の無い DB は 1 byte も変わらない**
+  (version も 108 の欄も、 `tables` の形も)
+- 旧 binary に戻す手順: 宣言を全部 `drop_history` してから閉じる。 `hist/` の file は消え、 `tables` から宣言が落ち、 version が
+  宣言の前に戻る。 0.38.2 の binary で、 v16 の DB を断り、 外して閉じた後の DB を開いて書けることを確かめた
+- v16 を刻んだ後・宣言を `tables` に書く前に落ちた DB (宣言の無い v16) は、 書き手で開く時に控えへ戻す
+
+### 値段
+
+- 宣言の無い DB (0.38.2 と交互に 5 run、 x86 VM 4 vCPU、 行 100 万、 書き手 1 本。 中央値): 書き込み 919 → 919 ns、 読み 36.0 →
+  38.7 ns、 値 1 つの行の束 (円柱) 15.4 → 17.0 µs、 開く 2.1 → 2.0 ms。 VM の揺れが ±10% あるので、 命令数でも比べた (cachegrind、
+  書き込み N 回と 2N 回の差、 行 1 万・WAL 付き): 書き込み 1 回 1679 → 1703 命令 (1.014 倍)、 読み 97 → 97、 行の束 810 → 801。
+  手元の machine の数は別に取る
+- 宣言した列の書き換え (同じ表の宣言の無い列との差、 組ごとの差の中央値): 111〜119 ns、 値の行集合を見た後 122〜129 ns。 disk は
+  変更 1 回 32 B と行ごとの最新 32 B / 行
+- 時点 t の 1 行 0.53〜0.70 µs (書き換えの多い行 0.32〜0.44 µs)、 時点 t の値の行集合 (約 1000 行) 25〜28 µs、 値を最初に見た時
+  だけ並びを作る 70〜87 ms、 宣言 1 回 (100 万行) 約 205 ms、 entry 240 万件の DB を開く 10 ms
+- 書き手 8 本では entry の場所を取る取り合いの上乗せがある (既知の値段。 直すなら WAL に積む所で場所を決める形)
+
+### 外す物 (この版では作らない)
+
+- sync する DB の履歴 (受けた書き込みの時刻・LWW で負けた書き込みの扱い・peer の間の始まりの揃えが要る)
+- Leaf の列、 語を回収する DB の Tag の列、 packed / memory の DB
+
 ## 0.38.2 — 2026-12-07
 
 patch。 on-disk 形式 (本体の file・oplog v5)・wire 形式・公開 API は 0.38.1 と同じ (足したのは `#[doc(hidden)]` の試験・計測の口だけ)。
