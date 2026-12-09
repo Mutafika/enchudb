@@ -640,6 +640,13 @@ impl<T> std::ops::Deref for Pad<T> {
     }
 }
 
+/// 試験用の口 (列を受けて呼ぶ)。
+#[cfg(test)]
+type TestHook = Mutex<Option<Box<dyn Fn(&HistCol) + Send>>>;
+/// 試験用の口 (1 回だけ呼ぶ)。
+#[cfg(test)]
+type TestHookOnce = Mutex<Option<Box<dyn FnOnce(&HistCol) + Send>>>;
+
 /// 宣言した列 1 本の履歴。
 pub struct HistCol {
     pub hid: u16,
@@ -689,16 +696,16 @@ pub struct HistCol {
     test_link_mid: AtomicBool,
     /// 試験用: 最初の並びの走査の後・lock の前に呼ぶ
     #[cfg(test)]
-    test_observe_mid: Mutex<Option<Box<dyn Fn(&HistCol) + Send>>>,
+    test_observe_mid: TestHook,
     /// 試験用: 古い区間を捨てる途中 (始まりを上げる所と境を入れ替える所の間) で呼ぶ
     #[cfg(test)]
-    test_drop_mid: Mutex<Option<Box<dyn Fn(&HistCol) + Send>>>,
+    test_drop_mid: TestHook,
     /// 試験用: 読みの始まりを確かめた後・鎖を読む前に 1 回呼ぶ
     #[cfg(test)]
-    test_read_mid: Mutex<Option<Box<dyn FnOnce(&HistCol) + Send>>>,
+    test_read_mid: TestHookOnce,
     /// 試験用: 場所の鎖をその場で繋ぎ直す途中 (entry を 1 つ書くたび) に呼ぶ
     #[cfg(test)]
-    test_relink_mid: Mutex<Option<Box<dyn Fn(&HistCol) + Send>>>,
+    test_relink_mid: TestHook,
     /// 試験用 (crashsim の build だけ): engine の時計 (`now`) を壁時計より先に出す ms (列の時計が WAL の時計より先に出た所を作る)
     #[cfg(feature = "crashsim")]
     test_skew_ms: AtomicU64,
@@ -1823,7 +1830,7 @@ impl HistCol {
         // きれいに閉じる時は heads 全体を土台に置いて log を空にする (開く時は貼るだけ: 差分を当てると場所ごとに entry を読む = 場所 60 万で
         // 0.6 s。 閉じるたびに heads 全体 (場所 100 万で 32 MB) を書く値段と取り替える)
         if std::fs::metadata(hlog_path(&self.dir, self.hid)).map(|m| m.len()).unwrap_or(0) > HLOG_HEADER as u64 {
-            self.heads.persist(&head_path(&self.dir, self.hid), u64::from(l))?;
+            self.heads.persist(&head_path(&self.dir, self.hid), l)?;
             self.reset_hlog(l)?;
         }
         // 値の行集合の log が並びの 2 倍より大きければ書き直す
@@ -2959,7 +2966,7 @@ impl HistCol {
         let _one = self.apply_lock.lock().unwrap_or_else(|p| p.into_inner());
         let l = self.linked_upto.load(Ordering::Acquire);
         self.flush_sections(false)?;
-        self.heads.persist(&head_path(&self.dir, self.hid), u64::from(l))?;
+        self.heads.persist(&head_path(&self.dir, self.hid), l)?;
         self.reset_hlog(l)?;
         self.head_dirty.lock().unwrap_or_else(|p| p.into_inner()).clear();
         self.rewrite_decks(l)?;
@@ -2977,7 +2984,7 @@ impl HistCol {
         let _one = self.apply_lock.lock().unwrap_or_else(|p| p.into_inner());
         let l = self.linked_upto.load(Ordering::Acquire);
         self.flush_sections(false)?;
-        self.heads.persist(&head_path(&self.dir, self.hid), u64::from(l))?;
+        self.heads.persist(&head_path(&self.dir, self.hid), l)?;
         self.reset_hlog(l)?;
         self.head_dirty.lock().unwrap_or_else(|p| p.into_inner()).clear();
         self.mark.store(l, Ordering::Release);
@@ -4600,7 +4607,7 @@ mod tests {
         assert!(c.value_at(5, 5, 5).is_err());
         assert_eq!(c.history(5, 5).len(), 200);
         for n in [0u64, 1, 2, 63, 64, 100, 199] {
-            assert_eq!(c.at_seq(5, 5, n).unwrap().value, Some(n as u64));
+            assert_eq!(c.at_seq(5, 5, n).unwrap().value, Some(n));
         }
         // 場所 5 を世代 1 (eid = 1 << 20 | 5) が使い回す: 前の住人は古い eid で読める
         let y = (1 << 20) | 5;
