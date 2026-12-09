@@ -84,7 +84,8 @@
 //!   届いた像には記録も届いている。 生きている印より先なのはこの書き出しの前の使い回しだけで、 `prev.seg` の書き出しの後・entities /
 //!   gen.seg の書き出しの前の使い回しは、 生きている印だけが届いて記録が無い像がある (review946 [3]、 残す)
 //! - commit は書いた所まで伸ばす (先回りは 64 KiB まで。 #1075: 倍々の歩幅は page を詰めて足す file の後ろに穴を作る)。 page を
-//!   足す時の先回りは 0.38.x の予約 ([`old_reserve`]) で止める (0.38.x が予約より長い file を開けないので、 review [3])
+//!   足す時の先回りは 0.38.x の予約 ([`old_reserve`]) で止める (0.38.x が予約より長い file を開けないので、 review [3])。 上げられずに
+//!   前の形のまま使う open も同じ (Unix の予約は `PRV5` の長さなので、 歩幅で伸ばすと越える。 2 回目の review [2])
 //! - 前の形 (`PRV4` / `PRV3`) は、 書ける open が `prev.seg` を開く前に横の file へ写して rename で置き換える ([`upgrade_file`])。
 //!   上げられなかった open と readonly の open は前の形のまま使う
 //! - Windows は `PRV4` のまま (0 から作る形も、 [`PAGED_FORM`]。 上げない)。 Windows の segment は予約の長さの file を全部 map
@@ -1196,7 +1197,12 @@ impl PrevSlots {
         if r.atomic_u64_slice(page, PAGE / 8).iter().any(|w| w.load(Ordering::Relaxed) != 0) {
             r.fill_at(page, PAGE, 0);
             r.mark_dirty(page, PAGE);
-            r.flush(page, PAGE).ok()?;
+            if r.flush(page, PAGE).is_err() {
+                // 2 回目の review [1]: memory はもう 0 なので、 次に足す時は確かめを素通りして、 前の中身の残る disk の page を書き出さずに
+                // 配ってしまう。 この open では page を足さない (開く時の後始末を書き出せなかった時と同じ)
+                self.no_new_pages.store(true, Ordering::Relaxed);
+                return None;
+            }
         }
         r.as_atomic_u32(H_PAGES).store(n, Ordering::Release);
         r.mark_dirty(H_PAGES, 4);
@@ -1255,9 +1261,12 @@ impl PrevSlots {
     /// 足せない (予約の外 / 空き不足) は None。
     fn slot_for_write(&self, r: &Region, slot: u32) -> Option<usize> {
         if self.legacy.load(Ordering::Relaxed) {
-            // 前の形: 場所の並びのまま (commit は歩幅で伸ばす、 前と同じ)
+            // 前の形: 場所の並びのまま。 2 回目の review [2]: Unix の予約は `PRV5` の長さ (0.38.x より長い) なので、 歩幅で伸ばす
+            // (`ensure_committed`) と先回りが 0.38.x の予約を越え、 0.38.x がその file を開けない。 先回りは 0.38.x の予約で止める
+            // (前の形の件は全部その中)
             let off = legacy_off(slot);
-            return (off + SLOT_ENTRY <= r.len() && r.ensure_committed(off + SLOT_ENTRY).is_ok()).then_some(off);
+            let slots = self.slots.load(Ordering::Relaxed);
+            return (off + SLOT_ENTRY <= r.len() && commit_to(r, off + SLOT_ENTRY, old_reserve(slots)).is_ok()).then_some(off);
         }
         if let Some(off) = self.slot_at(r, slot) {
             return Some(off);
@@ -2191,6 +2200,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 2 回目の review [2]: 上げられずに前の形 (`PRV4`) のまま使う open も、 Unix の予約 (`PRV5` の長さ、 0.38.x より長い) の中で
+    /// 伸ばす先回りを 0.38.x の予約で止める (歩幅で伸ばすと越え、 0.38.x がその file を開けない)。
+    #[test]
+    #[cfg(unix)]
+    fn a_prv4_file_kept_in_the_previous_form_stays_openable_with_the_reservation_of_0_38() {
+        const SLOTS: u32 = 10_000;
+        let dir = scratch("legacy_reserve");
+        let path = dir.join("prev.seg");
+        {
+            // 0.38.x の作った `PRV4` (予約は 0.38.x の長さ)
+            let seg =
+                std::sync::Arc::new(crate::segment_map::SegmentMap::create(&path, segment_len_in(SLOTS, false), 4096).unwrap());
+            let p = PrevSlots::off();
+            let r = unsafe { Region::from_segment(seg.clone(), seg.reserved()) };
+            p.prepare_as(r, 24, SLOTS, |o, l| seg.flush_aligned(o, l), false).unwrap();
+            assert!(p.write(3, &own(3, 1, 5)));
+            seg.flush_all().unwrap();
+        }
+        // この版の Unix の開き方 (予約は `PRV5` の長さ)。 上げずに前の形のまま使う
+        let seg = std::sync::Arc::new(crate::segment_map::SegmentMap::open(&path, segment_len_in(SLOTS, true), false).unwrap());
+        let q = PrevSlots::off();
+        let r = unsafe { Region::from_segment(seg.clone(), seg.reserved()) };
+        assert_eq!(q.attach(r, true, 24, SLOTS, |o, l| seg.flush_aligned(o, l)), Some(false));
+        assert!(q.is_legacy(), "前提: 前の形のまま使う");
+        for s in [100, 5_000, SLOTS - 1] {
+            assert!(q.write(s, &own(s, 2, u64::from(s))));
+            seg.flush_all().unwrap();
+            let len = std::fs::metadata(&path).unwrap().len() as usize;
+            assert!(len <= old_reserve(SLOTS), "場所 {s} を書いて {len} B (0.38.x の予約 {} B を越えた)", old_reserve(SLOTS));
+            assert!(
+                crate::segment_map::SegmentMap::open(&path, segment_len_in(SLOTS, false), true).is_ok(),
+                "場所 {s} を書いた file を 0.38.x の予約で開けない"
+            );
+        }
+        assert_eq!(q.read(3), Some(own(3, 1, 5)));
+        assert_eq!(q.read(SLOTS - 1), Some(own(SLOTS - 1, 2, u64::from(SLOTS - 1))));
+        drop(q);
+        drop(seg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// #1075: 記録は使い回した場所の page にだけ書き、 page (と、 その目次の page) は file の後ろへ詰めて足す (場所の最大で伸びない)。
     /// page の無い場所は記録なし。 同じ page の場所は同じ page に。
     #[test]
@@ -2416,6 +2466,13 @@ mod tests {
         assert!(wrote, "log には書く");
         assert_eq!(q.pages(), 1, "前の中身を disk で 0 に戻せないのに page を足した");
         assert_eq!(q.read(130), None);
+        // 2 回目の review [1]: 同じ open の次の page も足さない (memory はもう 0 なので、 確かめを素通りして disk の前の中身の page を
+        // 書き出さずに配る。 落ちた像で page の数・指す語・前の中身が並んで届き、 前の記録を読む)
+        let _ = crate::segment_map::tests::take_flushed(&path);
+        assert!(q.write(130, &own(130, 2, 10)), "log には書く");
+        assert_eq!(q.pages(), 1, "前の中身を disk で 0 に戻せなかった page を、 同じ open で書き出さずに配った");
+        assert_eq!(q.read(131), None);
+        assert_eq!(crate::segment_map::tests::take_flushed(&path), vec![], "page を足さないのに書き出した");
         drop((_seg, q));
         // 書き出せる: 0 に戻して書き出してから足す
         image();
