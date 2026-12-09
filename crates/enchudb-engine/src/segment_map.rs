@@ -317,20 +317,17 @@ enum Need {
     Nothing,
 }
 
-/// #1075: [`SegmentMap::track_dirty_pages`] の印 (段ごとに 1 bit = 1 page、 page の表は初めて印を立てる時に作る)。
+/// #1075: [`SegmentMap::track_dirty_pages`] の印 (1 bit = 1 page、 page の表は初めて印を立てる時に作る)。
 struct DirtyPages {
-    levels: [crate::paged::PagedCounters; DIRTY_LEVELS],
+    bits: crate::paged::PagedCounters,
 }
-
-/// #1075: 書き出しの段の数 (`prev.seg`: 記録の page の中身 → page の目次 → 目次の目次)。
-pub const DIRTY_LEVELS: usize = 3;
 
 impl DirtyPages {
     #[inline]
-    fn mark(&self, level: usize, first: usize, last: usize) {
+    fn mark(&self, first: usize, last: usize) {
         for page in first..=last {
             let (w, b) = (page / 32, 1u32 << (page % 32));
-            let Some(word) = self.levels[level].get_or_create(w) else { continue };
+            let Some(word) = self.bits.get_or_create(w) else { continue };
             if word.load(Ordering::Relaxed) & b == 0 {
                 word.fetch_or(b, Ordering::AcqRel);
             }
@@ -338,7 +335,7 @@ impl DirtyPages {
     }
 }
 
-/// #1075: page ごとの印の書き出しで、 1 段に打つ msync の数の上限。 続いていない page の組がこれより多ければ、
+/// #1075: page ごとの印の書き出しで、 1 回に打つ msync の数の上限。 続いていない page の組がこれより多ければ、
 /// 間の短い所からつないで減らす (つないだ間の汚れていない page も範囲に入る)。 msync は 1 回ごとに file の書き出しを待つ
 /// (Linux は 1 回ごとに fsync の手順) ので、 散った page を 1 つずつ書くと回数の分だけ遅い。
 const FLUSH_RUNS: usize = 8;
@@ -974,96 +971,54 @@ impl SegmentMap {
 
     /// commit 済み全域を flush。
     pub fn flush_all(&self) -> io::Result<()> {
-        // #1075: 段ごとの印を持つ segment は、 印のある page を段の順に書き出してから全域を
-        if self.pages.get().is_some() {
-            self.flush_dirty()?;
-        }
         self.flush_range(0, self.committed(), true)
     }
 
-    /// #1075: 書いた page を 1 page ずつ、 書き出しの段ごとに覚え、 [`Self::flush_dirty`] は印のある page だけを段の順に書き出す
-    /// (`dirty` の 1 つの範囲は 「印があるか」 の目安と、 なめる語の範囲にだけ使う)。 散った所に書く segment (`prev.seg` の場所の
-    /// 記録) 用: 範囲 1 つだと、 離れた 2 か所を書いた時に間の汚れていない page まで msync の範囲に入る (macOS の msync は範囲の
-    /// 長さの分だけ時間がかかる)。 段 (`mark_dirty` は 0、 [`Self::mark_dirty_level`]) は小さい段から書き出す (`prev.seg` の
-    /// 「page の中身 → 目次の語」)。 2 度目以降は何もしない。
+    /// #1075: 書いた page を 1 page ずつ覚え、 [`Self::flush_dirty`] は印のある page だけを書き出す (`dirty` の 1 つの範囲は
+    /// 「印があるか」 の目安と、 なめる語の範囲にだけ使う)。 散った所に書く segment (`prev.seg` の場所の記録) 用: 範囲 1 つだと、
+    /// 離れた 2 か所を書いた時に間の汚れていない page まで msync の範囲に入る (macOS の msync は範囲の長さの分だけ時間がかかる)。
+    /// 書き出しの順は約束しない (msync の中の順も、 kernel が先に書き戻す page も決まらない)。 2 度目以降は何もしない。
     pub fn track_dirty_pages(&self) {
         let ps = runtime_page_size();
         let words = self.reserved.div_ceil(ps).div_ceil(32);
-        let _ = self.pages.set(DirtyPages { levels: std::array::from_fn(|_| crate::paged::PagedCounters::new(words)) });
+        let _ = self.pages.set(DirtyPages { bits: crate::paged::PagedCounters::new(words) });
     }
 
-    /// [`Self::mark_dirty`] の、 書き出しの段 `level` (< [`DIRTY_LEVELS`]) を言う版。 段ごとの印を持たない segment は
-    /// `mark_dirty` と同じ。
-    #[inline]
-    pub fn mark_dirty_level(&self, offset: usize, len: usize, level: usize) {
-        if len == 0 {
-            return;
-        }
-        let Some(p) = self.pages.get().filter(|_| level > 0) else { return self.mark_dirty(offset, len) };
-        let shift = runtime_page_shift();
-        let (first, last) = ((offset >> shift) as u64, ((offset + len - 1) >> shift) as u64);
-        p.mark(level, first as usize, last as usize);
-        let cur = self.dirty.load(Ordering::Relaxed);
-        if cur >> 32 <= first && cur & DIRTY_LAST_MASK >= last {
-            return;
-        }
-        self.widen_dirty(cur, first, last);
-    }
-
-    /// [`Self::flush_dirty`] の page ごとの形: 範囲 [first, last] の語から段ごとに印を取り出し、 段の順に、 続いた page をまとめて
-    /// msync する。 書き出せなかった段 (とその後の段) の page は印に戻す。 呼び手は `flush_lock` を握っている。
+    /// [`Self::flush_dirty`] の page ごとの形: 範囲 [first, last] の語から印を取り出し、 続いた page をまとめて msync する
+    /// (組が多ければ間の短い所からつなぐ、 [`merge_runs`])。 書き出せなければ取り出した page を印に戻す。 呼び手は `flush_lock` を
+    /// 握っている。
     fn flush_dirty_pages(&self, p: &DirtyPages, first: usize, last: usize) -> io::Result<()> {
         let ps = runtime_page_size();
-        let mut taken: Vec<Vec<(usize, usize)>> = Vec::with_capacity(DIRTY_LEVELS);
-        for bits in &p.levels {
-            let mut runs: Vec<(usize, usize)> = Vec::new();
-            for w in first / 32..=last / 32 {
-                let Some(word) = bits.peek(w) else { continue };
-                let mut b = if word.load(Ordering::Relaxed) == 0 { 0 } else { word.swap(0, Ordering::AcqRel) };
-                while b != 0 {
-                    let page = w * 32 + b.trailing_zeros() as usize;
-                    b &= b - 1;
-                    match runs.last_mut() {
-                        Some((_, end)) if *end == page => *end = page + 1,
-                        _ => runs.push((page, page + 1)),
-                    }
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for w in first / 32..=last / 32 {
+            let Some(word) = p.bits.peek(w) else { continue };
+            let mut b = if word.load(Ordering::Relaxed) == 0 { 0 } else { word.swap(0, Ordering::AcqRel) };
+            while b != 0 {
+                let page = w * 32 + b.trailing_zeros() as usize;
+                b &= b - 1;
+                match runs.last_mut() {
+                    Some((_, end)) if *end == page => *end = page + 1,
+                    _ => runs.push((page, page + 1)),
                 }
             }
-            taken.push(runs);
         }
         let committed = self.committed();
-        let mut failed = None;
-        for (level, runs) in taken.iter().enumerate() {
-            for &(a, b) in merge_runs(runs, FLUSH_RUNS).iter() {
-                let (lo, hi) = (a * ps, (b * ps).min(committed));
-                if hi > lo
-                    && let Err(e) = self.flush_range(lo, hi - lo, false)
-                {
-                    failed = Some((level, e));
-                    break;
+        for &(a, b) in merge_runs(&runs, FLUSH_RUNS).iter() {
+            let (lo, hi) = (a * ps, (b * ps).min(committed));
+            if hi > lo
+                && let Err(e) = self.flush_range(lo, hi - lo, false)
+            {
+                // 書き出せなかった: 取り出した page は全部印に戻す (書き出せた組をもう一度書くのは害が無い)
+                for &(a, b) in &runs {
+                    self.mark_dirty(a * ps, (b - a) * ps);
                 }
-            }
-            if failed.is_some() {
-                break;
+                return Err(e);
             }
         }
-        match failed {
-            None => {
-                // 印のあった page は全部書き出した (`flush_range` の settle と同じ数え)
-                let flushed = self.unflushed.swap(0, Ordering::AcqRel);
-                UNFLUSHED.fetch_sub(flushed, Ordering::AcqRel);
-                Ok(())
-            }
-            Some((from, e)) => {
-                // 書き出せなかった段とその後の段の page は印に戻す (前の段は書き出した)
-                for (level, runs) in taken.iter().enumerate().skip(from) {
-                    for &(a, b) in runs {
-                        self.mark_dirty_level(a * ps, (b - a) * ps, level);
-                    }
-                }
-                Err(e)
-            }
-        }
+        // 印のあった page は全部書き出した (`flush_range` の settle と同じ数え)
+        let flushed = self.unflushed.swap(0, Ordering::AcqRel);
+        UNFLUSHED.fetch_sub(flushed, Ordering::AcqRel);
+        Ok(())
     }
 
     /// page ごとの印を持つか (test 用)。
@@ -1090,7 +1045,7 @@ impl SegmentMap {
         // #1075: page ごとの印は範囲より先に立てる (`flush_dirty` は範囲を取り出してから page の印を取り出す = 範囲に入った
         // 書き込みの page の印は必ず見える)
         if let Some(p) = self.pages.get() {
-            p.mark(0, first as usize, last as usize);
+            p.mark(first as usize, last as usize);
         }
         let cur = self.dirty.load(Ordering::Relaxed);
         if cur >> 32 <= first && cur & DIRTY_LAST_MASK >= last {
@@ -1282,9 +1237,9 @@ pub(crate) mod tests {
     }
 
     /// #1075: page ごとの印を持つ segment は、 印のある page だけを msync する (離れた 2 か所を書いても間の page を範囲に入れない)。
-    /// 段の大きい印の page は小さい段の後に書き出す。 書き出せなかった page は印に戻り、 次の書き出しで書く。
+    /// 書き出せなかった page は印に戻り、 次の書き出しで書く。
     #[test]
-    fn page_wise_marks_flush_only_the_written_pages_level_by_level() {
+    fn page_wise_marks_flush_only_the_written_pages() {
         let p = dir("page_marks").join("seg");
         let seg = SegmentMap::create(&p, 64 * MB, 4096).unwrap();
         let ps = runtime_page_size();
@@ -1292,13 +1247,12 @@ pub(crate) mod tests {
         seg.track_dirty_pages();
         assert!(seg.tracks_dirty_pages());
         let _ = take_flushed(&p);
-        // 段 2 の page 1、 段 1 の page 9、 段 0 の page 300 と 2
-        seg.mark_dirty_level(ps + 8, 4, 2);
-        seg.mark_dirty_level(9 * ps, 4, 1);
+        seg.mark_dirty(ps + 8, 4);
+        seg.mark_dirty(9 * ps, 4);
         seg.mark_dirty(300 * ps + 5, 8);
         seg.mark_dirty(2 * ps + 100, 8);
         seg.flush_dirty().unwrap();
-        assert_eq!(take_flushed(&p), vec![(2 * ps, ps), (300 * ps, ps), (9 * ps, ps), (ps, ps)], "印のある page だけ、 段の順");
+        assert_eq!(take_flushed(&p), vec![(ps, 2 * ps), (9 * ps, ps), (300 * ps, ps)], "印のある page だけ");
         assert!(!seg.has_dirty());
         seg.flush_dirty().unwrap();
         assert_eq!(take_flushed(&p), vec![], "書き出した後に同じ page をもう一度書いた");
@@ -1306,21 +1260,16 @@ pub(crate) mod tests {
         seg.mark_dirty(40 * ps, 3 * ps);
         seg.flush_dirty().unwrap();
         assert_eq!(take_flushed(&p), vec![(40 * ps, 3 * ps)]);
-        // 書き出しの失敗: 印は段ごとに戻り、 次に書く
+        // 書き出しの失敗: 印は戻り、 次に書く
         seg.mark_dirty(50 * ps, 1);
-        seg.mark_dirty_level(7 * ps, 1, 1);
+        seg.mark_dirty(7 * ps, 1);
         set_flush_hook(&p, || Err(io::Error::other("模した失敗")));
         assert!(seg.flush_dirty().is_err());
         clear_flush_hook(&p);
         let _ = take_flushed(&p);
         assert!(seg.has_dirty(), "書き出せなかった page の印が消えた");
         seg.flush_dirty().unwrap();
-        assert_eq!(take_flushed(&p), vec![(50 * ps, ps), (7 * ps, ps)], "戻した印の段が変わった");
-        // 全域の書き出しは印のある page を段の順に書いてから全域
-        seg.mark_dirty_level(3 * ps, 1, 2);
-        seg.mark_dirty(60 * ps, 1);
-        seg.flush_all().unwrap();
-        assert_eq!(take_flushed(&p), vec![(60 * ps, ps), (3 * ps, ps), (0, 512 * ps)]);
+        assert_eq!(take_flushed(&p), vec![(7 * ps, ps), (50 * ps, ps)], "戻した印の page が変わった");
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 

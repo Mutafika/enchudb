@@ -54,12 +54,16 @@
 //! - **場所ごとの配列** (引く元): 場所の最後の使い回しの記録 (bridge の宛名、 #924 の Ref、 再生の守り、 開く時の写像の見分け)。
 //!   #1075: 128 場所 (4 KiB) ずつの page に分け、 使い回した場所の page だけを持つ。 引くのは 2 段: log の後ろの目次の目次
 //!   (1 語 = 131072 場所の目次の page の番号) → 目次の page (1 語 = 128 場所の記録の page の番号) → 記録の page。 番号は 1 から、
-//!   0 = page なし = 記録なし。 目次の page と記録の page は足した順に file の後ろへ詰める (初めて書く時に 0 で埋めて足し、
-//!   header の page の数を進めてから指す語を置く)。 目次を 1 段にすると、 予約 (既定 2^28 場所) の 1/32 = 8 MiB の目次が log と
-//!   page の間の穴になる (APFS は書いた所に隣り合う 16 MiB 未満の穴を実体化する)。 前 (`PRV4`) は場所の並びの配列を使い回した場所の最大まで伸ばし、 後ろの
-//!   表で 1 行使い回すと見かけ数百 MiB、 表の中に散った使い回しは APFS が穴を実体化して表ごとに約 32 MB になった。 書き出しは
-//!   印のある page だけ (`SegmentMap::track_dirty_pages`)、 段に分けて 記録の page の中身と header → 目次の page → 目次の目次
-//!   (目次だけ届いて page の無い像を作らない。 page だけ届いて目次の無い像は記録なしと読み、 同じ位置に次の page を 0 で埋めて足す)
+//!   0 = page なし = 記録なし。 目次の page と記録の page は足した順に file の後ろへ詰める (初めて書く時に足し、 header の page
+//!   の数を進めてから指す語を置く)。 目次を 1 段にすると、 予約 (既定 2^28 場所) の 1/32 = 8 MiB の目次が log と page の間の穴に
+//!   なる (APFS は書いた所に隣り合う 16 MiB 未満の穴を実体化する)。 前 (`PRV4`) は場所の並びの配列を使い回した場所の最大まで
+//!   伸ばし、 後ろの表で 1 行使い回すと見かけ数百 MiB、 表の中に散った使い回しは APFS が穴を実体化して表ごとに約 32 MB になった。
+//!   書き出しは印のある page だけ (`SegmentMap::track_dirty_pages`)。 書き出しの順には頼らない (msync の中の順も、 kernel が
+//!   先に書き戻す page も決まらない = 足した page の中身・page の数・指す語のどれが先に disk へ届くかは決まらない)。 正しさは 2 つで
+//!   持つ: (1) 書ける open は、 page の数より後の page を指す語を 0 に戻して書き出してから page を足す
+//!   ([`PrevSlots::attach`]。 読む時も page の数より後は記録なし)、 (2) 足す位置に前の open の page の中身が残っていれば、 0 に
+//!   戻して書き出してから足す ([`PrevSlots::add_page`])。 よって 1 つの番号は配った open の 1 つの場所の page で、 その page の
+//!   disk の中身は 0 か、 その場所の記録 (落ちた像では、 書き出しの済んでいない記録は届いていないことがある = 前と同じ)
 //!   区画が一杯の周期 (1 周期 (consumer の 100 ms) に 21845 回より多く使い回した / 書き出しが続けて失敗した間など) は配列にだけ書き、
 //!   header に 「一杯だった周期」 を置く (開く時はその周期が書き出し済みでなければ配列もなめる。 なめるのは場所ごとに語 0 と周期の
 //!   2 語、 書き出した周期の記録は残りを読まない)
@@ -107,8 +111,8 @@ const H_PERSISTED: usize = 8;
 const H_OVERFLOW: usize = 16;
 /// header (`PRV5`): page の目次が覆う場所の数 (DB の予約、 目次の目次の長さと page の始まりを決める)
 const H_SLOTS: usize = 24;
-/// header (`PRV5`): 足した page の数 (記録の page と目次の page。 次に足す page の位置。 目次の語より先に disk へ届く = page の中身と
-/// 同じ段で書き出す)
+/// header (`PRV5`): 足した page の数 (記録の page と目次の page。 次に足す page の位置)。 disk の上では目次の語より遅れうる
+/// (書き出しの順は無い): 書ける open が、 この数より後の page を指す語を 0 に戻す ([`PrevSlots::attach`])
 const H_PAGES: usize = 28;
 /// 前の形 `PRV3` (周期 u32。 件の形は `PRV4` と同じ = 開く時に header を写す、 review946d [N3]): 4 = 書き出した周期、 8 = 一杯だった
 /// 周期、 12 = 場所の bit
@@ -143,9 +147,6 @@ const LEAF_WORDS: u32 = (PAGE / 4) as u32;
 const LEAF_SLOTS: u32 = PAGE_SLOTS * LEAF_WORDS;
 /// commit を伸ばす時の先回りの上限 (log と page。 歩幅で倍々に伸ばすと、 page を詰めて足す file の後ろに数 MB の穴を作る)。
 const GROW_AHEAD: usize = 64 * 1024;
-/// 書き出しの段 (`SegmentMap::mark_dirty_level`): 記録の page の中身と header → 目次の page → 目次の目次。
-const LEVEL_LEAF: usize = 1;
-const LEVEL_TOP: usize = 2;
 
 const KIND_OWN: u32 = 1;
 const KIND_TRANSLATED: u32 = 2;
@@ -551,6 +552,9 @@ pub(crate) struct PrevSlots {
     legacy: std::sync::atomic::AtomicBool,
     /// page を足す書き手を 1 本にする (足すのは page を初めて使う時だけ)
     grow: std::sync::Mutex<()>,
+    /// page を足さない (`PRV5` を開く時に、 page の数より後を指す目次の語を 0 に戻して書き出せなかった。 足すと、 戻せなかった語と
+    /// 同じ番号の page を別の場所に配りうる。 記録は log にだけ書く)
+    no_new_pages: std::sync::atomic::AtomicBool,
     /// 今の周期の区画に次に積む場所
     head: AtomicU32,
     /// 区画ごとの記録の周期の最大
@@ -595,6 +599,7 @@ impl PrevSlots {
             slots: AtomicU32::new(0),
             legacy: std::sync::atomic::AtomicBool::new(false),
             grow: std::sync::Mutex::new(()),
+            no_new_pages: std::sync::atomic::AtomicBool::new(false),
             head: AtomicU32::new(0),
             half_max: [AtomicU64::new(0), AtomicU64::new(0)],
             persisted: AtomicU64::new(0),
@@ -793,6 +798,9 @@ impl PrevSlots {
     /// 先に [`upgrade_file`] で `PRV5` に上げる。 ここに来るのは上げられなかった時と readonly)。 `PRV3` は、 `writable` なら header を
     /// `PRV4` の形に写して使う (review946d [N3])。 使えない時は None、 header を書き換えた (0 に戻した / 写した) 時は Some(true)
     /// (呼び手は header の page を書き出す)。 `flush` は `prev.seg` の範囲 (off, len) を書き出す。
+    ///
+    /// review [1]: 書ける open の `PRV5` は、 page の数 (header) より後の page を指す目次の語を 0 に戻して書き出す
+    /// ([`Self::drop_dangling_words`])。 書き出せなければこの open では page を足さない。
     pub(crate) fn attach(
         &self,
         region: Region,
@@ -806,6 +814,10 @@ impl PrevSlots {
         let bits_ok = committed && region.as_atomic_u32(H_BITS).load(Ordering::Relaxed) == bits;
         if magic == MAGIC && bits_ok && region.as_atomic_u32(H_SLOTS).load(Ordering::Relaxed) == slots {
             self.use_region(region, bits, slots, false);
+            if writable && let Err(e) = self.drop_dangling_words(&flush) {
+                eprintln!("warning: prev.seg directory could not be cleaned up ({e}); no page is added in this open");
+                self.no_new_pages.store(true, Ordering::Relaxed);
+            }
             return Some(false);
         }
         if magic == MAGIC_PRV4 && bits_ok {
@@ -847,7 +859,7 @@ impl PrevSlots {
         self.prepare(region, bits, slots, flush).is_ok().then_some(true)
     }
 
-    /// 開いた (header の合う) region を使う: `PRV5` は印を page ごとに持たせ (目次は中身の後に書き出す)、 周期を決める。
+    /// 開いた (header の合う) region を使う: `PRV5` は印を page ごとに持たせ (散った page の書き出しを絞る)、 周期を決める。
     fn use_region(&self, region: Region, bits: u32, slots: u32, legacy: bool) {
         if !legacy {
             region.track_dirty_pages();
@@ -907,6 +919,7 @@ impl PrevSlots {
         self.bits.store(bits, Ordering::Relaxed);
         self.slots.store(slots, Ordering::Relaxed);
         self.legacy.store(false, Ordering::Relaxed);
+        self.no_new_pages.store(false, Ordering::Relaxed);
         self.epoch.store(1, Ordering::Relaxed);
         self.head.store(0, Ordering::Relaxed);
         self.persisted.store(0, Ordering::Relaxed);
@@ -1027,25 +1040,84 @@ impl PrevSlots {
         (off + PAGE <= r.len() && r.is_committed(off + PAGE)).then_some(off)
     }
 
-    /// file の後ろに 0 で埋めた page を 1 つ足し (前に落ちた時に足しかけた page の残りを引き継がない)、 header の page の数を
-    /// 進める (中身と同じ段で書き出す = 指す語より先)。 (番号, 位置)。 足せない (予約の外 / 空き不足) は None。 `grow` を握って呼ぶ。
-    fn add_page(r: &Region, slots: u32) -> Option<(u32, usize)> {
+    /// file の後ろに 0 の page を 1 つ足し、 header の page の数を進める。 (番号, 位置)。 足せない (予約の外 / 空き不足 / 開く時の
+    /// 目次の後始末を書き出せなかった / 前の中身を 0 に戻して書き出せない) は None。 `grow` を握って呼ぶ。
+    ///
+    /// review [2]: 足す位置に前の中身 (前に落ちた open が足した page の中身だけ disk に届き、 page の数が届かなかった) が残っていれば、
+    /// 0 に戻してその場で書き出してから足す。 書き出しの順は約束が無い (msync の中の順も、 kernel が先に書き戻す page も決まらない)
+    /// ので、 指す語の page が先に disk へ届きうる。 その像で前の中身 (同じ場所の page なら check も合う) を記録と読まないため。
+    /// 0 の page (足す位置の多く = 穴) は memory と disk が同じなので書き出さない (同じ番号の page を 1 つの open で 2 度配らない =
+    /// この open で足す位置の memory は書いていない)。
+    fn add_page(&self, r: &Region, slots: u32) -> Option<(u32, usize)> {
+        if self.no_new_pages.load(Ordering::Relaxed) {
+            return None;
+        }
         let n = r.as_atomic_u32(H_PAGES).load(Ordering::Relaxed) + 1;
         if n as usize > max_pages(slots) {
             return None;
         }
         let page = data_off(slots) + (n as usize - 1) * PAGE;
         commit_to(r, page + PAGE).ok()?;
-        r.fill_at(page, PAGE, 0);
-        r.mark_dirty(page, PAGE);
+        if r.atomic_u64_slice(page, PAGE / 8).iter().any(|w| w.load(Ordering::Relaxed) != 0) {
+            r.fill_at(page, PAGE, 0);
+            r.mark_dirty(page, PAGE);
+            r.flush(page, PAGE).ok()?;
+        }
         r.as_atomic_u32(H_PAGES).store(n, Ordering::Release);
         r.mark_dirty(H_PAGES, 4);
         Some((n, page))
     }
 
-    /// 場所 `slot` の配列の件の位置 (書く時)。 `PRV5` で場所の page が無ければ足す (目次の page が無ければそれも): page を 0 で埋めて
-    /// 足してから、 指す語を置く。 書き出しは段で 記録の page の中身と header → 目次の page → 目次の目次 (`SegmentMap::track_dirty_pages`、
-    /// 目次だけ届いて page の無い像を作らない)。 足せない (予約の外 / 空き不足) は None。
+    /// review [1]: 開いた `PRV5` (書ける open) の目次の語 (目次の目次と、 page の数の中の目次の page) のうち、 page の数 (header)
+    /// より後の page を指す語を 0 に戻し、 戻した page をその場で書き出す。 戻した語の数。 書き出せなければ Err。
+    ///
+    /// 書き出しの順は約束が無いので、 前の open が足した page を指す語だけ disk に届き、 page の数が届かなかった像がある。 読む時は
+    /// page の数より後を記録なしと読むが ([`Self::page_off`])、 この open が同じ番号の page を別の場所に足すと、 残った語がその
+    /// page を指し直す (前の場所の書き込みが今の場所の記録を上書きする)。 page を足す前に disk の上から消す。 page の数の中の
+    /// 語は、 番号を配った open の物 (配った後の open は page の数を越えた番号だけを配り直し、 その前にその番号を指す語を消している)。
+    /// なめるのは目次の目次と目次の page だけ (予約 2^28 場所で 8 KiB と、 目次の page 1 つが 13 万場所)。
+    fn drop_dangling_words(&self, flush: &impl Fn(usize, usize) -> std::io::Result<()>) -> std::io::Result<u32> {
+        let Some(r) = self.region.get() else { return Ok(0) };
+        let slots = self.slots.load(Ordering::Relaxed);
+        let pages = r.as_atomic_u32(H_PAGES).load(Ordering::Relaxed).min(max_pages(slots) as u32);
+        let mut touched: Vec<usize> = Vec::new();
+        let mut dropped = 0;
+        let mut clear = |w: usize, page: usize| {
+            r.as_atomic_u32(w).store(0, Ordering::Relaxed);
+            r.mark_dirty(w, 4);
+            if touched.last() != Some(&page) {
+                touched.push(page);
+            }
+            dropped += 1;
+        };
+        for t in 0..slots.div_ceil(LEAF_SLOTS) {
+            let top = Self::top_word(t * LEAF_SLOTS);
+            let Some(n) = Self::load_word(r, top) else { break };
+            if n == 0 {
+                continue;
+            }
+            if n > pages {
+                clear(top, top / PAGE * PAGE);
+                continue;
+            }
+            let Some(leaf) = Self::page_off(r, slots, n) else { continue };
+            for i in 0..LEAF_WORDS as usize {
+                if r.as_atomic_u32(leaf + 4 * i).load(Ordering::Relaxed) > pages {
+                    clear(leaf + 4 * i, leaf);
+                }
+            }
+        }
+        touched.sort_unstable();
+        touched.dedup();
+        for page in touched {
+            flush(page, PAGE)?;
+        }
+        Ok(dropped)
+    }
+
+    /// 場所 `slot` の配列の件の位置 (書く時)。 `PRV5` で場所の page が無ければ足して (目次の page が無ければそれも、
+    /// [`Self::add_page`])、 指す語を置く。 書き出しの順には頼らない (page の数より先に語が disk へ届いた像は、 開く時に語を消す)。
+    /// 足せない (予約の外 / 空き不足) は None。
     fn slot_for_write(&self, r: &Region, slot: u32) -> Option<usize> {
         if self.legacy.load(Ordering::Relaxed) {
             // 前の形: 場所の並びのまま (commit は歩幅で伸ばす、 前と同じ)
@@ -1068,16 +1140,16 @@ impl PrevSlots {
         let leaf = match Self::page_off(r, slots, Self::load_word(r, top).unwrap_or(0)) {
             Some(leaf) => leaf,
             None => {
-                let (n, leaf) = Self::add_page(r, slots)?;
+                let (n, leaf) = self.add_page(r, slots)?;
                 r.as_atomic_u32(top).store(n, Ordering::Release);
-                r.mark_dirty_level(top, 4, LEVEL_TOP);
+                r.mark_dirty(top, 4);
                 leaf
             }
         };
-        let (n, page) = Self::add_page(r, slots)?;
+        let (n, page) = self.add_page(r, slots)?;
         let w = Self::leaf_word(leaf, slot);
         r.as_atomic_u32(w).store(n, Ordering::Release);
-        r.mark_dirty_level(w, 4, LEVEL_LEAF);
+        r.mark_dirty(w, 4);
         Some(page + SLOT_ENTRY * (slot % PAGE_SLOTS) as usize)
     }
 
@@ -1913,9 +1985,9 @@ mod tests {
         assert_eq!(other.read(4), None);
     }
 
-    /// #1075: 足す page は 0 で埋める。 前に落ちた時に page の中身だけ届いて目次と page の数が届かなかった像 (page の数は中身と同じ段で
-    /// 書き出すが、 msync の中の順は無い) では、 同じ位置に次の page を足す。 埋めないと、 前の page の場所の記録が残り、 同じ場所の
-    /// page なら check も合う (書いていない場所の記録を読む)。
+    /// #1075: 足す page は 0 にする。 前に落ちた時に page の中身だけ届いて目次と page の数が届かなかった像 (書き出しの順は決まらない)
+    /// では、 同じ位置に次の page を足す。 0 にしないと、 前の page の場所の記録が残り、 同じ場所の page なら check も合う (書いて
+    /// いない場所の記録を読む)。 disk の上で 0 にするのは `a_stale_page_is_zeroed_on_disk_before_it_is_dealt_again`。
     #[test]
     fn a_new_page_does_not_inherit_a_stale_page_left_behind() {
         let mut buf = vec![0u64; segment_len(1024).div_ceil(8)];
@@ -1940,12 +2012,12 @@ mod tests {
         assert_eq!(q.read(131), None, "足した page に前の page の記録が残った");
     }
 
-    /// #1075: 書き出しは 記録の page の中身 (と header の page の数) → 目次の page → 目次の目次 の順 (目次だけ届いて page の無い像を
-    /// 作らない)。 印のある page だけを書き出す (遠い場所の記録の間の page を msync の範囲に入れない)。
+    /// #1075: 書き出しは印のある page だけ (遠い場所の記録の間の page を msync の範囲に入れない)。 0 の位置に page を足す書き込みは
+    /// その場では書き出さない (system call なし)。
     #[test]
-    fn the_page_contents_are_written_out_before_the_directory() {
+    fn only_the_written_pages_are_written_out() {
         const SLOTS: u32 = 1_000_000;
-        let dir = scratch("order");
+        let dir = scratch("marks");
         let path = dir.join("prev.seg");
         let seg = std::sync::Arc::new(crate::segment_map::SegmentMap::create(&path, segment_len(SLOTS), 4096).unwrap());
         let r = unsafe { Region::from_segment(seg.clone(), seg.reserved()) };
@@ -1956,22 +2028,18 @@ mod tests {
         let ps = crate::segment_map::runtime_page_size();
         for (i, slot) in [3u32, SLOTS - 1, 4 * PAGE_SLOTS].into_iter().enumerate() {
             assert!(p.write(slot, &own(slot, 1, 5 + i as u64)));
+            assert_eq!(crate::segment_map::tests::take_flushed(&path), vec![], "0 の位置に page を足して書き出した");
             seg.flush_dirty().unwrap();
             let flushed = crate::segment_map::tests::take_flushed(&path);
             let r = p.region.get().unwrap();
             let page = p.slot_at(r, slot).unwrap();
             let leaf = PrevSlots::page_off(r, SLOTS, r.as_atomic_u32(PrevSlots::top_word(slot)).load(Ordering::Relaxed)).unwrap();
-            let has = |o: usize| move |&(a, n): &(usize, usize)| a <= o / ps * ps && o < a + n;
-            let first = |o: usize| flushed.iter().position(has(o));
-            let last = |o: usize| flushed.iter().rposition(has(o));
-            let (c, h) = (first(page), first(H_PAGES));
-            let (l, t) = (last(PrevSlots::leaf_word(leaf, slot)), last(PrevSlots::top_word(slot)));
-            assert!(c.is_some() && h.is_some() && l.is_some(), "書き出していない: {flushed:x?}");
-            assert!(c < l && h < l, "目次の page を記録の page の中身 / page の数より先に書き出した: {flushed:x?}");
-            if i < 2 {
-                // 目次の page を足した書き込み
-                assert!(t.is_some_and(|t| Some(t) > l), "目次の目次を目次の page より先に書き出した: {flushed:x?}");
+            let has = |o: usize| flushed.iter().any(|&(a, n)| a <= o / ps * ps && o < a + n);
+            for o in [page, H_PAGES, PrevSlots::leaf_word(leaf, slot)] {
+                assert!(has(o), "{o:#x} を書き出していない: {flushed:x?}");
             }
+            // 目次の page を足した書き込みは目次の目次も
+            assert!(i == 2 || has(PrevSlots::top_word(slot)), "目次の目次を書き出していない: {flushed:x?}");
             let total: usize = flushed.iter().map(|&(_, n)| n).sum();
             assert!(total <= 6 * ps, "書き出した範囲が広い ({total} B): {flushed:x?}");
         }
@@ -1980,6 +2048,124 @@ mod tests {
             "file が使った page より伸びた"
         );
         drop(p);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// review [1]: 前の open が足した page を指す語だけ disk に届き、 page の数 (header) が届かなかった像 (書き出しの順は決まらない)。
+    /// 書ける open は、 page の数より後を指す語を 0 に戻してその場で書き出す。 残すと、 この open が同じ番号の page を別の場所に
+    /// 足した時に、 残った語がその page を指し直す (前の場所の書き込みが今の場所の記録を上書きする)。
+    #[test]
+    fn a_word_past_the_page_count_is_dropped_before_its_number_is_dealt_again() {
+        const SLOTS: u32 = 1024;
+        let (x, y) = (130, 130 + 2 * PAGE_SLOTS); // 別の page の、 page の中の同じ位置
+        let image = || {
+            let mut buf = vec![0u64; segment_len(SLOTS).div_ceil(8)];
+            let p = PrevSlots::off();
+            p.prepare(region(&mut buf), 24, SLOTS, no_flush).unwrap();
+            assert!(p.write(x, &own(x, 1, 5)));
+            assert_eq!(p.pages(), 2, "目次の page (1) と x の page (2)");
+            // header の page だけ、 x の page を足す前の像 (page の数 1)。 目次の page の語 (→ 2) は届いた
+            region(&mut buf).as_atomic_u32(H_PAGES).store(1, Ordering::Relaxed);
+            buf
+        };
+        let leaf = data_off(SLOTS);
+        let mut buf = image();
+        let flushed = std::cell::RefCell::new(Vec::new());
+        let q = PrevSlots::off();
+        let flush = |off: usize, len: usize| {
+            flushed.borrow_mut().push((off, len));
+            Ok(())
+        };
+        assert_eq!(q.attach(region(&mut buf), true, 24, SLOTS, flush), Some(false));
+        assert_eq!(*flushed.borrow(), vec![(leaf, PAGE)], "0 に戻した語の page を書き出していない");
+        assert_eq!(q.read(x), None, "page の数より後の page の記録を読んだ");
+        let r = q.region.get().unwrap();
+        assert_eq!(r.as_atomic_u32(PrevSlots::leaf_word(leaf, x)).load(Ordering::Relaxed), 0, "語が残った");
+        // 同じ番号 (2) の page を y に足し、 x にもう一度書く: x は別の page に (y の記録を上書きしない)
+        assert!(q.write(y, &own(y, 2, 7)));
+        assert!(q.write(x, &own(x, 2, 9)));
+        assert_eq!(q.pages(), 3);
+        assert_eq!(q.read(y), Some(own(y, 2, 7)), "前の open の語が y の page を指し直した");
+        assert_eq!(q.read(x), Some(own(x, 2, 9)));
+        // readonly の open は書かない (page の数より後は読まないだけ)
+        let mut ro = image();
+        let saved = ro.clone();
+        let q = PrevSlots::off();
+        assert_eq!(q.attach(region(&mut ro), false, 24, SLOTS, |_, _| panic!("readonly で書き出した")), Some(false));
+        assert_eq!(q.read(x), None);
+        assert_eq!(ro, saved, "readonly の open が像を書き換えた");
+        // 0 に戻した語を書き出せなければ、 この open では page を足さない (記録は log にだけ)
+        let mut buf = image();
+        let q = PrevSlots::off();
+        assert_eq!(q.attach(region(&mut buf), true, 24, SLOTS, |_, _| Err(std::io::Error::other("模した失敗"))), Some(false));
+        assert!(q.write(y, &own(y, 2, 7)), "log には書く");
+        assert_eq!(q.pages(), 1, "目次の後始末を書き出せないのに page を足した");
+        assert_eq!(q.read(y), None);
+        assert_eq!(q.unpersisted(), vec![(x, own(x, 1, 5)), (y, own(y, 2, 7))]);
+    }
+
+    /// review [2]: 足す位置に前の open の page の中身が残る像 (page の中身は届き、 page の数と指す語は届かなかった) で page を足す時は、
+    /// 0 に戻してその場で書き出してから足す (指す語と page の数が先に disk へ届いても、 前の中身を記録と読まない)。 書き出せなければ
+    /// 足さない。 0 の位置 (穴) は書き出さない。
+    #[test]
+    fn a_stale_page_is_zeroed_on_disk_before_it_is_dealt_again() {
+        const SLOTS: u32 = 1024;
+        let dir = scratch("stale");
+        let path = dir.join("prev.seg");
+        let len = segment_len(SLOTS);
+        let page2 = data_off(SLOTS) + PAGE;
+        let image = || {
+            let _ = std::fs::remove_file(&path);
+            let seg = std::sync::Arc::new(crate::segment_map::SegmentMap::create(&path, len, 4096).unwrap());
+            let p = PrevSlots::off();
+            p.prepare(unsafe { Region::from_segment(seg.clone(), seg.reserved()) }, 24, SLOTS, |o, l| seg.flush_aligned(o, l))
+                .unwrap();
+            assert!(p.write(130, &own(130, 1, 5)));
+            assert!(p.write(131, &own(131, 1, 6)));
+            assert_eq!(p.slot_at(p.region.get().unwrap(), 130), Some(page2 + 2 * SLOT_ENTRY), "前提: 場所 130 の page は 2");
+            // 目次の語と page の数だけ届かなかった像 (page 2 の中身は disk にある)
+            let r = p.region.get().unwrap();
+            r.as_atomic_u32(PrevSlots::leaf_word(data_off(SLOTS), 130)).store(0, Ordering::Relaxed);
+            r.as_atomic_u32(H_PAGES).store(1, Ordering::Relaxed);
+            seg.flush_all().unwrap();
+        };
+        let open = || {
+            let seg = std::sync::Arc::new(crate::segment_map::SegmentMap::open(&path, len, false).unwrap());
+            let q = PrevSlots::off();
+            let r = unsafe { Region::from_segment(seg.clone(), seg.reserved()) };
+            assert_eq!(q.attach(r, true, 24, SLOTS, |o, l| seg.flush_aligned(o, l)), Some(false));
+            (seg, q)
+        };
+        let ps = crate::segment_map::runtime_page_size();
+        // 書き出せない: 足さない (0 に戻した memory は page cache に残るので、 次は像を作り直す)
+        image();
+        let (_seg, q) = open();
+        let _ = crate::segment_map::tests::take_flushed(&path);
+        crate::segment_map::tests::set_flush_hook(&path, || Err(std::io::Error::other("模した失敗")));
+        let wrote = q.write(130, &own(130, 2, 9));
+        crate::segment_map::tests::clear_flush_hook(&path);
+        assert!(wrote, "log には書く");
+        assert_eq!(q.pages(), 1, "前の中身を disk で 0 に戻せないのに page を足した");
+        assert_eq!(q.read(130), None);
+        drop((_seg, q));
+        // 書き出せる: 0 に戻して書き出してから足す
+        image();
+        let (_seg, q) = open();
+        let _ = crate::segment_map::tests::take_flushed(&path);
+        assert!(q.write(130, &own(130, 2, 9)));
+        assert_eq!(q.pages(), 2, "前提: 同じ位置に page を足した");
+        let flushed = crate::segment_map::tests::take_flushed(&path);
+        assert!(
+            flushed.iter().any(|&(a, n)| a <= page2 / ps * ps && page2 + PAGE <= a + n),
+            "前の中身を 0 に戻した page を足す前に書き出していない: {flushed:x?}"
+        );
+        assert_eq!(q.read(130), Some(own(130, 2, 9)));
+        assert_eq!(q.read(131), None, "足した page に前の page の記録が残った");
+        // 0 の位置 (穴) に足す時は書き出さない
+        assert!(q.write(300, &own(300, 2, 10)));
+        assert_eq!(q.pages(), 3);
+        assert_eq!(crate::segment_map::tests::take_flushed(&path), vec![], "0 の page を足して書き出した");
+        drop((_seg, q));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
