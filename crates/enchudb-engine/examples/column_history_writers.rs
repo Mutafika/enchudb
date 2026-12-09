@@ -369,13 +369,13 @@ fn main() {
     for &per_row in &stages {
         let t0 = Instant::now();
         for (h, card) in [("t.h1000", 1000u64), ("t.h10", 10)] {
-            eng.history_forget_decks(h).unwrap();
+            eng.history_forget_value_index(h).unwrap();
             bulk(&eng, &rows, eng.himo_id(h).unwrap() as u16, card, per_row.saturating_sub(done_per_row) * u64::from(ROWS), &mut rng);
         }
         done_per_row = done_per_row.max(per_row);
         println!("== {per_row} changes per row (bulk {:.0} s)", t0.elapsed().as_secs_f64());
         for (card, u, h, views) in [(1000u64, "t.u1000", "t.h1000", &[1usize, 10][..]), (10, "t.u10", "t.h10", &[1][..])] {
-            eng.history_forget_decks(h).unwrap();
+            eng.history_forget_value_index(h).unwrap();
             let _ = eng.history_e_stats(h);
             let br = extra(&eng, &rows, u, h, card, &mut rng);
             let bh = extra(&eng, &hot, u, h, card, &mut rng);
@@ -391,7 +391,7 @@ fn main() {
             );
             for &nv in views {
                 let vals: Vec<u64> = (0..nv as u64).collect();
-                eng.history_forget_decks(h).unwrap();
+                eng.history_forget_value_index(h).unwrap();
                 let (obs_ms, stall) = first_view(&eng, &rows, h, card, &vals);
                 let _ = eng.history_e_stats(h);
                 let xr = extra(&eng, &rows, u, h, card, &mut rng);
@@ -401,7 +401,7 @@ fn main() {
                 // 時点 t の 1 行: S1 = 持ったまま → 捨てて
                 quiesce();
                 let (held1, far, in1) = rows_at(&eng, &rows, &hot, h, &mut rng);
-                eng.history_forget_decks(h).unwrap();
+                eng.history_forget_value_index(h).unwrap();
                 let (forgot1, _, _) = rows_at(&eng, &rows, &hot, h, &mut rng);
                 // S2 = 捨てたまま → 作り直して持ったまま
                 quiesce();
@@ -414,7 +414,7 @@ fn main() {
                     dmem as f64 / 1e6
                 );
             }
-            eng.history_forget_decks(h).unwrap();
+            eng.history_forget_value_index(h).unwrap();
         }
     }
     drop(eng);

@@ -72,8 +72,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for when in [start - 1, 0] {
         match orders.for_system_time_as_of(when).count_eq("status", "open") {
             Ok(n) => println!("as of {when}: {n} (unexpected)"),
-            Err(TemporalError::BeforeHorizon { horizon_ms }) => {
-                println!("as of {when}: before history (answerable from {horizon_ms})")
+            Err(TemporalError::BeforeHistoryStart { starts_at_ms }) => {
+                println!("as of {when}: before history (answerable from {starts_at_ms})")
             }
             Err(e) => println!("as of {when}: other error {e}"),
         }

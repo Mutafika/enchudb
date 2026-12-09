@@ -30,7 +30,7 @@ EnchuDB の用語集 (2026-05-25 / 0.8.3 時点、 **2026-07-05 / 0.9.0 で §11
 | **vid** | engine | Vocabulary の id。 同じ string は同じ vid (Tag 系)、 Leaf は dedupe しないので別 vid |
 | **FreeStore** | engine | Leaf himo 用の dedupe しない文字列領域。 同じ string でも tie ごとに別 vid |
 | **column history (列の履歴、 system-versioned の列)** | engine / schema | 宣言した列 (`Engine::declare_history` / schema の `.history(col)`) の変更を行ごとに (時刻, 値) で残す仕組み。 読みは SQL:2011 の `FOR SYSTEM_TIME AS OF / BETWEEN / FROM … TO / ALL` (`for_system_time_*`)、 古い履歴を捨てるのは `DELETE HISTORY … BEFORE SYSTEM_TIME` (`delete_history_before`、 区間ごと)。 置き場は `{db}/hist/`。 宣言のある DB は format v16 |
-| **horizon (履歴の始まり)** | engine / schema | 列の履歴が答えられる最も古い時刻: 宣言の時、 古い区間を捨てた後は捨てた変更の時刻の最大。 それより前は `TooOld` / `BeforeHorizon` |
+| **履歴の始まり (history start)** | engine / schema | 列の履歴が答えられる最も古い時刻: 宣言の時、 古い区間を捨てた後は捨てた変更の時刻の最大。 それより前は `HistError::TooOld { starts_at }` / `TemporalError::BeforeHistoryStart { starts_at_ms }`。 読むのは `history_starts_at` (engine は `pack` した時刻、 schema は ms)。 内部の名前 (`horizon`) は外に出さない |
 
 ### ValueType (= value の格納方式、 旧 HimoType — 0.10.0 で rename 実施)
 

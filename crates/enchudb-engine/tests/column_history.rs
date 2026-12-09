@@ -1549,7 +1549,7 @@ fn crash_in_the_middle_of_dropping() {
         let files = hist_files(&p);
         let eng = reopen(&p);
         let (_, boundary) = eng.history_sections(V).unwrap();
-        let hz = eng.history_horizon(V).unwrap();
+        let hz = eng.history_starts_at(V).unwrap();
         if at == 1 {
             assert_eq!(boundary, 0, "付け替えの前に落ちたのに捨てた ({files:?})");
         } else {
@@ -1668,7 +1668,7 @@ fn drop_survives_reopen() {
     assert!(tables.windows(4).any(|w| w == b"HIS1") && !tables.windows(4).any(|w| w == b"HIK1"));
     let eng = reopen(&db);
     assert_eq!(eng.history_sections(V).unwrap().1, b0);
-    assert_eq!(eng.history_horizon(V).unwrap(), r.horizon);
+    assert_eq!(eng.history_starts_at(V).unwrap(), r.horizon);
     let h1: Hist =
         rows.iter().map(|&e| eng.history(e, V).unwrap().iter().map(|c| (c.time, c.value, c.seq, c.base)).collect()).collect();
     assert_eq!(h0, h1);
@@ -1815,7 +1815,7 @@ mod marks {
                 eng.history_checkpoint(V).unwrap();
             }
         }
-        let hz = eng.history_horizon(V).unwrap();
+        let hz = eng.history_starts_at(V).unwrap();
         let mut lines = vec![format!("{hz}")];
         for &t in times.iter().filter(|&&t| t >= hz) {
             for &e in &rows {
@@ -1853,7 +1853,7 @@ mod marks {
         let txt = std::fs::read_to_string(p.join("answers.txt")).unwrap();
         let mut it = txt.lines();
         let hz: u64 = it.next().unwrap().parse().unwrap();
-        assert_eq!(eng.history_horizon(V).unwrap(), hz);
+        assert_eq!(eng.history_starts_at(V).unwrap(), hz);
         let mut n = 0;
         for line in it {
             let f: Vec<&str> = line.split(' ').collect();
@@ -1910,7 +1910,7 @@ mod marks {
             let p = s.db();
             drop(create_sections(&p, false, Some(6)));
             run_child("marks::torn_logs_fall_back_to_the_previous_mark", &p, 16, 10, None);
-            for f in ["deck", "hlog"] {
+            for f in ["byval", "hlog"] {
                 let path = file(&p, f);
                 let len = std::fs::metadata(&path).unwrap().len();
                 let f2 = std::fs::OpenOptions::new().write(true).open(&path).unwrap();

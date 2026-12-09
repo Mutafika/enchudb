@@ -12,7 +12,7 @@ FROM ... TO / ALL`) と MariaDB の `DELETE HISTORY ... BEFORE SYSTEM_TIME`。 �
 
 - 宣言: engine の `Engine::declare_history(col)` / `drop_history(col)` / `history_declarations()`、 schema の
   `TableBuilder::history(col)` (表を作る時。 外すのは engine の `drop_history`)。 履歴は宣言した時から (既に値のある行は
-  その値から始まる)。 それより前を聞くと `TemporalError::BeforeHorizon`。 WAL は要らない (WAL の無い書き込みは engine の時計で刻む)
+  その値から始まる)。 それより前を聞くと `TemporalError::BeforeHistoryStart`。 WAL は要らない (WAL の無い書き込みは engine の時計で刻む)
 - 読み: 1 行の時点 t の値 (`Engine::value_at` / schema の `for_system_time_as_of(t).get(eid, col)`)、 時点 t にその値だった行の集合
   (`pull_at` / `.where_eq(col, v)`、 後で消えた行も入る)、 1 行の版の並び (`history` / `for_system_time_all()` /
   `for_system_time_between(t1, t2)` / `for_system_time_from_to(t1, t2)` の `.versions(eid, col)`: 値・`sys_start_ms`・`sys_end_ms`・

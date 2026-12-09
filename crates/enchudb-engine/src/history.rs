@@ -107,8 +107,8 @@ pub fn unpack(t: u64) -> enchudb_oplog::Hlc {
 pub enum HistError {
     /// 紐が無い / 履歴を宣言していない
     NotDeclared,
-    /// 時点が始まり (宣言の時刻) より前
-    TooOld { horizon: u64 },
+    /// 時点が履歴の始まり (宣言の時刻 / 古い履歴を捨てた所) より前。 `starts_at` 以後なら答えられる
+    TooOld { starts_at: u64 },
     /// 場所ごとの最新が entry と合わない: readonly で開いた process で戻せなかった (書き手が開いている / きれいに閉じていない。
     /// 繋ぎ直せない = entry を書く)、 または書き手で entry を繋げなかった (memory が無い。 次に開く時に繋ぎ直す)。 答えない
     Unavailable,
@@ -116,14 +116,15 @@ pub enum HistError {
 
 impl From<TooOld> for HistError {
     fn from(t: TooOld) -> Self {
-        HistError::TooOld { horizon: t.horizon }
+        HistError::TooOld { starts_at: t.starts_at }
     }
 }
 
 /// 時点が始まり (宣言の時刻) より前: その時点の値は持っていない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TooOld {
-    pub horizon: u64,
+    /// 履歴の始まり (`pack` した時刻): これ以後の時点なら答えられる
+    pub starts_at: u64,
 }
 
 /// 時点 t の 1 行の答え。
@@ -587,7 +588,7 @@ macro_rules! probe {
 }
 
 /// 測り用: 値ごとの並びの (値, 差分の数, 差分の容量, 控えの数, 控えの eid の数の合計)。
-pub type DeckDetail = (u64, usize, usize, usize, usize);
+pub type ValueIndexDetail = (u64, usize, usize, usize, usize);
 
 /// [`HistCol::plan`] の答え: 足す entry の糸と印。
 struct Plan {
@@ -901,11 +902,11 @@ fn hlog_path(dir: &Path, hid: u16) -> PathBuf {
 }
 
 fn deck_path(dir: &Path, hid: u16) -> PathBuf {
-    dir.join("hist").join(format!("{hid:04}.deck"))
+    dir.join("hist").join(format!("{hid:04}.byval"))
 }
 
 fn deck_tmp_path(dir: &Path, hid: u16) -> PathBuf {
-    dir.join("hist").join(format!("{hid:04}.deck.tmp"))
+    dir.join("hist").join(format!("{hid:04}.byval.tmp"))
 }
 
 /// 書き足す file の 1 件の確かめ (FNV-1a 64)。 途中で切れた / 壊れた書き足しを見分ける。
@@ -2017,7 +2018,7 @@ impl HistCol {
     }
 
     /// 測り用: 値ごとの (値, 差分の数, 差分の容量, 控えの数, 控えの eid の数の合計)。
-    pub fn e_deck_detail(&self) -> Vec<DeckDetail> {
+    pub fn e_deck_detail(&self) -> Vec<ValueIndexDetail> {
         let decks = self.edecks.read().unwrap_or_else(|p| p.into_inner());
         let mut v: Vec<_> = decks
             .iter()
@@ -2258,7 +2259,7 @@ impl HistCol {
     /// + K 以内の差分。
     pub fn pull_at_e(&self, v: u64, t: u64) -> Result<Vec<u32>, TooOld> {
         if t < self.horizon() {
-            return Err(TooOld { horizon: self.horizon() });
+            return Err(TooOld { starts_at: self.horizon() });
         }
         self.drain();
         let out = loop {
@@ -2288,7 +2289,7 @@ impl HistCol {
     #[inline]
     fn check_horizon(&self, t: u64) -> Result<(), TooOld> {
         let h = self.horizon();
-        if t < h { Err(TooOld { horizon: h }) } else { Ok(()) }
+        if t < h { Err(TooOld { starts_at: h }) } else { Ok(()) }
     }
 
     /// 鎖を lock なしで読む `f` を、 場所の鎖の繋ぎ直し ([`Self::relink_slot`]) と重ならなかった回の答えにする (重なったら読み直す)。

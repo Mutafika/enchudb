@@ -88,8 +88,8 @@ fn as_of_between_and_all() {
 
     // 宣言していない列 / 宣言より前
     assert!(matches!(then.get(a, "note"), Err(TemporalError::NoHistory(c)) if c == "note"));
-    assert!(matches!(t.for_system_time_as_of(1).get(a, "status"), Err(TemporalError::BeforeHorizon { .. })));
-    assert!(matches!(t.for_system_time_as_of(1).where_eq("status", "nope"), Err(TemporalError::BeforeHorizon { .. })));
+    assert!(matches!(t.for_system_time_as_of(1).get(a, "status"), Err(TemporalError::BeforeHistoryStart { .. })));
+    assert!(matches!(t.for_system_time_as_of(1).where_eq("status", "nope"), Err(TemporalError::BeforeHistoryStart { .. })));
     let starts = t.history_starts_at("status").unwrap();
     assert!(starts >= declared_ms && starts <= t0, "履歴の始まり {starts}");
     let e = t.for_system_time_as_of(starts - 1).get(a, "status").unwrap_err();
@@ -99,8 +99,8 @@ fn as_of_between_and_all() {
     let _ = std::fs::remove_dir_all(&path);
 }
 
-/// `DELETE HISTORY … BEFORE SYSTEM_TIME`: 古い版を区間ごと捨てた後、 始まりより前は BeforeHorizon、 始まり以後の答えは前と同じ。 各行の
-/// 最初の版は `from_horizon` (本当の時刻のまま)。
+/// `DELETE HISTORY … BEFORE SYSTEM_TIME`: 古い版を区間ごと捨てた後、 始まりより前は BeforeHistoryStart、 始まり以後の答えは前と同じ。 各行の
+/// 最初の版は `from_history_start` (本当の時刻のまま)。
 #[test]
 fn delete_history_before() {
     let path = tmp("delete");
@@ -125,13 +125,13 @@ fn delete_history_before() {
         for (j, &e) in rows.iter().enumerate() {
             match t.for_system_time_as_of(m).get(e, "balance") {
                 Ok(v) => assert_eq!(v, before[i][j], "時点 {i} 行 {j}"),
-                Err(TemporalError::BeforeHorizon { horizon_ms }) => assert!(m < horizon_ms && horizon_ms == starts),
+                Err(TemporalError::BeforeHistoryStart { starts_at_ms }) => assert!(m < starts_at_ms && starts_at_ms == starts),
                 Err(x) => panic!("{x}"),
             }
         }
     }
     let vs: Vec<RowVersion> = t.for_system_time_all().versions(rows[0], "balance").unwrap();
-    assert!(vs[0].from_horizon && vs.iter().skip(1).all(|v| !v.from_horizon), "{vs:?}");
+    assert!(vs[0].from_history_start && vs.iter().skip(1).all(|v| !v.from_history_start), "{vs:?}");
     assert!(vs.len() < 13, "古い版が残った: {vs:?}");
     assert_eq!(vs.last().unwrap().value, Some(Value::Number(100 + 110)));
     drop(db);

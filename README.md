@@ -188,7 +188,7 @@ t.for_system_time_all().versions(a, "status")?;
 t.delete_history_before(cutoff_ms)?;
 ```
 
-- History starts when the column is declared (rows that already have a value start from it); asking for an earlier time is `TemporalError::BeforeHorizon`. A WAL is not needed: writes without one are timed by the engine clock.
+- History starts when the column is declared (rows that already have a value start from it); asking for an earlier time is `TemporalError::BeforeHistoryStart`. A WAL is not needed: writes without one are timed by the engine clock.
 - Versions are per column (SQL:2011 versions whole rows; a row's version at time t is its columns' versions at t). A version carries no "who"; keep a `changed_by` column with history if you need one.
 - How long history is kept is the app's decision: the DB only drops history older than a time when asked (`delete_history_before`, whole sections of about a million changes at a time, so slightly older versions can remain; `history_starts_at` tells where history now starts). Writers are not stopped while it runs.
 - `history_now_ms(col)` is the latest time whose answers will not change any more; a time taken from the wall clock can be a few ms ahead of it while writes are in flight.
@@ -415,8 +415,8 @@ belongs to the DB lives inside it — `mv`, `rm -r` and `cp -r` move the whole t
   tomb.seg                  tombstone column (syncing DBs only)
   sync.payload.seg          `_sync_ops` payload ring (syncing DBs only, since 0.31.0)
   hist/                     column history (declared columns only): per column NNNN.seg (header),
-                            NNNN.KKKKKK.sec (changes, 32 B each, in sections), NNNN.head.seg /
-                            NNNN.hlog (latest change per row), NNNN.deck (value → rows index),
+                            NNNN.KKKKKK.sec (changes, 64 B each, in sections), NNNN.head.seg /
+                            NNNN.hlog (latest change per row), NNNN.byval (value → rows index),
                             NNNN.base (values kept when older sections were deleted)
   oplog                     WAL (when enabled)
   tables                    table definitions (+ PK / extent blocks)

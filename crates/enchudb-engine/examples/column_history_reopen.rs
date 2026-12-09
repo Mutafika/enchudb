@@ -63,7 +63,7 @@ fn ms(a: Instant) -> f64 {
 /// `hist/` の heads の差分の log と値の行集合の log の大きさ。
 fn log_sizes(dir: &Path) -> (u64, u64) {
     let f = |n: &str| std::fs::metadata(Path::new(dir).join("hist").join(n)).map(|m| m.len()).unwrap_or(0);
-    (f("0000.hlog"), f("0000.deck"))
+    (f("0000.hlog"), f("0000.byval"))
 }
 
 /// process が disk に書いた byte (Linux の /proc)。

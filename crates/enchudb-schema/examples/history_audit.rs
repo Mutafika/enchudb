@@ -77,7 +77,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for (col, v) in &rows {
         let end = v.sys_end_ms.map_or("now".into(), |e| format!("t+{}", e as i64 - t0 as i64));
         let mut flags = String::new();
-        if v.from_horizon { flags.push_str(" [from_horizon]"); }
+        if v.from_history_start { flags.push_str(" [from_history_start]"); }
         if v.uncertain { flags.push_str(" [uncertain]"); }
         if v.deleted { flags.push_str(" [deleted]"); }
         println!("  {:<9}= {:<12} [t+{}, {}){flags}",

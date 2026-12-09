@@ -1731,8 +1731,8 @@ impl<'a> TableBuilder<'a> {
     /// db.table("t").number("id").number("score").primary_key("id").history("id").history("score").build()?;
     /// ```
     ///
-    /// - 履歴の始まり (horizon) は `build()` で宣言した時。 その時に値のある行は、 その時の値から残る。 それより前の時点を問うと
-    ///   [`TemporalError::BeforeHorizon`]
+    /// - 履歴の始まりは `build()` で宣言した時。 その時に値のある行は、 その時の値から残る。 それより前の時点を問うと
+    ///   [`TemporalError::BeforeHistoryStart`]
     /// - WAL は要らない (WAL 付き / 無しどちらでも時刻は壁時計の ms、 開き直しても残る)。 WAL の無い書き込みの時刻は 壁時計の ms と
     ///   列の時計 + 1 の大きい方 (同じ ms に 2 回書くと、 時計が壁時計より少し先に出る)
     /// - 消した行を過去の答え (`where_eq`) から主キーで引き直すなら、 主キーの列にも `.history()` を付ける (消した行の今の値は無い)
@@ -7375,8 +7375,8 @@ impl<'a> Query<'a> {
 pub enum TemporalError {
     /// 列はあるが履歴が無い (`.history(col)` を宣言していない)。 列そのものが無ければ `Schema(SchemaError::UnknownColumn)`
     NoHistory(String),
-    /// 時点が残した履歴の始まり (宣言の時刻 / `delete_history_before` で捨てた所) より前。 `horizon_ms` 以後なら答えられる
-    BeforeHorizon { horizon_ms: u64 },
+    /// 時点が残した履歴の始まり (宣言の時刻 / `delete_history_before` で捨てた所) より前。 `starts_at_ms` 以後なら答えられる
+    BeforeHistoryStart { starts_at_ms: u64 },
     Schema(SchemaError),
 }
 
@@ -7384,8 +7384,8 @@ impl std::fmt::Display for TemporalError {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
             TemporalError::NoHistory(c) => write!(f, "column {c:?} keeps no history (declare it with .history({c:?}))"),
-            TemporalError::BeforeHorizon { horizon_ms } => {
-                write!(f, "the time is before the kept history (history starts at {horizon_ms} ms)")
+            TemporalError::BeforeHistoryStart { starts_at_ms } => {
+                write!(f, "the time is before the kept history (history starts at {starts_at_ms} ms)")
             }
             TemporalError::Schema(e) => write!(f, "{e}"),
         }
@@ -7414,7 +7414,7 @@ pub struct RowVersion {
     /// この版より前の版は無い / 捨てた: 宣言した時に既に値のあった行の最初の版 (`sys_start_ms` は宣言の時: 本当にこの値になったのは
     /// それより前、 表示は 「X 以前から」)、 または [`Table::delete_history_before`] で古い版を捨てた後の最初の版 (`sys_start_ms` は
     /// この値になった本当の時刻)
-    pub from_horizon: bool,
+    pub from_history_start: bool,
     /// 始まりの時刻が 「遅くとも」: 電源断の後に開き直した時、 WAL に載らなかった書き込みを今の値に揃えた版。 本当の変更はそれより前
     /// (表示は 「遅くとも X」)。 普段の書き込みでは立たない
     pub uncertain: bool,
@@ -7470,7 +7470,7 @@ impl<'a> Table<'a> {
     /// SQL (MariaDB) の `DELETE HISTORY FROM t BEFORE SYSTEM_TIME ms`: 表の履歴を持つ列の、 時点 `ms` より古い版を捨てる。 いつ・どれだけ
     /// 捨てるか (何日分を残すか) はアプリが決めて定期に呼ぶ。 履歴は区間 (既定 entry 100 万件ほど) ごとに捨てるので、 `ms` より少し古い
     /// 版は残りうる: 捨てた後の履歴の始まりは [`Table::history_starts_at`]。 捨てた後も、 始まり以後の時点の答えは変わらない (始まりの
-    /// 時点の値は残す: 各行の最初の版は `from_horizon`)。 書き込みは止めない。 捨てた列の数。
+    /// 時点の値は残す: 各行の最初の版は `from_history_start`)。 書き込みは止めない。 捨てた列の数。
     pub fn delete_history_before(&self, ms: u64) -> Result<usize, TemporalError> {
         let mut n = 0;
         for c in &self.inner.cols {
@@ -7496,10 +7496,10 @@ impl<'a> Table<'a> {
         Ok(ms_of_hist_time(t.saturating_add(1)).saturating_sub(1))
     }
 
-    /// 列 `col` の履歴の始まり (ms): これより前の時点は [`TemporalError::BeforeHorizon`]。
+    /// 列 `col` の履歴の始まり (ms): これより前の時点は [`TemporalError::BeforeHistoryStart`]。
     pub fn history_starts_at(&self, col: &str) -> Result<u64, TemporalError> {
         let cd = hist_col(self.inner, col)?;
-        let h = self.db.eng.history_horizon(&cd.himo_name).map_err(|e| hist_err(col, e))?;
+        let h = self.db.eng.history_starts_at(&cd.himo_name).map_err(|e| hist_err(col, e))?;
         Ok(ms_of_hist_time(h))
     }
 }
@@ -7512,7 +7512,7 @@ fn hist_err(col: &str, e: enchudb_engine::history::HistError) -> TemporalError {
     use enchudb_engine::history::HistError;
     match e {
         HistError::NotDeclared => TemporalError::NoHistory(col.to_string()),
-        HistError::TooOld { horizon } => TemporalError::BeforeHorizon { horizon_ms: ms_of_hist_time(horizon) },
+        HistError::TooOld { starts_at } => TemporalError::BeforeHistoryStart { starts_at_ms: ms_of_hist_time(starts_at) },
         HistError::Unavailable => TemporalError::Schema(SchemaError::Io(
             "history is not readable in this readonly process (the writer did not close cleanly)".into(),
         )),
@@ -7558,9 +7558,9 @@ impl<'a> AsOf<'a> {
         let raw = value_to_raw_for_query(eng, cd, &val.into())?;
         if raw == u64::MAX {
             // 辞書に無い語 (どの時点にも無い)。 時点が始まりより前かは見る
-            let h = eng.history_horizon(&cd.himo_name).map_err(|e| hist_err(col, e))?;
+            let h = eng.history_starts_at(&cd.himo_name).map_err(|e| hist_err(col, e))?;
             if self.t < h {
-                return Err(TemporalError::BeforeHorizon { horizon_ms: ms_of_hist_time(h) });
+                return Err(TemporalError::BeforeHistoryStart { starts_at_ms: ms_of_hist_time(h) });
             }
             return Ok(Vec::new());
         }
@@ -7611,7 +7611,7 @@ impl<'a> SystemTimeRange<'a> {
                     sys_start_ms: start,
                     sys_end_ms: end,
                     deleted: c.deleted,
-                    from_horizon: c.base,
+                    from_history_start: c.base,
                     uncertain: c.observed,
                 });
             }

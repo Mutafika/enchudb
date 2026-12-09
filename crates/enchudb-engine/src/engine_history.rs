@@ -615,7 +615,7 @@ impl Engine {
 
     /// 測り用: 作った値の行集合の差分の並び・控えを捨てる (memory を返す。 次に見た時に作り直す)。
     #[doc(hidden)]
-    pub fn history_forget_decks(&self, himo: &str) -> Result<(), HistError> {
+    pub fn history_forget_value_index(&self, himo: &str) -> Result<(), HistError> {
         self.hist_col(himo)?.forget_all_decks();
         Ok(())
     }
@@ -637,7 +637,7 @@ impl Engine {
 
     /// 測り用: 値ごとの (値, 差分の数, 差分の容量, 控えの数, 控えの eid の数の合計)。
     #[doc(hidden)]
-    pub fn history_e_deck_detail(&self, himo: &str) -> Result<Vec<history::DeckDetail>, HistError> {
+    pub fn history_value_index_detail(&self, himo: &str) -> Result<Vec<history::ValueIndexDetail>, HistError> {
         Ok(self.hist_col(himo)?.e_deck_detail())
     }
 
@@ -803,7 +803,7 @@ impl Engine {
     }
 
     /// 列 `himo` の始まり (`history::pack` した時刻): これより前の時点の読みは `TooOld`。
-    pub fn history_horizon(&self, himo: &str) -> Result<u64, HistError> {
+    pub fn history_starts_at(&self, himo: &str) -> Result<u64, HistError> {
         Ok(self.hist_col(himo)?.horizon())
     }
 
