@@ -86,6 +86,8 @@
 //! - commit は書いた所まで伸ばす (先回りは 64 KiB まで。 #1075: 倍々の歩幅は page を詰めて足す file の後ろに穴を作る)
 //! - 前の形 (`PRV4` / `PRV3`) は、 書ける open が `prev.seg` を開く前に横の file へ写して rename で置き換える ([`upgrade_file`])。
 //!   上げられなかった open と readonly の open は前の形のまま使う
+//! - Windows は `PRV4` のまま (0 から作る形も、 [`PAGED_FORM`]。 上げない)。 Windows の segment は予約の長さの file を全部 map
+//!   するので、 予約を 0.38.x より長くすると 0.38.x が開けない (review [3])。 `PRV5` の file (Unix で作った DB) は読む
 //! - 記録は sync する DB (`sync_tables_on`) の使い回しで、 移した削除がある時だけ書く。 `prev.seg` を作るのも sync する v15 の DB
 //!   だけ (review946c [I])。 世代を持たない DB (v14 以下 / packed / wasm / 予約の表) は作らない・書かない
 //! - 0 から始める時 (header の合わない `prev.seg`) は、 0 に戻した中身を書き出してから header を書く (前の形の件を新しい header の
@@ -166,10 +168,30 @@ fn data_off(slots: u32) -> usize {
     TOP_OFF + top_len(slots)
 }
 
-/// `prev.seg` の大きさの上限 (予約): header + log の 2 区画 + 目次の目次 + 全部の page (= 32 B / 場所 + 目次)。 file は使った page
-/// の分だけ伸びる。 前の形 (`PRV4`、 header + log + 32 B × 場所) もこの中に収まる。
+/// この binary が 0 から作る `prev.seg` を `PRV5` にするか (review [3])。 Windows は `PRV4` のまま: Windows の segment は予約の長さの
+/// sparse file を全部 map し、 開く時に予約の長さまで伸ばす (`segment_map_windows`) ので、 予約を 0.38.x (`PRV4` の長さ) より大きく
+/// すると、 一度開いただけで 0.38.x が 「予約より長い」 と `prev.seg` を開けなくなる。 `PRV5` を `PRV4` の予約に収めると、 全部の
+/// 場所の page を足した時 (予約 = 枠の DB を枠いっぱいで使い回す形。 Windows の予約は枠と同じ) に目次の分が収まらない。
+const PAGED_FORM: bool = !cfg!(windows);
+
+/// 0.38.x の segment の予約の切り上げ (unix の `RESERVE_ALIGN`、 Windows の `GRANULARITY`)。
+const OLD_RESERVE_ALIGN: usize = 64 * 1024;
+
+/// `prev.seg` の大きさの上限 (予約)。 [`PAGED_FORM`] の形の分。
 pub(crate) fn segment_len(entities: u32) -> usize {
-    data_off(entities) + max_pages(entities) * PAGE
+    segment_len_in(entities, PAGED_FORM)
+}
+
+/// `paged` (`PRV5`): header + log の 2 区画 + 目次の目次 + 全部の page (= 32 B / 場所 + 目次)。 file は使った page の分だけ伸び、
+/// 0.38.x の予約 ([`old_reserve`]) を越えるのは、 page の数がそれを越えた時だけ (先回りの commit は越えない、 [`commit_to`])。
+/// 前の形 (`PRV4`) もこの中に収まる。 `!paged` (`PRV4`): header + log + 32 B × 場所 (0.38.x と同じ)。
+fn segment_len_in(entities: u32, paged: bool) -> usize {
+    if paged { data_off(entities) + max_pages(entities) * PAGE } else { ARRAY_OFF + SLOT_ENTRY * entities as usize }
+}
+
+/// 0.38.x が `prev.seg` を開く時の予約 (`PRV4` の長さを 64 KiB に切り上げ。 これより長い file を 0.38.x は開けない)。
+fn old_reserve(entities: u32) -> usize {
+    segment_len_in(entities, false).div_ceil(OLD_RESERVE_ALIGN) * OLD_RESERVE_ALIGN
 }
 
 /// `PRV4` の場所 `slot` の件の位置。
@@ -183,15 +205,16 @@ fn log_off(half: u32, i: u32) -> usize {
     PREV_HEADER + half as usize * LOG_HALF + ENTRY * i as usize
 }
 
-/// commit を `end` まで (先回りは [`GROW_AHEAD`] まで、 region の外へは伸ばさない)。 commit 済みなら atomic の load だけ。
-fn commit_to(r: &Region, end: usize) -> std::io::Result<()> {
+/// commit を `end` まで (先回りは [`GROW_AHEAD`] まで、 region の外と `ahead_to` の先へは先回りしない)。 commit 済みなら atomic の
+/// load だけ。
+fn commit_to(r: &Region, end: usize, ahead_to: usize) -> std::io::Result<()> {
     if r.is_committed(end) {
         return Ok(());
     }
     if end > r.len() {
         return Err(std::io::Error::new(std::io::ErrorKind::OutOfMemory, "prev.seg: past the reservation"));
     }
-    r.ensure_committed_window((end + GROW_AHEAD).min(r.len()).max(end), end.saturating_sub(SLOT_ENTRY.max(ENTRY)))
+    r.ensure_committed_window((end + GROW_AHEAD).min(r.len()).min(ahead_to).max(end), end.saturating_sub(SLOT_ENTRY.max(ENTRY)))
 }
 
 /// (場所, 記録) の並び。
@@ -853,7 +876,7 @@ impl PrevSlots {
                 "warning: prev.seg ({}{their_bits}{their_slots}) does not match this binary ({}, slot bits {bits}, {slots} slots); \
                  starting it over (reuse records of an unclean shutdown before this open are dropped)",
                 String::from_utf8_lossy(&magic),
-                String::from_utf8_lossy(&MAGIC),
+                String::from_utf8_lossy(if PAGED_FORM { &MAGIC } else { &MAGIC_PRV4 }),
             );
         }
         self.prepare(region, bits, slots, flush).is_ok().then_some(true)
@@ -896,12 +919,26 @@ impl PrevSlots {
     /// review946c [I]: 0 に戻した中身 (header の page も) を `flush` で書き出してから header を書く。 前は header の page だけを
     /// 呼び手が書き出し、 0 に戻した区画と配列は次の本体の書き出しまで disk に前の中身が残った (その間に落ちると、 新しい header の
     /// 下で前の形の件を読みえた)。 書き出せなければ Err (header を書かない = 次に開く時にもう一度 0 から)。
+    ///
+    /// 作る形は [`PAGED_FORM`] (Windows は `PRV4`、 review [3])。
     pub(crate) fn prepare(
         &self,
         region: Region,
         bits: u32,
         slots: u32,
         flush: impl Fn(usize, usize) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        self.prepare_as(region, bits, slots, flush, PAGED_FORM)
+    }
+
+    /// [`Self::prepare`] の、 作る形 (`paged` = `PRV5`、 でなければ `PRV4`) を言う版。
+    fn prepare_as(
+        &self,
+        region: Region,
+        bits: u32,
+        slots: u32,
+        flush: impl Fn(usize, usize) -> std::io::Result<()>,
+        paged: bool,
     ) -> std::io::Result<()> {
         region.ensure_committed(PREV_HEADER)?;
         let used = region.committed_len();
@@ -910,15 +947,19 @@ impl PrevSlots {
             region.mark_dirty(0, used);
             flush(0, used)?;
         }
-        region.write_atomic(0, &MAGIC);
+        region.write_atomic(0, if paged { &MAGIC } else { &MAGIC_PRV4 });
         region.as_atomic_u32(H_BITS).store(bits, Ordering::Relaxed);
-        region.as_atomic_u32(H_SLOTS).store(slots, Ordering::Relaxed);
+        if paged {
+            region.as_atomic_u32(H_SLOTS).store(slots, Ordering::Relaxed);
+        }
         region.mark_dirty(0, PREV_HEADER);
-        region.track_dirty_pages();
+        if paged {
+            region.track_dirty_pages();
+        }
         let _ = self.region.set(region);
         self.bits.store(bits, Ordering::Relaxed);
         self.slots.store(slots, Ordering::Relaxed);
-        self.legacy.store(false, Ordering::Relaxed);
+        self.legacy.store(!paged, Ordering::Relaxed);
         self.no_new_pages.store(false, Ordering::Relaxed);
         self.epoch.store(1, Ordering::Relaxed);
         self.head.store(0, Ordering::Relaxed);
@@ -1057,7 +1098,8 @@ impl PrevSlots {
             return None;
         }
         let page = data_off(slots) + (n as usize - 1) * PAGE;
-        commit_to(r, page + PAGE).ok()?;
+        // 先回りで 0.38.x の予約を越えない (越えた file を 0.38.x は開けない、 review [3])
+        commit_to(r, page + PAGE, old_reserve(slots)).ok()?;
         if r.atomic_u64_slice(page, PAGE / 8).iter().any(|w| w.load(Ordering::Relaxed) != 0) {
             r.fill_at(page, PAGE, 0);
             r.mark_dirty(page, PAGE);
@@ -1219,7 +1261,7 @@ impl PrevSlots {
         } else {
             LOG_ENTRIES
         };
-        let in_log = i < LOG_ENTRIES && commit_to(r, log_off(half, i) + ENTRY).is_ok();
+        let in_log = i < LOG_ENTRIES && commit_to(r, log_off(half, i) + ENTRY, ARRAY_OFF).is_ok();
         if in_log {
             Self::put_words(r, log_off(half, i), &encode(slot, epoch, rec));
             let m = &self.half_max[half as usize];
@@ -1941,6 +1983,60 @@ mod tests {
         // manifest を下げられなければ置き換えない
         assert!(upgrade_file(&path, 24, SLOTS, || Err(std::io::Error::other("下げられない"))).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), legacy, "manifest を下げられないのに置き換えた");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// review [3]: Windows の形 (`PRV4` を作る) は予約を 0.38.x と同じ長さに置く (Windows は予約の長さの file を全部 map するので、
+    /// 長くすると 0.38.x が `prev.seg` を開けない)。 予約の最後の場所まで記録を書けて、 開き直しても `PRV4` のまま読む。
+    #[test]
+    fn the_windows_form_keeps_the_reservation_of_0_38() {
+        for e in [1u32, 64, 10_000, 100_000, 1 << 20, 1 << 28] {
+            assert_eq!(segment_len_in(e, false), ARRAY_OFF + SLOT_ENTRY * e as usize, "0.38.x の予約と違う (e = {e})");
+            assert!(segment_len_in(e, true) >= segment_len_in(e, false), "`PRV5` の予約に `PRV4` が収まらない (e = {e})");
+        }
+        assert_eq!(segment_len(10_000), segment_len_in(10_000, !cfg!(windows)));
+        const SLOTS: u32 = 10_000;
+        let mut buf = vec![0u64; segment_len_in(SLOTS, false).div_ceil(8)];
+        let p = PrevSlots::off();
+        p.prepare_as(region(&mut buf), 24, SLOTS, no_flush, false).unwrap();
+        assert!(p.is_legacy(), "Windows の形で `PRV5` を作った");
+        assert_eq!(region(&mut buf).read_atomic(0, 4), MAGIC_PRV4.to_vec());
+        for s in [0, 3, SLOTS - 1] {
+            assert!(p.write(s, &own(s, 1, u64::from(s) + 1)), "予約の中の場所 {s} に書けない");
+        }
+        let q = PrevSlots::off();
+        assert_eq!(q.attach(region(&mut buf), true, 24, SLOTS, no_flush), Some(false));
+        assert!(q.is_legacy());
+        assert_eq!(q.read(SLOTS - 1), Some(own(SLOTS - 1, 1, u64::from(SLOTS))));
+        assert_eq!(q.read(3), Some(own(3, 1, 4)));
+    }
+
+    /// review [3]: `PRV5` の file は、 page の数が 0.38.x の予約に収まる間は 0.38.x の予約で開ける長さに留まる (page を足す時の
+    /// 先回りの commit は 0.38.x の予約を越えない)。 越えるのは page がそれ以上要る時 (予約のほぼ全部の場所に page を足した時) だけ。
+    #[test]
+    fn a_prv5_file_stays_openable_with_the_reservation_of_0_38() {
+        const SLOTS: u32 = 10_000;
+        let dir = scratch("old_reserve");
+        let path = dir.join("prev.seg");
+        let seg = std::sync::Arc::new(crate::segment_map::SegmentMap::create(&path, segment_len_in(SLOTS, true), 4096).unwrap());
+        let p = PrevSlots::off();
+        p.prepare_as(unsafe { Region::from_segment(seg.clone(), seg.reserved()) }, 24, SLOTS, |o, l| seg.flush_aligned(o, l), true)
+            .unwrap();
+        // 0.38.x の予約に収まる page の数 (目次の page 1 つと記録の page)
+        let fit = ((old_reserve(SLOTS) - data_off(SLOTS)) / PAGE) as u32;
+        assert!(fit < max_pages(SLOTS) as u32, "前提: 全部の page は 0.38.x の予約に収まらない");
+        let opens_in_0_38 = || {
+            seg.flush_all().unwrap();
+            crate::segment_map::SegmentMap::open(&path, segment_len_in(SLOTS, false), true).is_ok()
+        };
+        for b in 0..fit - 1 {
+            assert!(p.write(b * PAGE_SLOTS, &own(b * PAGE_SLOTS, 1, 5)));
+            assert!(opens_in_0_38(), "page {} で 0.38.x の予約より長くなった", p.pages());
+        }
+        assert_eq!(p.pages(), fit);
+        assert!(p.write((fit - 1) * PAGE_SLOTS, &own((fit - 1) * PAGE_SLOTS, 1, 6)));
+        assert!(!opens_in_0_38(), "前提: page がそれ以上要る時は越える");
+        drop(p);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
