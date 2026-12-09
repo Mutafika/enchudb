@@ -1031,6 +1031,11 @@ impl PrevSlots {
         paged: bool,
     ) -> std::io::Result<()> {
         region.ensure_committed(PREV_HEADER)?;
+        // review [9]: page ごとの印は印を立てる前に持たせる (後にすると、 前に立てた header の印は page ごとの書き出しに見えず、
+        // 呼び手の header の書き出しが失敗した時に次の書き出しで再び書かれない)
+        if paged {
+            region.track_dirty_pages();
+        }
         let used = region.committed_len();
         if used > 0 {
             region.fill_at(0, used, 0);
@@ -1043,9 +1048,6 @@ impl PrevSlots {
             region.as_atomic_u32(H_SLOTS).store(slots, Ordering::Relaxed);
         }
         region.mark_dirty(0, PREV_HEADER);
-        if paged {
-            region.track_dirty_pages();
-        }
         let _ = self.region.set(region);
         self.bits.store(bits, Ordering::Relaxed);
         self.slots.store(slots, Ordering::Relaxed);
@@ -2292,6 +2294,26 @@ mod tests {
             std::fs::metadata(&path).unwrap().len() as usize <= data_off(SLOTS) + 5 * PAGE + GROW_AHEAD,
             "file が使った page より伸びた"
         );
+        drop(p);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// review [9]: 0 から始めた後の header の書き出し (呼び手が明示で書く) が失敗しても、 header の印は残り、 次の書き出しが書く。
+    #[test]
+    #[cfg(unix)]
+    fn a_header_write_that_failed_after_starting_over_is_sent_again() {
+        let dir = scratch("header_again");
+        let path = dir.join("prev.seg");
+        let seg = std::sync::Arc::new(crate::segment_map::SegmentMap::create(&path, segment_len(1024), 4096).unwrap());
+        let p = PrevSlots::off();
+        p.prepare(unsafe { Region::from_segment(seg.clone(), seg.reserved()) }, 24, 1024, |o, l| seg.flush_aligned(o, l)).unwrap();
+        crate::segment_map::tests::set_flush_hook(&path, || Err(std::io::Error::other("模した失敗")));
+        assert!(seg.flush_aligned(0, PREV_HEADER).is_err(), "前提: header の書き出しが失敗した");
+        crate::segment_map::tests::clear_flush_hook(&path);
+        let _ = crate::segment_map::tests::take_flushed(&path);
+        seg.flush_dirty().unwrap();
+        let flushed = crate::segment_map::tests::take_flushed(&path);
+        assert!(flushed.iter().any(|&(a, _)| a == 0), "header の page を書き出し直さない: {flushed:x?}");
         drop(p);
         let _ = std::fs::remove_dir_all(&dir);
     }
