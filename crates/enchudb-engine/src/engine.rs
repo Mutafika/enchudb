@@ -17483,7 +17483,10 @@ impl Engine {
                 // は最初の poll が作るので、 開くのも再生も遅くならない
                 eng.restore_answers(answers);
                 // 履歴の宣言: 列の file を開く (きれいに閉じなかった後は、 WAL の再生の前に鎖を繋ぎ直す)
-                eng.restore_history(hist, readonly);
+                if let Err(e) = eng.restore_history(hist, readonly) {
+                    eng.abandoned.store(true, std::sync::atomic::Ordering::Release);
+                    return Err(e);
+                }
             }
             Ok(None) => {} // 不在: 新規 DB or v4 legacy
             Err(e) if e.kind() == io::ErrorKind::InvalidData => {
@@ -18758,6 +18761,10 @@ impl Engine {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open_replica(path: &str) -> io::Result<Self> {
         let eng = Self::open_standalone(path)?;
+        // 列の履歴を宣言した DB は replica にしない (履歴は相手と同期しない。 レビュー B6)
+        if eng.hist.any_declared() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "replica open: this DB declares column history (declare_history), which does not sync"));
+        }
         eng.is_replica.store(true, std::sync::atomic::Ordering::Release);
         Ok(eng)
     }
@@ -18766,13 +18773,25 @@ impl Engine {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open_concurrent_replica(path: &str, oplog_capacity: usize) -> io::Result<std::sync::Arc<Self>> {
         let eng = Self::open_concurrent_with_oplog(path, oplog_capacity)?;
+        // 列の履歴を宣言した DB は replica にしない (履歴は相手と同期しない。 レビュー B6)
+        if eng.hist.any_declared() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "replica open: this DB declares column history (declare_history), which does not sync"));
+        }
         eng.is_replica.store(true, std::sync::atomic::Ordering::Release);
         Ok(eng)
     }
 
     /// replica モードの動的切替。true にすると書き込み API が panic する。
     /// false に戻せば通常 DB として書き込み可能に復帰する。
+    ///
+    /// 列の履歴 (`declare_history`) を宣言した DB は replica にできない (履歴は相手と同期しない): `on` で panic する。
     pub fn set_replica_mode(&self, on: bool) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let _decl = self.hist.decl_lock.lock().unwrap_or_else(|p| p.into_inner());
+        #[cfg(not(target_arch = "wasm32"))]
+        if on && self.hist.any_declared() {
+            panic!("set_replica_mode: this DB declares column history (declare_history), which does not sync; drop_history first");
+        }
         self.is_replica.store(on, std::sync::atomic::Ordering::Release);
     }
 
@@ -18858,7 +18877,7 @@ impl Engine {
     pub fn enable_sync_tables(&mut self) -> Result<(), String> {
         // 列の履歴: 履歴を宣言した DB は sync しない (次の切れ)
         #[cfg(not(target_arch = "wasm32"))]
-        if self.hist.any() {
+        if self.hist.any_declared() {
             return Err("enable_sync_tables: the DB has history columns (declare_history), which do not sync yet".into());
         }
         self.check_writable();
@@ -41073,9 +41092,18 @@ impl Engine {
         if self.is_readonly() {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "enable_vocab_reclaim: readonly open"));
         }
-        // 列の履歴: 履歴を宣言した Tag の列があれば断る (語の番号が使い回されると、 履歴の値が別の語を指す。 宣言の時と同じ)
+        // 列の履歴: 履歴を宣言した Tag の列があれば断る (語の番号が使い回されると、 履歴の値が別の語を指す。 宣言の時と同じ)。
+        // 宣言と並ばないように宣言の lock の下で見て、 印を書く (レビュー B1 / B5)
         #[cfg(not(target_arch = "wasm32"))]
-        if self.hist.declared().iter().any(|&h| self.value_types.get(h as usize) == Some(&ValueType::Tag)) {
+        let _decl = self.hist.decl_lock.lock().unwrap_or_else(|p| p.into_inner());
+        #[cfg(not(target_arch = "wasm32"))]
+        if self
+            .hist
+            .declared()
+            .into_iter()
+            .chain(self.hist.held().into_iter().map(|(h, _)| h))
+            .any(|h| self.value_types.get(h as usize) == Some(&ValueType::Tag))
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "enable_vocab_reclaim: a Tag column has history (declare_history); word ids must not be reused",

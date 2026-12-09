@@ -93,27 +93,22 @@ impl Engine {
     #[doc(hidden)]
     pub fn declare_history_with_sections(&self, himo: &str, shift: u32) -> Result<bool, String> {
         let id = self.himo_id(himo).ok_or_else(|| format!("declare_history: unknown column '{himo}'"))?;
+        // 宣言・外し・語の回収・replica を 1 つずつ (レビュー B5)
+        let _decl = self.hist.decl_lock.lock().unwrap_or_else(|p| p.into_inner());
         if self.hist.get(id).is_some() {
             return Ok(false);
+        }
+        if self.hist.is_held(id) {
+            return Err(format!("declare_history: '{himo}' has a stored declaration that could not be opened; drop_history it first"));
         }
         if self.is_readonly() {
             return Err("declare_history: the DB is open readonly; history can only be declared by a writer".into());
         }
-        if self.sync_tables_on() || self.sync_tables_enabled() {
-            return Err("declare_history: this DB syncs tables between peers (enable_sync), and history does not sync yet".into());
+        if self.is_replica() {
+            return Err("declare_history: the DB is in replica mode; history can only be declared by the primary writer".into());
         }
-        match self.value_types[id] {
-            ValueType::Leaf => return Err(format!("declare_history: '{himo}' is a Leaf column; Leaf values are not kept per row, so they cannot keep history")),
-            ValueType::Tag if self.vocab.reclaim_enabled() => {
-                return Err(format!("declare_history: '{himo}' is a Tag column of a DB that reclaims unused words; old values would read back as other words"));
-            }
-            _ => {}
-        }
-        let Some(t) = self.hist_table_of(id as u16) else {
-            return Err(format!("declare_history: '{himo}' does not belong to a table (history is per table row)"));
-        };
-        if t.is_reserved() {
-            return Err(format!("declare_history: '{himo}' belongs to a reserved (internal) table"));
+        if let Some(why) = self.hist_refusal(id) {
+            return Err(format!("declare_history: '{himo}' {why}"));
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -126,6 +121,53 @@ impl Engine {
         };
         #[cfg(not(target_arch = "wasm32"))]
         self.declare_history_in(id, set.dir(), shift)
+    }
+
+    /// 列 `id` に履歴を持たせられない理由 (宣言の時と開く時に見る)。
+    fn hist_refusal(&self, id: usize) -> Option<String> {
+        if self.sync_tables_on() || self.sync_tables_enabled() {
+            return Some("is in a DB that syncs tables between peers (enable_sync), and history does not sync yet".into());
+        }
+        match self.value_types.get(id)? {
+            ValueType::Leaf => return Some("is a Leaf column; Leaf values are not kept per row, so they cannot keep history".into()),
+            // 語の回収は次に開いた時から効く: 同じ session で回収を入れた後も断る (header を見る。 レビュー B1)
+            ValueType::Tag if self.vocab.reclaim_enabled() || self.vocab_reclaim_stamped() => {
+                return Some("is a Tag column of a DB that reclaims unused words; old values would read back as other words".into());
+            }
+            _ => {}
+        }
+        let Some(t) = self.hist_table_of(id as u16) else {
+            return Some("does not belong to a table (history is per table row)".into());
+        };
+        if t.is_reserved() {
+            return Some("belongs to a reserved (internal) table".into());
+        }
+        None
+    }
+
+    /// header に語の回収の印がある (`enable_vocab_reclaim` を呼んだ: 効くのは次に開いた時から)。
+    pub(super) fn vocab_reclaim_stamped(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if matches!(self.backing, Backing::Segments(_)) {
+            let hs = self.layout.read().unwrap().header_size;
+            let h = self.backing.header_mut(hs);
+            return u32::from_le_bytes(h[H_VOCAB_RECLAIM..H_VOCAB_RECLAIM + 4].try_into().unwrap()) != 0;
+        }
+        false
+    }
+
+    /// 宣言 (`tables` の `HIS1`) を今書く。 書けなければ Err (宣言・外しは何も変えずに断る。 レビュー B8)。
+    pub(super) fn persist_hist_decls(&self) -> io::Result<()> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.path.is_empty() {
+            let _guard = self.sidecar_persist_lock.lock().unwrap_or_else(|p| p.into_inner());
+            #[cfg(feature = "crashsim")]
+            if self.hist.test_fail_decls.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(io::Error::other("test: tables not written"));
+            }
+            return self.persist_tables_file();
+        }
+        Ok(())
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -147,40 +189,74 @@ impl Engine {
             let _w = self.himos[id].write_guard();
             let mut cells = Vec::new();
             self.himos[id].for_each_set_cell(|slot, v| cells.push((slot, v)));
+            let undo = |e: String| {
+                HistCol::remove_files(dir, id as u16);
+                e
+            };
             for (slot, v) in cells {
                 if !self.entities.is_live(slot) {
                     continue;
                 }
-                col.note_raw(slot, self.generations().local(slot), Some(v), horizon, flag::BASE).map_err(|e| format!("declare_history: {e}"))?;
+                col.note_raw(slot, self.generations().local(slot), Some(v), horizon, flag::BASE).map_err(|e| undo(format!("declare_history: {e}")))?;
             }
             // 宣言の時の値を繋いでから登録する (係は登録で動き出す)
             col.catch_up();
-            col.write_out(true).map_err(|e| format!("declare_history: {e}"))?;
+            col.write_out(true).map_err(|e| undo(format!("declare_history: {e}")))?;
             // 宣言 (`HIS1`) を書く前に version を上げる (旧 binary に開かせない)。 上げた後・宣言を書く前に落ちても、 次に書き手で
             // 開いた時に宣言が無ければ戻す (`settle_history_version`)
-            self.stamp_history_version(true).map_err(|e| format!("declare_history: {e}"))?;
+            self.stamp_history_version(true).map_err(|e| undo(format!("declare_history: {e}")))?;
             self.hist.insert(col);
         }
-        self.try_persist_tables();
+        // 宣言を書けなければ宣言しない (前は書けなくても Ok を返し、 次に開くと宣言が消えていた: レビュー B8)
+        if let Err(e) = self.persist_hist_decls() {
+            self.hist.remove(id);
+            HistCol::remove_files(dir, id as u16);
+            if !self.hist.any_declared() {
+                let _ = self.stamp_history_version(false);
+            }
+            return Err(format!("declare_history: cannot write the declaration to the tables file: {e}"));
+        }
         Ok(true)
     }
 
-    /// 履歴 ([`declare_history`](Self::declare_history)) を外す。 外したら true。 置き場の file は消す (開いている間の map は残る)。
+    /// 履歴 ([`declare_history`](Self::declare_history)) を外す。 外したら true。 置き場の file は消す (開いている間の map は残る。
+    /// 消せなかった file は次に書き手で開いた時に消す)。 宣言を書けなければ何も変えずに Err。
     pub fn drop_history(&self, himo: &str) -> Result<bool, String> {
         let id = self.himo_id(himo).ok_or_else(|| format!("drop_history: unknown himo '{himo}'"))?;
-        if !self.hist.remove(id) {
+        let _decl = self.hist.decl_lock.lock().unwrap_or_else(|p| p.into_inner());
+        if self.is_readonly() {
+            return Err("drop_history: the DB is open readonly".into());
+        }
+        let held = self.hist.is_held(id);
+        if self.hist.get(id).is_none() && !held {
             return Ok(false);
         }
-        let persisted = self.try_persist_tables();
-        // 宣言を全部外したら version を上げる前に戻す (旧 binary で開ける)。 宣言 (`tables`) を書けなかった時は戻さない
-        // (`HIS1` が残る DB を旧 binary に開かせない。 次に書き手で開いた時に合わせる)
-        if !self.hist.any() && persisted {
-            self.stamp_history_version(false).map_err(|e| format!("drop_history: {e}"))?;
+        // 宣言を書けてから列を外す (レビュー B8)
+        self.hist.dropping.store(id as u32, std::sync::atomic::Ordering::Release);
+        let r = self.persist_hist_decls();
+        if let Err(e) = r {
+            self.hist.dropping.store(u32::MAX, std::sync::atomic::Ordering::Release);
+            return Err(format!("drop_history: cannot write the declarations to the tables file (nothing changed): {e}"));
         }
+        if held {
+            self.hist.unhold(id);
+        } else {
+            self.hist.remove(id);
+        }
+        self.hist.dropping.store(u32::MAX, std::sync::atomic::Ordering::Release);
+        // 試験用: 宣言を書いた後・file を消す前に落ちる (file が消せない Windows の map と同じく、 file だけが残る像)
+        #[cfg(feature = "crashsim")]
+        if std::env::var_os("ENCHU_TEST_ABORT_AFTER_DROP_DECL").is_some() {
+            std::process::abort();
+        }
+        // 宣言を全部外したら version を上げる前に戻す (旧 binary で開ける)。 戻せなくても file は消す (前はここで抜けて残した:
+        // レビュー B8)。 戻せなかった version は次に書き手で開いた時に合わせる (`settle_history_version`)
+        let stamped = if self.hist.any_declared() { Ok(()) } else { self.stamp_history_version(false) };
         #[cfg(not(target_arch = "wasm32"))]
         if let Backing::Segments(set) = &self.backing {
             HistCol::remove_files(set.dir(), id as u16);
         }
+        stamped.map_err(|e| format!("drop_history: dropped, but the file version could not be set back: {e}"))?;
         Ok(true)
     }
 
@@ -218,37 +294,74 @@ impl Engine {
         if self.is_readonly() {
             return;
         }
-        if let Err(e) = self.stamp_history_version(self.hist.any()) {
+        if let Err(e) = self.stamp_history_version(self.hist.any_declared()) {
             eprintln!("warning: history: cannot set the file version for the history declarations: {e}");
         }
     }
 
     /// 履歴を宣言した紐の名前 (紐の番号の順)。
     pub fn history_declarations(&self) -> Vec<String> {
-        self.hist.declared().into_iter().map(|h| self.himo_name_at(h as usize).unwrap_or_default().to_string()).collect()
+        let mut ids = self.hist.declared();
+        ids.extend(self.hist.held().into_iter().map(|(h, _)| h));
+        ids.sort_unstable();
+        ids.dedup();
+        ids.into_iter().map(|h| self.himo_name_at(h as usize).unwrap_or_default().to_string()).collect()
     }
 
     /// `{db}/tables` に書く宣言 (紐, 始まり)。
     pub(super) fn hist_decls_raw(&self) -> Vec<HistDecl> {
-        self.hist.cols().into_iter().map(|c| (c.hid, c.declared_horizon())).collect()
+        let dropping = self.hist.dropping.load(std::sync::atomic::Ordering::Acquire);
+        let mut v: Vec<HistDecl> = self
+            .hist
+            .cols()
+            .into_iter()
+            .filter(|c| u32::from(c.hid) != dropping)
+            .map(|c| (c.hid, c.declared_horizon()))
+            .chain(self.hist.held().into_iter().filter(|&(h, _)| u32::from(h) != dropping))
+            .collect();
+        v.sort_unstable();
+        v
     }
 
     /// 開く時 (`{db}/tables` を読んだ後、 WAL の再生の前): 列の file を開く。 きれいに閉じなかった後は鎖を entry から繋ぎ直し
     /// (再生の重複落としが鎖を引く)、 再生の後に cell と突き合わせる印を立てる。 開けない宣言は警告して捨てる。
-    pub(super) fn restore_history(&self, decls: Vec<HistDecl>, readonly: bool) {
+    pub(super) fn restore_history(&self, decls: Vec<HistDecl>, readonly: bool) -> io::Result<()> {
         #[cfg(target_arch = "wasm32")]
-        let _ = (decls, readonly);
+        {
+            let _ = (decls, readonly);
+            Ok(())
+        }
         #[cfg(not(target_arch = "wasm32"))]
-        self.restore_history_in(decls, readonly);
+        self.restore_history_in(decls, readonly)
     }
 
+    /// 開く時: 宣言ごとに条件 (型・語の回収・sync・表) を見直して列を開く。
+    ///
+    /// - 条件に合わない宣言 (前の build が通した Tag 列 + 語の回収など) は持ち越す: `tables` に書き続け、 読みは `Unavailable`。
+    ///   `drop_history` で外せる (レビュー B1)
+    /// - 書き手で file を開けない (EMFILE / ENOMEM / EIO 等): 開くのを断る (前は宣言ごと捨てて version を戻し、 一時の失敗で
+    ///   履歴を失った: レビュー B3)。 readonly は持ち越して読みを `Unavailable` にする
     #[cfg(not(target_arch = "wasm32"))]
-    fn restore_history_in(&self, decls: Vec<HistDecl>, readonly: bool) {
-        let Backing::Segments(set) = &self.backing else { return };
+    fn restore_history_in(&self, decls: Vec<HistDecl>, readonly: bool) -> io::Result<()> {
+        let Backing::Segments(set) = &self.backing else { return Ok(()) };
         let unclean = self.himo_reg.rebuilt_on_load || self.generations().session_dirty();
+        // 宣言の無い列の file を消す (外した時に消せなかった残り: Windows は開いている map の file を消せない。 消す前に落ちた時も)
+        if !readonly {
+            let listed: std::collections::BTreeSet<u16> = decls.iter().map(|&(h, _)| h).collect();
+            for h in history::hids_on_disk(set.dir()) {
+                if !listed.contains(&h) {
+                    HistCol::remove_files(set.dir(), h);
+                }
+            }
+        }
         for (h, horizon) in decls {
             if self.himos.get(h as usize).is_none() {
                 eprintln!("warning: dropped a stored history declaration (himo {h}): no such himo");
+                continue;
+            }
+            if let Some(why) = self.hist_refusal(h as usize) {
+                eprintln!("warning: history of himo {h}: the column {why}; the declaration is kept but history reads are unavailable (drop_history to remove it)");
+                self.hist.hold(h, horizon);
                 continue;
             }
             match HistCol::open(set.dir(), h, self.max_entities(), readonly) {
@@ -279,12 +392,19 @@ impl Engine {
                         }
                     }
                 }
-                Err(e) => eprintln!("warning: dropped a stored history declaration (himo {h}): {e}"),
+                Err(e) if readonly => {
+                    eprintln!("warning: history of himo {h}: cannot open its files ({e}); history reads are unavailable in this process");
+                    self.hist.hold(h, horizon);
+                }
+                Err(e) => {
+                    return Err(io::Error::new(e.kind(), format!("history of himo {h}: cannot open its files, refusing to open for writing (try again): {e}")));
+                }
             }
         }
         if unclean && !readonly && self.hist.any() {
             self.hist.repair.store(true, std::sync::atomic::Ordering::Release);
         }
+        Ok(())
     }
 
     /// 開く道の終わり (WAL の再生と後始末の後、 書き出しの前): きれいに閉じなかった後なら、 宣言した列ごとに cell と集まりの最新を
@@ -436,8 +556,13 @@ impl Engine {
     }
 
     fn hist_col(&self, himo: &str) -> Result<history::HistPin<'_>, HistError> {
-        let h = self.himo_id(himo).and_then(|id| self.hist.pin(id)).ok_or(HistError::NotDeclared)?;
-        if self.is_readonly() && h.heads_stale() {
+        let id = self.himo_id(himo).ok_or(HistError::NotDeclared)?;
+        let Some(h) = self.hist.pin(id) else {
+            // 持ち越した宣言 (開けなかった / 条件に合わない): 宣言はあるが答えない
+            return Err(if self.hist.is_held(id) { HistError::Unavailable } else { HistError::NotDeclared });
+        };
+        // heads が entry と合わない (readonly で戻せなかった / 書き手で繋げなかった): 答えない
+        if h.heads_stale() {
             return Err(HistError::Unavailable);
         }
         Ok(h)
@@ -468,7 +593,7 @@ impl Engine {
 
     /// 切り分け用: 繋ぐ係を止める / 動かす、 周期 (µs) と動き出す遅れ (件) を変える。
     #[doc(hidden)]
-    pub fn history_tune_linker(&self, himo: &str, run: bool, period_us: Option<u64>, start: Option<u32>) -> Result<(), HistError> {
+    pub fn history_tune_linker(&self, himo: &str, run: bool, period_us: Option<u64>, start: Option<u64>) -> Result<(), HistError> {
         let id = self.himo_id(himo).ok_or(HistError::NotDeclared)?;
         self.hist.get(id).ok_or(HistError::NotDeclared)?;
         self.hist.tune_linker(id, run, period_us, start);
@@ -492,6 +617,13 @@ impl Engine {
     #[doc(hidden)]
     pub fn history_probe_dependent_reads(&self, himo: &str, n: u32) -> Result<f64, HistError> {
         Ok(self.hist_col(himo)?.probe_dependent_reads(n))
+    }
+
+    /// 試験用 (crashsim の build だけ): 宣言 (`tables` の `HIS1`) の書き込みを失敗させる (`on`) / 戻す。
+    #[cfg(feature = "crashsim")]
+    #[doc(hidden)]
+    pub fn history_test_fail_declarations(&self, on: bool) {
+        self.hist.test_fail_decls.store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// 試験用 (crashsim の build だけ): 列 `himo` の engine の時計 (WAL の無い書き込みの時刻) を壁時計より `ms` 先に出す。
@@ -527,14 +659,14 @@ impl Engine {
 
     /// 列 `himo` の (書き出した印, 開く時に戻せた印 (None = 全部を繋ぎ直した), 値の行集合の並びの数) (試験・測り用)。
     #[doc(hidden)]
-    pub fn history_marks(&self, himo: &str) -> Result<(u32, Option<u32>, usize), HistError> {
+    pub fn history_marks(&self, himo: &str) -> Result<(u64, Option<u64>, usize), HistError> {
         let h = self.hist_col(himo)?;
         Ok((h.checkpoint_mark(), h.restored_mark(), h.deck_count()))
     }
 
     /// 列 `himo` の区間の大きさ (entry の数) と、 残した最初の位置 (試験・測り用)。
     #[doc(hidden)]
-    pub fn history_sections(&self, himo: &str) -> Result<(u32, u32), HistError> {
+    pub fn history_sections(&self, himo: &str) -> Result<(u64, u64), HistError> {
         let h = self.hist_col(himo)?;
         Ok((h.section_entries(), h.boundary()))
     }
@@ -555,14 +687,17 @@ impl Engine {
 
     /// 調べ用: 行 `eid` の entry を位置の順に全部。
     #[doc(hidden)]
-    pub fn history_raw(&self, eid: enchudb_oplog::EntityId, himo: &str) -> Vec<(u32, u32, u32, u32, u64, u64)> {
-        let h = self.himo_id(himo).and_then(|id| self.hist.get(id)).unwrap();
-        h.raw_entries(enchudb_oplog::eid_local(eid))
+    pub fn history_raw(&self, eid: enchudb_oplog::EntityId, himo: &str) -> Vec<(u64, u32, u64, u64, u64, u64)> {
+        // 掴んで読む (古い区間を捨てる側が読んでいる区間を外さない)
+        match self.himo_id(himo).and_then(|id| self.hist.pin(id)) {
+            Some(h) => h.raw_entries(enchudb_oplog::eid_local(eid)),
+            None => Vec::new(),
+        }
     }
 
     /// (係の今の遅れ, 前に聞いてからの遅れの最大, 差分の並びの memory)。
     #[doc(hidden)]
-    pub fn history_e_stats(&self, himo: &str) -> Result<(u32, u32, usize), HistError> {
+    pub fn history_e_stats(&self, himo: &str) -> Result<(u64, u64, usize), HistError> {
         let h = self.himo_id(himo).and_then(|id| self.hist.get(id)).ok_or(HistError::NotDeclared)?;
         Ok(h.e_stats())
     }
@@ -582,7 +717,7 @@ impl Engine {
     }
 
     /// 行 `eid` の列 `himo` の `n` 回目の変更 (宣言の時の値 / 最初の書き込み = 0)。
-    pub fn value_at_seq(&self, eid: enchudb_oplog::EntityId, himo: &str, n: u32) -> Result<Option<Change>, HistError> {
+    pub fn value_at_seq(&self, eid: enchudb_oplog::EntityId, himo: &str, n: u64) -> Result<Option<Change>, HistError> {
         let h = self.hist_col(himo)?;
         Ok(h.at_seq(self.slot_unchecked(eid), enchudb_oplog::eid_local(eid), n))
     }

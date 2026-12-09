@@ -152,16 +152,16 @@ fn check(eng: &Engine, m: &Model, rng: &mut Rng) {
         assert!(m.trimmed || off == 0, "捨てていないのに版が欠けた (identity {e:#x})");
         assert_eq!(got, card[off..], "identity {e:#x} の変更の一覧 (捨てた後は後ろの部分)");
         for (i, c) in h.iter().enumerate() {
-            assert_eq!(c.seq, (off + i) as u32, "更新の回数 (identity {e:#x}, {h:?})");
+            assert_eq!(c.seq, (off + i) as u64, "更新の回数 (identity {e:#x}, {h:?})");
             assert!(!c.observed, "時刻の分からない entry がある (identity {e:#x}): {h:?}");
             assert!(!c.base || i == 0, "土台は最初の版だけ");
             assert!(!c.base || c.time <= m.horizon, "土台は始まり以前");
-            assert_eq!(eng.value_at_seq(e, V, (off + i) as u32).unwrap().map(|x| (x.time, x.value)), Some(card[off + i]), "{i} 回目");
+            assert_eq!(eng.value_at_seq(e, V, (off + i) as u64).unwrap().map(|x| (x.time, x.value)), Some(card[off + i]), "{i} 回目");
         }
         for j in 0..off {
-            assert_eq!(eng.value_at_seq(e, V, j as u32).unwrap(), None, "捨てた回 {j}");
+            assert_eq!(eng.value_at_seq(e, V, j as u64).unwrap(), None, "捨てた回 {j}");
         }
-        assert_eq!(eng.value_at_seq(e, V, card.len() as u32).unwrap(), None);
+        assert_eq!(eng.value_at_seq(e, V, card.len() as u64).unwrap(), None);
         for &(t, _) in card {
             for tt in [t - 1, t, t + 1] {
                 if tt < m.horizon {
@@ -418,7 +418,7 @@ fn walless_session_writes_with_engine_clock() {
     }
     for (i, c) in h.iter().enumerate() {
         assert_eq!(eng.value_at(a, V, c.time).unwrap().value, c.value, "{i} 回目の時点の値");
-        assert_eq!(c.seq, i as u32);
+        assert_eq!(c.seq, i as u64);
     }
 }
 
@@ -944,7 +944,7 @@ mod power_loss {
                 assert!(w[0].time < w[1].time, "時刻の順");
             }
             for (i, c) in h.iter().enumerate() {
-                assert_eq!(c.seq, i as u32);
+                assert_eq!(c.seq, i as u64);
             }
         }
         // 生きている行: 集まりの最新 = cell (像で生きている行を数える: 模型の生きている行のうち像に居る物)
@@ -1439,7 +1439,7 @@ fn crash_in_the_middle_of_dropping() {
         assert!(!left.iter().any(|n| n.ends_with(".tmp")), "一時の file が残った: {left:?}");
         let n_sec_below = left
             .iter()
-            .filter_map(|n| n.strip_prefix(&format!("{:04}.", eng.himo_id(V).unwrap()))?.strip_suffix(".sec")?.parse::<u32>().ok())
+            .filter_map(|n| n.strip_prefix(&format!("{:04}.", eng.himo_id(V).unwrap()))?.strip_suffix(".sec")?.parse::<u64>().ok())
             .filter(|&k| (k << 4) < boundary)
             .count();
         assert_eq!(n_sec_below, 0, "境より前の区間の file が残った: {left:?}");
@@ -1540,7 +1540,7 @@ fn drop_survives_reopen() {
     }
     let r = eng.delete_history_before(V, mid).unwrap().expect("捨てた");
     let (_, b0) = eng.history_sections(V).unwrap();
-    type Hist = Vec<Vec<(u64, Option<u64>, u32, bool)>>;
+    type Hist = Vec<Vec<(u64, Option<u64>, u64, bool)>>;
     let h0: Hist =
         rows.iter().map(|&e| eng.history(e, V).unwrap().iter().map(|c| (c.time, c.value, c.seq, c.base)).collect()).collect();
     drop(eng);
@@ -1824,10 +1824,11 @@ mod marks {
             off += 8 + n + 8;
         }
         let (o, n) = last.expect("差分がある");
-        assert!(n >= 8 + 8, "前提: 差分に場所がある");
-        // 1 つ目の場所の糸を印より後の entry に向ける (= 印より前の entry が届いていない像: 糸の先が繋いでいない / 無い)
-        let to = u32::from_le_bytes(b[o + 12..o + 16].try_into().unwrap());
-        b[o + 8 + 8 + 4..o + 8 + 8 + 8].copy_from_slice(&(to + 3).to_le_bytes());
+        assert!(n >= 16 + 12, "前提: 差分に場所がある");
+        // 差分 = (前の印 u64, 印 u64, (場所 u32, 糸 u64)...)。 1 つ目の場所の糸を印より後の entry に向ける (= 印より前の entry が
+        // 届いていない像: 糸の先が繋いでいない / 無い)
+        let to = u64::from_le_bytes(b[o + 8 + 8..o + 8 + 16].try_into().unwrap());
+        b[o + 8 + 16 + 4..o + 8 + 16 + 12].copy_from_slice(&(to + 3).to_le_bytes());
         let mut h = 0xcbf2_9ce4_8422_2325u64;
         for &x in &b[o..o + 8 + n] {
             h ^= u64::from(x);
@@ -1889,4 +1890,149 @@ fn crash_after_a_rolled_back_write_relinks_the_slot() {
     assert!(h.contains(&(Some(3), false)), "書けなかった書き込みが鎖に無い: {h:?}");
     assert!(h.contains(&(Some(2), true)), "戻しの 「遅くとも」 が鎖に無い: {h:?}");
     assert_eq!(h.last().unwrap().0, eng.get(a, V), "最新 = cell: {h:?}");
+}
+
+/// 宣言を外して `tables` を書いた後・file を消す前に落ちる (Windows は開いている map の file を消せず、 同じく file だけが残る):
+/// 次に書き手で開いた時に、 宣言の無い列の file を消す。 宣言のある列の file と答えは残る (レビュー A13)。
+#[test]
+#[cfg(feature = "crashsim")]
+fn files_left_by_an_interrupted_drop_are_removed_at_open() {
+    if let Ok(dir) = std::env::var("COLHIST_DROPDECL_CHILD") {
+        let eng = reopen(Path::new(&dir));
+        assert_eq!(eng.declare_history(W), Ok(true));
+        let e = eng.entity_in("t").unwrap();
+        for k in 0..5u32 {
+            eng.tie_to(e, V, k);
+            eng.tie_to(e, W, k);
+        }
+        std::fs::write(Path::new(&dir).join("row.txt"), e.to_string()).unwrap();
+        let _ = eng.drop_history(W);
+        unreachable!("drop_history は落ちるはず");
+    }
+    let s = Scratch::new("dropdecl");
+    let p = s.db();
+    drop(create_sections(&p, false, None));
+    let st = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "files_left_by_an_interrupted_drop_are_removed_at_open", "--nocapture", "--test-threads", "1"])
+        .env("COLHIST_DROPDECL_CHILD", p.to_str().unwrap())
+        .env("ENCHU_TEST_ABORT_AFTER_DROP_DECL", "1")
+        .status()
+        .unwrap();
+    assert!(!st.success(), "前提: 子が落ちた");
+    let eng = reopen(&p);
+    let (v, w) = (eng.himo_id(V).unwrap(), eng.himo_id(W).unwrap());
+    assert_eq!(eng.history_declarations(), vec![V.to_string()], "前提: 外した宣言は書けていた");
+    let pre_v = format!("{v:04}.");
+    let pre_w = format!("{w:04}.");
+    let left = hist_files(&p);
+    assert!(!left.iter().any(|n| n.starts_with(&pre_w)), "外した列の file が残った: {left:?}");
+    assert!(left.iter().any(|n| n.starts_with(&pre_v)), "宣言のある列の file まで消した: {left:?}");
+    let e: EntityId = std::fs::read_to_string(p.join("row.txt")).unwrap().parse().unwrap();
+    let h = eng.history(e, V).unwrap();
+    assert_eq!(h.last().unwrap().value, Some(4));
+    assert_eq!(eng.declare_history(W), Ok(true), "外した列は宣言し直せる");
+    assert_eq!(eng.history(e, W).unwrap().len(), 1, "宣言し直した列は今の値だけから始まる");
+}
+
+fn create_with_tag(p: &Path) -> Arc<Engine> {
+    let mut eng = Engine::create_with_capacity(p.to_str().unwrap(), 1024).unwrap();
+    eng.define_table("t", 16).unwrap();
+    eng.define_himo_in("t", "g", ValueType::Tag, 0).unwrap();
+    eng.define_himo_in("t", "v", ValueType::Number, 0).unwrap();
+    eng.flush().unwrap();
+    eng.persist_tables().unwrap();
+    Engine::concurrentize_with_oplog(eng, CAP).unwrap()
+}
+
+/// 語の回収は次に開いた時から効く: 同じ session で回収を入れた後の Tag 列の宣言も断る (前は memory の印だけを見て通し、 開き直すと
+/// Tag 列に履歴のある回収 DB になった: レビュー B1)。
+#[test]
+fn declare_after_vocab_reclaim_in_the_same_session_is_refused() {
+    let s = Scratch::new("reclaim2");
+    let p = s.db();
+    let eng = create_with_tag(&p);
+    eng.enable_vocab_reclaim().unwrap();
+    let r = eng.declare_history("t.g");
+    assert!(r.is_err(), "回収を入れた後に Tag 列を宣言した: {r:?}");
+    assert_eq!(eng.declare_history(V), Ok(true), "Tag でない列は宣言できる");
+    drop(eng);
+    let eng = reopen(&p);
+    assert_eq!(eng.history_declarations(), vec![V.to_string()]);
+}
+
+/// 書き手で開く時に宣言した列の file を開けない (一時の失敗): 開くのを断り、 宣言も file も変えない。 readonly は開いて読みを
+/// `Unavailable` にする。 file が戻れば前の履歴のまま開ける (前は宣言ごと捨てて `HIS1` の無い tables を書いた: レビュー B3)。
+#[test]
+fn a_declaration_that_cannot_be_opened_is_kept() {
+    let s = Scratch::new("cannotopen");
+    let p = s.db();
+    let eng = create(&p, false);
+    let e = eng.entity_in("t").unwrap();
+    for k in 0..4u32 {
+        eng.tie_to(e, V, k);
+    }
+    let id = eng.himo_id(V).unwrap();
+    drop(eng);
+    // 開けない像: 列の entry の file の所を別の物 (directory) にする
+    let seg = p.join("hist").join(format!("{id:04}.seg"));
+    let aside = p.join("seg.aside");
+    std::fs::rename(&seg, &aside).unwrap();
+    std::fs::create_dir(&seg).unwrap();
+    let r = Engine::open_concurrent_with_oplog(p.to_str().unwrap(), CAP);
+    assert!(r.is_err(), "開けない宣言のまま書き手で開いた");
+    drop(r);
+    {
+        let ro = Engine::open_readonly(p.to_str().unwrap()).unwrap();
+        assert_eq!(ro.history_declarations(), vec![V.to_string()]);
+        assert!(matches!(ro.history(e, V), Err(HistError::Unavailable)), "{:?}", ro.history(e, V).map(|h| h.len()));
+    }
+    std::fs::remove_dir(&seg).unwrap();
+    std::fs::rename(&aside, &seg).unwrap();
+    let eng = reopen(&p);
+    assert_eq!(eng.history_declarations(), vec![V.to_string()], "宣言が消えた");
+    let h: Vec<Option<u64>> = eng.history(e, V).unwrap().iter().map(|c| c.value).collect();
+    assert_eq!(h, vec![Some(0), Some(1), Some(2), Some(3)]);
+}
+
+/// replica は列の履歴を持たない: replica で宣言を断り、 宣言のある DB を replica にするのも断る (レビュー B6)。
+#[test]
+fn replica_mode_and_history_refuse_each_other() {
+    let s = Scratch::new("replica");
+    let p = s.db();
+    let eng = create(&p, false);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| eng.set_replica_mode(true)));
+    assert!(r.is_err(), "宣言のある DB を replica にした");
+    assert!(!eng.is_replica());
+    assert_eq!(eng.drop_history(V), Ok(true));
+    eng.set_replica_mode(true);
+    assert!(eng.declare_history(V).is_err(), "replica で宣言した");
+    eng.set_replica_mode(false);
+    assert_eq!(eng.declare_history(V), Ok(true));
+    drop(eng);
+    assert!(Engine::open_concurrent_replica(p.to_str().unwrap(), CAP).is_err(), "宣言のある DB を replica で開いた");
+}
+
+/// 宣言 (`tables`) を書けない時: 宣言は Err で何も残さず、 外しは Err で宣言も file も残す (前は宣言は Ok を返して次に開くと消え、
+/// 外しは書けなくても列を外した: レビュー B8)。
+#[test]
+#[cfg(feature = "crashsim")]
+fn declarations_that_cannot_be_written() {
+    let s = Scratch::new("declwrite");
+    let p = s.db();
+    let eng = create(&p, false);
+    let e = eng.entity_in("t").unwrap();
+    eng.tie_to(e, W, 7u32);
+    let w = eng.himo_id(W).unwrap();
+    eng.history_test_fail_declarations(true);
+    assert!(eng.declare_history(W).is_err(), "宣言を書けないのに宣言した");
+    assert_eq!(eng.history_declarations(), vec![V.to_string()]);
+    assert!(!hist_files(&p).iter().any(|n| n.starts_with(&format!("{w:04}."))), "断った宣言の file が残った");
+    assert!(eng.drop_history(V).is_err(), "宣言を書けないのに外した");
+    eng.tie_to(e, V, 3u32);
+    assert_eq!(eng.history(e, V).unwrap().last().unwrap().value, Some(3), "外せなかった列は書き込みを続けて足す");
+    eng.history_test_fail_declarations(false);
+    drop(eng);
+    let eng = reopen(&p);
+    assert_eq!(eng.history_declarations(), vec![V.to_string()]);
+    assert_eq!(eng.history(e, V).unwrap().last().unwrap().value, Some(3));
 }
