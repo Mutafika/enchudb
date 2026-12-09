@@ -3195,6 +3195,28 @@ impl HistCol {
         None
     }
 
+    /// identity `eid` の時刻 `time` の値 `value` の entry を `VOID` にする (再生が語の番号を付け替えた時の、 前の番号の entry: 後から
+    /// 別の語がその番号に入るとその語に読める。 レビュー B7)。 外したら true。 外した entry は繋ぎ直し ([`Self::relink`]) が鎖から外す。
+    pub fn void_at(&self, slot: u32, eid: u32, time: u64, value: u64) -> bool {
+        self.catch_up();
+        let mut cur = self.latest_of(slot, eid);
+        let mut hit = false;
+        while let Some((idx, e)) = cur {
+            if e.time < time {
+                break;
+            }
+            if e.time == time && e.value == value && e.flags & flag::VOID == 0 {
+                self.mark_void(idx);
+                hit = true;
+            }
+            if e.depth == 0 {
+                break;
+            }
+            cur = self.at(e.prev);
+        }
+        hit
+    }
+
     fn mark_void(&self, idx: u64) {
         let c = self.flags_cell(idx);
         let fd = c.load(Ordering::Acquire);

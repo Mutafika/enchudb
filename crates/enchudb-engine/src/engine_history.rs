@@ -26,8 +26,13 @@ impl Engine {
         // 行の削除は場所の世代を上げる前に cell を落とす (今の住人)。 開く時の後始末 (死んだ場所の残りの cell) は最後の行
         let eid = if deleting { self.last_local_of_slot(slot) } else { self.generations().local(slot) };
         let (time, mut extra) = if hlc == Hlc::ZERO {
-            // WAL の無い session のユーザの書き込み: engine の時計 (印なし)
-            (h.now(), 0)
+            // WAL の無い session のユーザの書き込み / 時刻を運ばない道 (行を畳む等): engine の時計 (印なし)。 WAL があれば WAL の時計も
+            // 進める (後の WAL の書き込みの時刻がこれより前にならない。 レビュー B13)
+            let t = h.now();
+            if let Some(w) = self.oplog.as_ref() {
+                w.observe_hlc(history::unpack(t));
+            }
+            (t, 0)
         } else if hlc == HIST_NO_TIME {
             let t = h.tick();
             // 後の本当の書き込みの時刻がこれより前にならないように WAL の時計も進める
@@ -56,6 +61,22 @@ impl Engine {
     /// WAL の再生から: record の identity `eid` (世代 | 場所) の書き込みを、 cell が当てたかによらず足す (cell の版数が先に届いた像では
     /// LWW が弾くが、 書き込みは在った)。 同じ時刻の entry は重複で落ちる。
     pub(super) fn hist_replayed(&self, slot: u32, eid: u32, hid: usize, value: Option<u64>, hlc: Hlc, deleting: bool) {
+        self.hist_replayed_renamed(slot, eid, hid, value, None, hlc, deleting);
+    }
+
+    /// [`Self::hist_replayed`] の、 再生が語の番号を `renamed_from` から付け替えた書き込み: 前の番号で足してあった entry (落ちる前に
+    /// 履歴だけ届いた) を外す (残すと、 後からその番号に入った別の語として読める。 レビュー B7)。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn hist_replayed_renamed(
+        &self,
+        slot: u32,
+        eid: u32,
+        hid: usize,
+        value: Option<u64>,
+        renamed_from: Option<u64>,
+        hlc: Hlc,
+        deleting: bool,
+    ) {
         let Some(h) = self.hist.get(hid) else { return };
         if hlc == Hlc::ZERO {
             return;
@@ -65,6 +86,9 @@ impl Engine {
             return;
         }
         let _row = self.row_locks.write(slot);
+        if let Some(old) = renamed_from {
+            h.void_at(slot, eid, history::pack(hlc), old);
+        }
         if h.note_raw(slot, eid, value, history::pack(hlc), if deleting { flag::DELETE } else { 0 }).is_err() {
             self.record_fault(FaultKind::DiskSpace, "history: cannot grow the history segment — the change is not in the history");
         }
@@ -297,6 +321,11 @@ impl Engine {
         if let Err(e) = self.stamp_history_version(self.hist.any_declared()) {
             eprintln!("warning: history: cannot set the file version for the history declarations: {e}");
         }
+    }
+
+    /// 履歴の宣言がある (持ち越しを含む)。
+    pub(super) fn history_declared(&self) -> bool {
+        self.hist.any_declared()
     }
 
     /// 履歴を宣言した紐の名前 (紐の番号の順)。

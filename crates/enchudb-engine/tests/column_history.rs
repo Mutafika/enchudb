@@ -457,6 +457,25 @@ fn wal_clock_moves_past_a_history_clock_ahead_of_the_wall() {
     assert_eq!(eng.value_at(a, V, eng.history_clock(V).unwrap()).unwrap().value, Some(4));
 }
 
+/// 時刻を運ばない道 (行を畳む `merge_entity_into`) の書き込みは engine の時計で置く: WAL の時計もそこまで進め、 後の WAL の書き込みの
+/// 時刻が前にならない (前は WAL の時計を進めず、 engine の時計が壁時計より先に出ていると変更の並びの時刻が戻った: レビュー B13)。
+#[test]
+#[cfg(feature = "crashsim")]
+fn engine_clock_writes_move_the_wal_clock() {
+    let s = Scratch::new("mergeclock");
+    let p = s.db();
+    let eng = create(&p, false);
+    let (a, b) = (eng.entity_in("t").unwrap(), eng.entity_in("t").unwrap());
+    eng.tie_to(b, V, 5u32);
+    eng.history_test_skew_clock(V, 60_000).unwrap();
+    assert!(eng.merge_entity_into(b, a).unwrap() > 0, "前提: 畳んで a に値が入った");
+    eng.tie_to(a, V, 6u32);
+    let h = eng.history(a, V).unwrap();
+    assert_eq!(h.iter().map(|c| c.value).collect::<Vec<_>>(), vec![Some(5), Some(6)], "変更の並び {h:?}");
+    assert!(h[0].time < h[1].time, "時刻が戻った: {h:?}");
+    assert_eq!(eng.value_at(a, V, eng.history_clock(V).unwrap()).unwrap().value, Some(6));
+}
+
 /// 写した DB にも履歴が付いて行く: 開いている engine の `snapshot_export` と、 閉じた DB の `copy_db_dir`。 写し先を開くと宣言があり、
 /// 行ごとの変更の並びと時点 t の値・値の行集合が元と同じ。
 #[test]
@@ -1179,6 +1198,107 @@ mod power_loss {
             .unwrap();
         assert!(st.success(), "子 process の {test} が落ちた ({st})");
         true
+    }
+
+    /// WAL の無い書き手が書いている間に写す: 写しの各行の履歴に、 実在しない戻り (後の値の後に前の値の 「遅くとも」) が無い。 写す途中
+    /// (top level の entry を 1 つ写すごと) に全部の行を書き換える。 履歴 (`hist/`) を先に写すので、 cell は履歴と同じか後 (前は写す順が
+    /// 決まらず、 cell を先に写すと履歴が cell より後になり、 開く時の突き合わせが前の値を足した: レビュー B9)。
+    #[test]
+    fn a_copy_taken_while_writing_without_a_wal() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let s = Scratch::new("copywrite");
+        let p = s.db();
+        let rows: Vec<EntityId> = {
+            let eng = create(&p, false);
+            (0..ROWS).map(|_| eng.entity_in("t").unwrap()).collect()
+        };
+        let eng = Arc::new(Engine::open_standalone(p.to_str().unwrap()).unwrap());
+        let next = Arc::new(std::sync::atomic::AtomicU32::new(1));
+        for &e in &rows {
+            eng.tie_to(e, V, 0u32);
+        }
+        {
+            let (eng, rows, next) = (eng.clone(), rows.clone(), next.clone());
+            write_out_hook::set(Some(Arc::new(move |ph: Phase| {
+                if ph == Phase::CopiedEntry {
+                    let v = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    for &e in &rows {
+                        eng.tie_to(e, V, v);
+                    }
+                }
+            })));
+        }
+        let to = s.0.join("copy");
+        let r = eng.snapshot_export(to.to_str().unwrap());
+        write_out_hook::set(None);
+        r.unwrap();
+        assert!(next.load(std::sync::atomic::Ordering::Relaxed) > 3, "前提: 写す途中で書いた");
+        drop(eng);
+        let c = Engine::open_standalone(to.to_str().unwrap()).unwrap();
+        for &e in &rows {
+            let h = c.history(e, V).unwrap();
+            let mut last_exact = None;
+            for x in &h {
+                if x.observed {
+                    assert!(last_exact.is_none_or(|l| x.value > l), "row {e:#x}: 後の値の後に前の値の 「遅くとも」: {h:?}");
+                } else {
+                    assert!(last_exact.is_none_or(|l| x.value > l), "row {e:#x}: 値が戻った {h:?}");
+                    last_exact = Some(x.value);
+                }
+            }
+            assert_eq!(h.last().unwrap().value, c.get(e, V), "row {e:#x}: 最新 = cell");
+        }
+    }
+
+    /// WAL の無い session: flush の後に書いて電源が落ちた像 (page cache は残らない)。 開く時に cell と履歴を突き合わせ、 生きている行の
+    /// 履歴の最新 = cell (前は途中の flush が 「きれい」 の印を立て、 その後の書き込みが倒さないので突き合わせが走らなかった:
+    /// レビュー B4)。
+    #[test]
+    fn walless_flush_then_power_loss_reconciles() {
+        if alone("power_loss::walless_flush_then_power_loss_reconciles") {
+            return;
+        }
+        let mut mismatched_cells = 0;
+        for seed in 1..=8u64 {
+            let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+            let s = Scratch::new(&format!("walless_pl_{seed}"));
+            let db = s.db();
+            crashsim::start();
+            let _stop = Stop;
+            let rows: Vec<EntityId> = {
+                let eng = create(&db, false);
+                let rows: Vec<EntityId> = (0..ROWS).map(|_| eng.entity_in("t").unwrap()).collect();
+                for &e in &rows {
+                    eng.tie_to(e, V, 0u32);
+                }
+                rows
+            };
+            let mut eng = Engine::open_standalone(db.to_str().unwrap()).unwrap();
+            let mut rng = Rng(seed | 1);
+            for _ in 0..100 {
+                let e = rows[rng.below(rows.len() as u64) as usize];
+                eng.tie_to(e, V, 1 + rng.below(VALUES - 1) as u32);
+            }
+            eng.flush().unwrap();
+            for _ in 0..300 {
+                let e = rows[rng.below(rows.len() as u64) as usize];
+                eng.tie_to(e, V, 1 + rng.below(VALUES - 1) as u32);
+            }
+            let img = s.0.join("img").join("db");
+            crashsim::capture(&db, &img, Mode::Mixed { seed }).unwrap();
+            crashsim::stop();
+            drop(eng);
+            let eng = Engine::open_standalone(img.to_str().unwrap()).unwrap();
+            for &e in &rows {
+                let cell = eng.get(e, V);
+                let last = eng.history(e, V).unwrap().last().and_then(|c| c.value);
+                if last != cell {
+                    mismatched_cells += 1;
+                    eprintln!("seed {seed} row {e:#x}: 履歴の最新 {last:?} と cell {cell:?}");
+                }
+            }
+        }
+        assert_eq!(mismatched_cells, 0, "WAL の無い session の flush の後に書いて落ちた像で、 履歴の最新が cell と違う");
     }
 
     #[test]

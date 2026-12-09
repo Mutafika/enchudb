@@ -3045,6 +3045,8 @@ pub mod write_out_hook {
         WrittenOut,
         /// 列の履歴: 本体の書き出しの最後、 tomb.seg の後・履歴の置き場 (`hist/`) を書き出す前
         BeforeHistory,
+        /// 列の履歴: DB の写し (`snapshot_export` / `copy_db_dir`) で、 top level の entry を 1 つ写した後
+        CopiedEntry,
         /// #731: v15 に移る時、 `gen.seg` を書き出した後 (header に場所の bit と version 15 を書く前)
         GenerationsBeforeHeader,
         /// #731: 本体の書き出しで、 生きている印 (entities) を書き出した後、 場所の世代 (`gen.seg`) を書き出す前 (#978: sync する DB では
@@ -14286,8 +14288,11 @@ fn copy_db_dir_filtered(
         return Ok(());
     }
     std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
+    let mut entries = std::fs::read_dir(src)?.collect::<io::Result<Vec<_>>>()?;
+    // 列の履歴 (`hist/`) を先に写す: 開いている DB (WAL の無い書き手) を写す時、 履歴より後の cell は 「遅くとも」 で揃う本当の
+    // 書き込みになるが、 cell より後の履歴は実在しない戻りを突き合わせに足させる (レビュー B9)
+    entries.sort_by_key(|e| e.file_name() != "hist");
+    for entry in entries {
         if !keep(&entry.file_name()) {
             continue;
         }
@@ -14298,6 +14303,8 @@ fn copy_db_dir_filtered(
         } else {
             copy_sparse(&from, &to)?;
         }
+        #[cfg(feature = "crashsim")]
+        write_out_hook::call(write_out_hook::Phase::CopiedEntry);
     }
     Ok(())
 }
@@ -38624,9 +38631,9 @@ impl Engine {
                 let Some(local) = self.replay_slot(*eid, true) else { return };
                 if hid < self.himos.len() {
                     // #431: 辞書の番号を持つ列は、 再生で入れ直した語の番号に引き直す
-                    let value = match replay.vids.get(&(*value as u32)) {
-                        Some(&v) if self.uses_vocab(hid) => u64::from(v),
-                        _ => *value,
+                    let (value, renamed_from) = match replay.vids.get(&(*value as u32)) {
+                        Some(&v) if self.uses_vocab(hid) => (u64::from(v), Some(*value)),
+                        _ => (*value, None),
                     };
                     // request17 step 4: replay も版数付きで書く。 不採用 (= cell に
                     // より新しい版数が載っている、 または同じ版数で値も同じ) なら
@@ -38635,7 +38642,7 @@ impl Engine {
                     // (版数の列だけ先にディスクに届く像がある、 `accepts_write`)
                     self.set_cell_local(local, *himo_id, value, hlc);
                     // 履歴: cell が LWW で弾いても (cell の版数だけ先に届いた像) 書き込みは在った。 同じ時刻は重複で落ちる
-                    self.hist_replayed(local, enchudb_oplog::eid_local(*eid), hid, Some(value), hlc, false);
+                    self.hist_replayed_renamed(local, enchudb_oplog::eid_local(*eid), hid, Some(value), renamed_from, hlc, false);
                 }
                 // eid 空間の整合 (live bitmap / next_local) は適用可否に依らず進める。
                 self.ensure_live_slot(local);
@@ -41500,7 +41507,9 @@ impl Engine {
         if pending_relog || wal_unsynced {
         } else if closing && self.persist_leaf_free_list().unwrap_or(false) {
             self.himo_reg.mark_index_clean_leaf();
-        } else if closing || self.oplog.is_none() {
+        } else if closing || (self.oplog.is_none() && !self.history_declared()) {
+            // 列の履歴を宣言した WAL の無い session の途中の flush は立てない: その後の書き込みは印を倒さないので、 書いた後に電源が
+            // 落ちると 「きれい」 に見え、 開く時の cell と履歴の突き合わせが走らない (レビュー B4)
             self.himo_reg.mark_index_clean(true);
         }
         // #709: oplog 付きの engine の途中の flush (`flush_clean` / `flush`) では、 紐名の辞書の印を立てない (倒れたまま)。
@@ -45529,6 +45538,40 @@ mod tests {
         let mut vids = ReplayVocab::default();
         eng.apply_oplog_op(&DecodedOp::Vocab { vid: known, bytes: b"known".to_vec() }, hlc, 0, &mut vids);
         assert!(vids.vids.is_empty(), "辞書に在る語まで写像に置いた: {:?}", vids.vids);
+        drop(eng);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 列の履歴 (レビュー B7): 落ちる前に履歴の entry だけが前の語の番号 (1000) で届き、 再生が語を別の番号に入れ直した時、 前の番号の
+    /// entry を外す (残すと、 後からその番号に入った別の語として読める)。 落ちる前の書き手の entry は、 書き手の道と同じく
+    /// `hist_replayed` で置く (辞書に語の無い像は、 試験で撮れる電源断の像から作れないので、 ここだけ再生の入力を手で並べる)。
+    #[test]
+    fn replay_renumbering_a_word_voids_the_history_under_the_old_number() {
+        use enchudb_oplog::oplog::DecodedOp;
+        let dir = tmp("b7_replay_vocab_history");
+        let mut eng = Engine::create_growable(&dir).unwrap();
+        eng.define_table("t", 64).unwrap();
+        eng.define_himo_in("t", "g", ValueType::Tag, 0).unwrap();
+        eng.persist_tables().unwrap();
+        let hid = eng.himo_id("t.g").unwrap();
+        assert_eq!(eng.declare_history("t.g"), Ok(true));
+        let e = eng.entity_in("t").unwrap();
+        let slot = eng.slot_unchecked(e);
+        // 落ちる前の書き込みの WAL の時刻 (宣言より後)
+        let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        let hlc = enchudb_oplog::Hlc { wall: ms + 10, logical: 0, peer: 0 };
+        // 落ちる前: 履歴だけが番号 1000 で届いた
+        eng.hist_replayed(slot, enchudb_oplog::eid_local(e), hid, Some(1000), hlc, false);
+        let before: Vec<Option<u64>> = eng.history(e, "t.g").unwrap().iter().map(|c| c.value).collect();
+        assert_eq!(before, vec![Some(1000)], "前提: 前の番号の entry が在る");
+        let mut vids = ReplayVocab::default();
+        eng.apply_oplog_op(&DecodedOp::Vocab { vid: 1000, bytes: b"replayed".to_vec() }, hlc, 0, &mut vids);
+        assert!(!vids.vids.is_empty(), "前提: 再生が語を別の番号に入れ直した");
+        eng.apply_oplog_op(&DecodedOp::Tie { eid: e, himo_id: hid as u16, value: 1000 }, hlc, 0, &mut vids);
+        eng.settle_history_at_open();
+        let now = u64::from(vids.vids[&1000]);
+        let h: Vec<Option<u64>> = eng.history(e, "t.g").unwrap().iter().map(|c| c.value).collect();
+        assert_eq!(h, vec![Some(now)], "前の番号の entry が残った");
         drop(eng);
         let _ = std::fs::remove_dir_all(&dir);
     }
