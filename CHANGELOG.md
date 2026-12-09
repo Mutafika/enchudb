@@ -19,7 +19,9 @@ FROM ... TO / ALL`) と MariaDB の `DELETE HISTORY ... BEFORE SYSTEM_TIME`。 �
   消えたか)。 版は列ごと (SQL:2011 は行ごと。 行の時点 t の版 = 各列の時点 t の版)。 版に 「誰が」 は持たない (要るならアプリの列に
   履歴を付ける)
 - 確定の線: `Engine::history_clock(col)` / schema の `history_now_ms(col)`。 この時刻以下の時点の答えは後から変わらない
-  (書きかけの書き込みがある間、 壁時計より数 ms 遅れうる)
+  (書きかけの書き込みがある間、 壁時計より数 ms 遅れうる)。 `history_now_ms` は ms の単位で、 同じ ms の後の書き込みも入らない
+  (列の時計と WAL の時計を次の ms へ進めてから取る)
+- `for_system_time_between` / `from_to` の端が逆なら空 (SQL:2011 の ASYMMETRIC)。 表せない先の ms (2^44 以上) は今の値
 - 古い履歴を捨てる: `Engine::delete_history_before(col, t)` / schema の `Table::delete_history_before(t_ms)`。 残す長さは DB が持た
   ない (いつ・どれだけはアプリ)。 entry 約 100 万件の区間ごとに頭から捨てるので、 t より少し古い版が残りうる (`history_starts_at`
   が今の始まり)。 書き手は止めない
@@ -28,8 +30,11 @@ FROM ... TO / ALL`) と MariaDB の `DELETE HISTORY ... BEFORE SYSTEM_TIME`。 �
 - 電源断・落ちた後に開く時は、 履歴の糸 (同じ行の鎖・行ごとの最新・値の行集合) を 「ここまで作った」 印から戻し、 WAL の再生の後に
   cell と突き合わせる。 cell と違う行は cell の値を 「遅くとも」 の印 (`uncertain`) 付きで足す
 - 断る (宣言が理由付きの `Err`): sync する DB (`enable_sync`、 ホストも)、 Leaf の列、 語を回収する DB (`vocab_reclaim`) の Tag の
-  列、 packed / memory の DB、 wasm (wasm は build はできて、 宣言が断る)。 readonly で開いた process は、 書き手がきれいに閉じて
-  いない間は履歴の読みが `Unavailable` (今の値の読みは今まで通り)
+  列 (同じ session で `enable_vocab_reclaim` を呼んだ後も)、 packed / memory の DB、 replica (宣言のある DB は replica で開けず、
+  `set_replica_mode(true)` は panic)、 wasm (wasm は build はできて、 宣言が断る)。 readonly で開いた process は、 書き手がきれいに
+  閉じていない間は履歴の読みが `Unavailable` (今の値の読みは今まで通り)
+- 宣言 / 外しは `tables` を書けなければ何も変えずに `Err`。 書き手で開く時に宣言した列の file を開けなければ (EMFILE / EIO 等)
+  開くのを断る (宣言は捨てない)。 開く時に条件に合わない宣言は持ち越し、 読みは `Unavailable` (`drop_history` で外せる)
 
 ### 互換
 
@@ -48,10 +53,10 @@ FROM ... TO / ALL`) と MariaDB の `DELETE HISTORY ... BEFORE SYSTEM_TIME`。 �
   38.7 ns、 値 1 つの行の束 (円柱) 15.4 → 17.0 µs、 開く 2.1 → 2.0 ms。 VM の揺れが ±10% あるので、 命令数でも比べた (cachegrind、
   書き込み N 回と 2N 回の差、 行 1 万・WAL 付き): 書き込み 1 回 1679 → 1703 命令 (1.014 倍)、 読み 97 → 97、 行の束 810 → 801。
   手元の machine の数は別に取る
-- 宣言した列の書き換え (同じ表の宣言の無い列との差、 組ごとの差の中央値): 111〜119 ns、 値の行集合を見た後 122〜129 ns。 disk は
-  変更 1 回 32 B と行ごとの最新 32 B / 行
-- 時点 t の 1 行 0.53〜0.70 µs (書き換えの多い行 0.32〜0.44 µs)、 時点 t の値の行集合 (約 1000 行) 25〜28 µs、 値を最初に見た時
-  だけ並びを作る 70〜87 ms、 宣言 1 回 (100 万行) 約 205 ms、 entry 240 万件の DB を開く 10 ms
+- 宣言した列の書き換え (同じ表の宣言の無い列との差、 組ごとの差の中央値、 3 run): 62〜78 ns、 値の行集合を見た後 71〜92 ns。
+  disk は変更 1 回 64 B (entry、 測りで 64.1 B) と行ごとの最新 48 B / 行 (heads は場所 2^16 ごとの塊を初めて書く時に作る)
+- 時点 t の 1 行 0.38〜0.39 µs (書き換えの多い行 0.46〜0.53 µs)、 時点 t の値の行集合 (約 1000 行) 25〜29 µs、 値を最初に見た時
+  だけ並びを作る 77〜87 ms、 宣言 1 回 (100 万行) 198〜269 ms、 entry 240 万件の DB を開く 10 ms
 - 書き手 8 本では entry の場所を取る取り合いの上乗せがある (既知の値段。 直すなら WAL に積む所で場所を決める形)
 
 ### 外す物 (この版では作らない)

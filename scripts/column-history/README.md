@@ -5,10 +5,10 @@
 
 ## 形
 
-- 置き場は `{db}/hist/` に列ごと: header (`NNNN.seg`)、 変更の entry の区間 (`NNNN.KKKKKK.sec`、 区間 = entry 2^20 件 = 32 MB)、
-  行ごとの最新 (`NNNN.head.seg` + 書き出しごとの差分の log `NNNN.hlog`)、 値 → 行の並び (`NNNN.deck`)、 古い区間を捨てた時の
+- 置き場は `{db}/hist/` に列ごと: header (`NNNN.seg`)、 変更の entry の区間 (`NNNN.KKKKKK.sec`、 区間 = entry 2^20 件 = 64 MB)、
+  行ごとの最新 (`NNNN.head.seg` + 書き出しごとの差分の log `NNNN.hlog`)、 値 → 行の並び (`NNNN.byval`)、 古い区間を捨てた時の
   土台 (`NNNN.base`)
-- entry は 32 B (flags | 回の数、 eid、 同じ行の 1 つ前、 もっと前への飛び糸 (skew binary、 Myers 1983)、 時刻、 値)。 page を
+- entry は 64 B (先頭 8 B = flags << 56 | 回の数 (56 bit、 最後に書く)、 eid、 同じ行の 1 つ前、 もっと前への飛び糸 (skew binary、 Myers 1983)、 時刻、 値)。 page を
   またがない。 flags を最後に書く
 - 時刻は WAL の record の HLC を詰めた数 (wall ms << 20 | logical)。 WAL の無い書き込みは engine の時計 (壁時計の ms と列の
   時計 + 1 の大きい方)。 時刻の分からない engine の中の道 (開く時の突き合わせなど) は 「遅くとも」 の印 (`OBSERVED`) を付け、
@@ -45,18 +45,19 @@
 
 | | |
 |---|---|
-| 宣言した列の書き換えの上乗せ (宣言の無い同じ形の列との差) | 見る前 80〜150 ns、 値を見た後 80〜200 ns |
-| disk | 変更 1 回 32 B、 行ごとの最新 32 B / 行 |
-| 時点 t の 1 行 | 1 行 10 回の変更で 0.3〜0.9 µs、 50 回で 1.2〜2 µs (たどる entry の数 × random な読み 1 回) |
+| 宣言した列の書き換えの上乗せ (宣言の無い同じ形の列との差) | 見る前 62〜78 ns、 値を見た後 71〜92 ns (64 B の entry で測り直し) |
+| disk | 変更 1 回 64 B、 行ごとの最新 48 B / 行 |
+| 時点 t の 1 行 | 1 行約 10 回の変更で 0.38〜0.39 µs、 書き換えの多い行 0.46〜0.53 µs (たどる entry の数 × random な読み 1 回) |
 | 時点 t の等値 (値 1000 種、 約 1000 行) | 8〜25 µs。 値 10 種 (約 10 万行) は 1.5〜3 ms |
 | きれいに閉じた後に開く | 1000 万 entry で 4〜14 ms |
 | 落ちた後に開く | 印の後 0 件で 0.5〜0.9 s (cell との突き合わせ: 行の数に比例) |
-| 古い履歴の半分を捨てる | 1 s 弱、 書くのは土台 (24 B / 行) だけ、 書き手は止まらない |
+| 古い履歴の半分を捨てる | 1 s 弱、 書くのは土台 (32 B / 行) だけ、 書き手は止まらない |
 
 ## script
 
 - `bench.sh [runs]`: 宣言の無い DB の書き込み・読み・円柱・開くを前の版 (既定 v0.38.2 の worktree、 無ければ作る) と交互に、
   宣言した列の数を 3 回。 `ALIGN=1` で関数の置き場所を揃えた組み
-- `local.sh`: 手元の機械で 1 回 (heads の予約の確かめ → 書き手 1 本 → 書き手 8 本 → bench.sh)。 出力は `local-<日時>/` (push しない)
-- `mutations.json`: 変異の並び。 `python3 scripts/mutate.py scripts/column-history/mutations.json -- cargo test --release -q -p enchudb-engine --features crashsim --test column_history --test column_history_compat`
+- `local.sh`: 手元の機械で 1 回 (書き手 1 本 → 書き手 8 本 → bench.sh)。 出力は `local-<日時>/` (push しない)
+- `mutations.json`: 変異の並び。 `python3 scripts/mutate.py scripts/column-history/mutations.json -- scripts/column-history/run_mut.sh`
+  (`run_mut.sh` = history.rs の単体試験・engine の結合試験 (電源断の模擬つき)・schema の時点の読み)
   (87 件で約 3.5 時間 (x86 VM)。 長いので並びを分けて回してよい)

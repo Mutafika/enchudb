@@ -2040,7 +2040,7 @@ impl HistCol {
             x ^= x << 13;
             x ^= x >> 7;
             x ^= x << 17;
-            let idx = lo + (x % u64::from(len)) as u32;
+            let idx = lo + x % len;
             if let Some(e) = self.valid(idx) {
                 x ^= e.time; // 次の場所が今の読みに依る
             }

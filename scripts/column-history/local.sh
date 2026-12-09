@@ -3,7 +3,7 @@
 #
 #   scripts/column-history/local.sh
 #
-# 段: 0 機械の記録 → 1 build 1 回 → 2 heads の予約の確かめ (通らなければここで止まる) → 3 column_history_writers (書き手 1 本、
+# 段: 0 機械の記録 → 1 build 1 回 → 2 宣言の確かめ (通らなければここで止まる) → 3 column_history_writers (書き手 1 本、
 # 1 行 10 / 50 回) → 4 同 --writers 8 (書き手 8 本、 2 回) → 5 宣言の無い DB の前の版 (既定 v0.38.2) との比べ + 開く時間 (bench.sh、
 # 交互に 6 回。 前の版の worktree を作り、 その target で build 1 回。 LOCAL_ALIGN=1 で関数の揃えを固定した組みも)。
 # 出力は scripts/column-history/local-<日時>/ に (push しない)。 一時の DB は $WORK (既定 ${TMPDIR:-/tmp}/column_history_local、
@@ -45,10 +45,10 @@ log "1. build"
 (cd "$here" && cargo build -q --release -p enchudb-engine --features column-history-bench --example column_history_writers)
 cp "$CARGO_TARGET_DIR/release/examples/column_history_writers" "$work/column_history_writers"
 
-# 2. heads の予約 (32 B × 2^32 = 128 GiB の NORESERVE)。 OS が断ると小さく予約し直す。 宣言が通らなければここで止まる
+# 2. 宣言が通るか (heads は場所の塊 (3 MiB) を初めて書く時に作る: 前の形の大きい予約は無い)。 通らなければここで止まる
 log "2. heads reservation"
 if ! "$work/column_history_writers" --check-heads "$work/heads.db" > "$out/heads.txt" 2>&1; then
-  log "heads の予約か宣言が通らない: ここで止める ($out/heads.txt)"
+  log "宣言が通らない: ここで止める ($out/heads.txt)"
   cat "$out/heads.txt"
   exit 1
 fi
