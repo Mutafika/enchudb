@@ -373,8 +373,8 @@ fn decode(w: &[u32; WORDS]) -> Option<(u32, u64, PrevRecord)> {
     Some((w[7], u64::from(w[8]) | (u64::from(w[10]) << 32), PrevRecord { kind, gone: w[0], peer: w[1], number: w[2], tomb }))
 }
 
-// [`upgrade_file`] の途中で止める所 (test 用。 `Some(n)`: n 番目の段の前で Err を返す。 1 = 写しを rename する前、 2 = rename の後・
-// directory の fsync の前)。
+// [`upgrade_file`] の途中で止める所 (test 用。 `Some(n)`: n 番目の段で Err を返す。 0 = 写しを書く途中の失敗 (横の file を消して
+// 返る)、 1 = 写しを rename する前で落ちる (横の file は残る)、 2 = rename の後・directory の fsync の前で落ちる)。
 #[cfg(test)]
 thread_local! {
     pub(crate) static UPGRADE_STOP: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
@@ -383,7 +383,7 @@ thread_local! {
 #[cfg(test)]
 fn upgrade_stop(at: u8) -> std::io::Result<()> {
     if UPGRADE_STOP.with(|s| s.get()) == Some(at) {
-        return Err(std::io::Error::other(format!("test: prev.seg upgrade stops before step {at}")));
+        return Err(std::io::Error::other(format!("test: prev.seg upgrade stops at step {at}")));
     }
     Ok(())
 }
@@ -393,9 +393,9 @@ fn upgrade_stop(at: u8) -> std::io::Result<()> {
 ///
 /// 写しを横の file (`prev.seg.up`) に作って fsync し、 `before_replace` (manifest から `prev.seg` の長さを外す: 写しは前の file より
 /// 短い。 manifest は segment の長さの下限で、 短い file を 「途中で切れた写し」 と見て DB を開かない) の後に rename で置き換えて
-/// directory を fsync する。 どこで落ちても `prev.seg` は前の形か上げた形のどちらか (横の file は次に開く時に消す)。 写すのは
-/// header の周期 (書き出した周期・一杯だった周期)、 log の 2 区画 (そのまま)、 配列の読める件 (場所の page に、 場所の順に詰める。
-/// 目次の page は要る所で足す)。
+/// directory を fsync する。 どこで落ちても `prev.seg` は前の形か上げた形のどちらか (落ちて残った横の file は次に開く時に消す。
+/// 失敗して返る時は、 その場で消す、 review [8])。 写すのは header の周期 (書き出した周期・一杯だった周期)、 log の 2 区画 (そのまま)、
+/// 配列の読める件 (場所の page に、 場所の順に詰める。 目次の page は要る所で足す)。
 /// 配列の読めない件 (書きかけ / check の合わない件) は写さない (前の形でも記録なしと読んだ)。
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn upgrade_file(
@@ -446,22 +446,85 @@ fn upgrade_file_unix(
         m if m == MAGIC_PRV3 && u32_at(PRV3_BITS) == bits => (u64::from(u32_at(PRV3_PERSISTED)), u64::from(u32_at(PRV3_OVERFLOW))),
         _ => return Ok(false),
     };
-    // log の 2 区画 (file の長さまで、 残りは 0)
-    let mut log = vec![0u8; ARRAY_OFF - PREV_HEADER];
-    let log_len = len.min(ARRAY_OFF).saturating_sub(PREV_HEADER);
-    old.read_exact_at(&mut log[..log_len], PREV_HEADER as u64)?;
-    // 配列の読める件 (場所, 32 B)。 穴 (書いていない所) は飛ばして読む
-    let mut kept: Vec<(u32, [u8; SLOT_ENTRY])> = Vec::new();
+    // review [8]: 写しを作れなければ横の file を消して返る (前は次の open まで残した)
+    if let Err(e) = write_upgraded(&old, len, &up, bits, slots, persisted, overflow) {
+        let _ = std::fs::remove_file(&up);
+        return Err(e);
+    }
+    drop(old);
+    #[cfg(test)]
+    upgrade_stop(1)?;
+    let replaced = before_replace().and_then(|()| enchudb_oplog::io_point("prev.upgrade_rename")).and_then(|()| {
+        // 電源断の模擬: 置き換えで手放す前の形の file の控えを捨てる (inode の番号は次に作った file に渡る)
+        #[cfg(feature = "crashsim")]
+        {
+            enchudb_oplog::crashsim::releasing(path, || std::fs::rename(&up, path))
+        }
+        #[cfg(not(feature = "crashsim"))]
+        {
+            std::fs::rename(&up, path)
+        }
+    });
+    if let Err(e) = replaced {
+        let _ = std::fs::remove_file(&up);
+        return Err(e);
+    }
+    #[cfg(test)]
+    upgrade_stop(2)?;
+    if let Some(d) = path.parent() {
+        crate::db_files::sync_dir_plain(d, "prev.upgrade_dir_sync")?;
+    }
+    Ok(true)
+}
+
+/// [`upgrade_file`] の写し: 前の形の file `old` (長さ `len`) の log と配列の読める件を、 上げた形で `up` (新しく作る) に書いて
+/// fsync する。 並び: header → log → 目次の目次 → page (目次の page と記録の page を、 場所の順に要る所で足す)。
+///
+/// review [6]: memory は一定 (読む塊と、 続いた page を束ねて書く buffer、 今の目次の page と記録の page。 合わせて 0.5 MiB ほど)。
+/// 前は読める件の全部 (36 B × 件) と page の全部 (4 KiB × page) を memory に組んでから書き、 大きな DB で GB 級の確保になった
+/// (取れなければ abort)。 page は場所の順に 1 つずつ終わる (記録の page は次の page の場所に進んだ時、 目次の page は次の目次の
+/// page の場所に進んだ時) ので、 終わった page から書く。
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+fn write_upgraded(
+    old: &std::fs::File,
+    len: usize,
+    up: &std::path::Path,
+    bits: u32,
+    slots: u32,
+    persisted: u64,
+    overflow: u64,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let file = std::fs::OpenOptions::new().write(true).create_new(true).open(up)?;
+    // log の 2 区画: 書いてある 4 KiB だけ写す (書いていない所は穴のまま。 file の長さの先は 0)
+    let mut block = vec![0u8; PAGE];
+    let mut at = PREV_HEADER;
+    while at < len.min(ARRAY_OFF) {
+        let n = PAGE.min(len - at);
+        old.read_exact_at(&mut block[..n], at as u64)?;
+        block[n..].fill(0);
+        if block.iter().any(|&b| b != 0) {
+            file.write_all_at(&block, at as u64)?;
+        }
+        at += PAGE;
+    }
+    // 配列の読める件 (場所の順)。 穴 (書いていない所) は飛ばして読む
+    let mut out = PageRun { file: &file, base: data_off(slots), first: 0, buf: Vec::with_capacity(PAGE_RUN) };
+    let mut leaf = vec![0u8; PAGE];
+    let mut data = vec![0u8; PAGE];
+    // (目次の page の目次の目次の位置, 番号)、 (記録の page の場所 / 128, 番号)。 番号は足した順 (1 から)
+    let (mut leaf_of, mut data_of) = (None::<(u32, u32)>, None::<(u32, u32)>);
+    let mut pages = 0u32;
     let end = len.min(legacy_off(slots));
-    let mut chunk = vec![0u8; 1 << 20];
+    let mut chunk = vec![0u8; READ_CHUNK];
     let mut at = ARRAY_OFF;
     while at < end {
-        let data = next_data(&old, at, end);
-        if data >= end {
+        let next = next_data(old, at, end);
+        if next >= end {
             break;
         }
         // 件の境に揃える
-        let from = ARRAY_OFF + (data - ARRAY_OFF) / SLOT_ENTRY * SLOT_ENTRY;
+        let from = ARRAY_OFF + (next - ARRAY_OFF) / SLOT_ENTRY * SLOT_ENTRY;
         let n = chunk.len().min(end - from);
         old.read_exact_at(&mut chunk[..n], from as u64)?;
         for (i, e) in chunk[..n].chunks_exact(SLOT_ENTRY).enumerate() {
@@ -470,77 +533,104 @@ fn upgrade_file_unix(
             for (k, x) in w.iter_mut().enumerate() {
                 *x = u32::from_le_bytes(e[4 * k..4 * k + 4].try_into().unwrap());
             }
-            if w[0] & SLOT_CHECK != 0 && decode_slot(slot, bits, &w).is_some() {
-                kept.push((slot, e.try_into().unwrap()));
+            if w[0] & SLOT_CHECK == 0 || decode_slot(slot, bits, &w).is_none() {
+                continue;
             }
+            let (t, p) = (slot / LEAF_SLOTS, slot / PAGE_SLOTS);
+            if leaf_of.is_none_or(|(q, _)| q != t) {
+                // 前の目次の page は終わった (その記録の page も)
+                if let Some((_, d)) = data_of.take() {
+                    out.put(d, &data)?;
+                    data.fill(0);
+                }
+                if let Some((_, l)) = leaf_of {
+                    out.put(l, &leaf)?;
+                    leaf.fill(0);
+                }
+                pages += 1;
+                leaf_of = Some((t, pages));
+                file.write_all_at(&pages.to_le_bytes(), (TOP_OFF + 4 * t as usize) as u64)?;
+            }
+            if data_of.is_none_or(|(q, _)| q != p) {
+                if let Some((_, d)) = data_of {
+                    out.put(d, &data)?;
+                    data.fill(0);
+                }
+                pages += 1;
+                data_of = Some((p, pages));
+                let w = 4 * (p % LEAF_WORDS) as usize;
+                leaf[w..w + 4].copy_from_slice(&pages.to_le_bytes());
+            }
+            let o = SLOT_ENTRY * (slot % PAGE_SLOTS) as usize;
+            data[o..o + SLOT_ENTRY].copy_from_slice(e);
         }
         at = from + n;
     }
-    drop(old);
-    // 上げた形: header → log → 目次の目次 → page (目次の page と記録の page を、 場所の順に要る所で足す)
-    let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&up)?;
-    let mut top: Vec<(usize, u32)> = Vec::new();
-    let mut pages: Vec<u8> = Vec::new();
-    let (mut leaf_at, mut data) = (0usize, None::<u32>);
-    for (slot, e) in &kept {
-        let t = (slot / LEAF_SLOTS) as usize;
-        if top.last().is_none_or(|&(q, _)| q != t) {
-            pages.resize(pages.len() + PAGE, 0);
-            top.push((t, (pages.len() / PAGE) as u32));
-            leaf_at = pages.len() - PAGE;
-        }
-        let p = slot / PAGE_SLOTS;
-        if data != Some(p) {
-            pages.resize(pages.len() + PAGE, 0);
-            let n = (pages.len() / PAGE) as u32;
-            let w = leaf_at + 4 * (p % LEAF_WORDS) as usize;
-            pages[w..w + 4].copy_from_slice(&n.to_le_bytes());
-            data = Some(p);
-        }
-        let at = pages.len() - PAGE + SLOT_ENTRY * (slot % PAGE_SLOTS) as usize;
-        pages[at..at + SLOT_ENTRY].copy_from_slice(e);
+    if let Some((_, d)) = data_of {
+        out.put(d, &data)?;
     }
+    if let Some((_, l)) = leaf_of {
+        out.put(l, &leaf)?;
+    }
+    out.flush()?;
     let mut h = vec![0u8; PREV_HEADER];
     h[..4].copy_from_slice(&MAGIC);
     h[H_BITS..H_BITS + 4].copy_from_slice(&bits.to_le_bytes());
     h[H_PERSISTED..H_PERSISTED + 8].copy_from_slice(&persisted.to_le_bytes());
     h[H_OVERFLOW..H_OVERFLOW + 8].copy_from_slice(&overflow.to_le_bytes());
     h[H_SLOTS..H_SLOTS + 4].copy_from_slice(&slots.to_le_bytes());
-    h[H_PAGES..H_PAGES + 4].copy_from_slice(&((pages.len() / PAGE) as u32).to_le_bytes());
+    h[H_PAGES..H_PAGES + 4].copy_from_slice(&pages.to_le_bytes());
     file.write_all_at(&h, 0)?;
-    // log は書いてある 4 KiB だけ (書いていない所は穴のまま)
-    for (i, block) in log.chunks(PAGE).enumerate() {
-        if block.iter().any(|&b| b != 0) {
-            file.write_all_at(block, (PREV_HEADER + i * PAGE) as u64)?;
-        }
-    }
-    for &(t, n) in &top {
-        file.write_all_at(&n.to_le_bytes(), (TOP_OFF + 4 * t) as u64)?;
-    }
-    if !pages.is_empty() {
-        file.write_all_at(&pages, data_off(slots) as u64)?;
-    }
+    #[cfg(test)]
+    upgrade_stop(0)?;
     enchudb_oplog::io_point("prev.upgrade_sync")?;
     file.sync_all()?;
     // 電源断の模擬: 上げた file は write で書いたので、 書き出した中身をここで控える (mmap の msync の控えはこの後に重なる)
     #[cfg(feature = "crashsim")]
-    enchudb_oplog::crashsim::file_synced(&up);
-    drop(file);
-    #[cfg(test)]
-    upgrade_stop(1)?;
-    before_replace()?;
-    enchudb_oplog::io_point("prev.upgrade_rename")?;
-    // 電源断の模擬: 置き換えで手放す前の形の file の控えを捨てる (inode の番号は次に作った file に渡る)
-    #[cfg(feature = "crashsim")]
-    enchudb_oplog::crashsim::releasing(path, || std::fs::rename(&up, path))?;
-    #[cfg(not(feature = "crashsim"))]
-    std::fs::rename(&up, path)?;
-    #[cfg(test)]
-    upgrade_stop(2)?;
-    if let Some(d) = path.parent() {
-        crate::db_files::sync_dir_plain(d, "prev.upgrade_dir_sync")?;
+    enchudb_oplog::crashsim::file_synced(up);
+    Ok(())
+}
+
+/// [`write_upgraded`] が前の形の配列を読む塊の長さ。
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+const READ_CHUNK: usize = 256 * 1024;
+/// [`PageRun`] が束ねる長さ (続いた page をまとめて 1 回の write に)。
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+const PAGE_RUN: usize = 256 * 1024;
+
+/// [`write_upgraded`] の page の書き手: 番号の続いた page を [`PAGE_RUN`] まで束ねて 1 回で書く (記録の page は番号の順に来る。
+/// 目次の page は後から来るので、 そこで束を切る)。
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+struct PageRun<'a> {
+    file: &'a std::fs::File,
+    /// page 1 の位置
+    base: usize,
+    /// 束の最初の page の番号
+    first: u32,
+    buf: Vec<u8>,
+}
+
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+impl PageRun<'_> {
+    fn put(&mut self, n: u32, page: &[u8]) -> std::io::Result<()> {
+        if !self.buf.is_empty() && (n as usize != self.first as usize + self.buf.len() / PAGE || self.buf.len() >= PAGE_RUN) {
+            self.flush()?;
+        }
+        if self.buf.is_empty() {
+            self.first = n;
+        }
+        self.buf.extend_from_slice(page);
+        Ok(())
     }
-    Ok(true)
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        use std::os::unix::fs::FileExt;
+        if !self.buf.is_empty() {
+            self.file.write_all_at(&self.buf, (self.base + (self.first as usize - 1) * PAGE) as u64)?;
+            self.buf.clear();
+        }
+        Ok(())
+    }
 }
 
 /// `at` 以降で最初に中身のある位置 (`end` まで。 穴を飛ばす。 分からなければ `at`)。
@@ -1984,9 +2074,62 @@ mod tests {
         std::fs::write(&path, &legacy).unwrap();
         assert!(!upgrade_file(&path, 20, SLOTS, || panic!("上げない file で manifest を下げた")).unwrap());
         assert_eq!(std::fs::read(&path).unwrap(), legacy);
-        // manifest を下げられなければ置き換えない
+        // manifest を下げられなければ置き換えない (review [8]: 横の写しはその場で消す)
         assert!(upgrade_file(&path, 24, SLOTS, || Err(std::io::Error::other("下げられない"))).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), legacy, "manifest を下げられないのに置き換えた");
+        assert!(!path.with_extension("seg.up").exists(), "置き換えなかった横の写しが残った");
+        // 写しを書く途中の失敗も、 横の写しを消して返る
+        UPGRADE_STOP.with(|s| s.set(Some(0)));
+        let failed = upgrade_file(&path, 24, SLOTS, || panic!("写しを書けないのに manifest を下げた"));
+        UPGRADE_STOP.with(|s| s.set(None));
+        assert!(failed.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), legacy);
+        assert!(!path.with_extension("seg.up").exists(), "書けなかった横の写しが残った");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// review [6]: 上げる時の memory は記録と page の数によらない (前は読める件の全部と page の全部を memory に組んでから書いた)。
+    /// 2048 個の page (8 MiB) に 1 件ずつ記録のある `PRV4` を上げて、 数えた thread の heap の最大と 1 回の確保の最大を見る。
+    #[test]
+    #[cfg(unix)]
+    fn an_upgrade_does_not_hold_the_pages_in_memory() {
+        use std::os::unix::fs::FileExt;
+        const BLOCKS: u32 = 2048;
+        const SLOTS: u32 = BLOCKS * PAGE_SLOTS;
+        let dir = scratch("upgrade_memory");
+        let path = dir.join("prev.seg");
+        {
+            // 前の形の像: header と、 page ごとに 1 件 (場所の並びの位置。 書いた所だけの sparse file)
+            let f = std::fs::File::create(&path).unwrap();
+            let mut h = vec![0u8; PREV_HEADER];
+            h[..4].copy_from_slice(&MAGIC_PRV4);
+            h[H_BITS..H_BITS + 4].copy_from_slice(&24u32.to_le_bytes());
+            f.write_all_at(&h, 0).unwrap();
+            for b in 0..BLOCKS {
+                let slot = b * PAGE_SLOTS + b % PAGE_SLOTS;
+                let w = encode_slot(slot, 24, 1, &own(slot, 1, u64::from(b) + 1));
+                let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+                f.write_all_at(&bytes, legacy_off(slot) as u64).unwrap();
+            }
+            f.sync_all().unwrap();
+        }
+        crate::test_alloc::Counting::start();
+        let up = upgrade_file(&path, 24, SLOTS, || Ok(()));
+        let counts = crate::test_alloc::Counting::stop();
+        assert!(up.unwrap(), "上げない");
+        eprintln!("upgrade of {BLOCKS} pages: heap peak {} B, largest {} B", counts.peak, counts.largest);
+        assert!(counts.peak < 1 << 20, "上げる時の heap の最大 {} B が page の数に比例した", counts.peak);
+        assert!(counts.largest <= READ_CHUNK.max(PAGE_RUN), "1 回の確保 {} B", counts.largest);
+        let mut b = load(&path, SLOTS);
+        let q = PrevSlots::off();
+        assert_eq!(q.attach(region(&mut b), false, 24, SLOTS, no_flush), Some(false));
+        assert_eq!(q.pages(), BLOCKS + SLOTS.div_ceil(LEAF_SLOTS), "記録の page と目次の page");
+        for blk in [0, 1, 1023, 1024, BLOCKS - 1] {
+            let slot = blk * PAGE_SLOTS + blk % PAGE_SLOTS;
+            assert_eq!(q.read(slot), Some(own(slot, 1, u64::from(blk) + 1)), "場所 {slot} の記録");
+            assert_eq!(q.read(slot ^ 1), None);
+        }
+        drop(q);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
