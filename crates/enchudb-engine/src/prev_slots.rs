@@ -83,7 +83,8 @@
 //!   居れば) `prev.seg` をもう一度書き出してから tomb.seg を書き出す (#656 の 「中身 → 列」 と同じ並べ方)。 0 にした tomb.seg が
 //!   届いた像には記録も届いている。 生きている印より先なのはこの書き出しの前の使い回しだけで、 `prev.seg` の書き出しの後・entities /
 //!   gen.seg の書き出しの前の使い回しは、 生きている印だけが届いて記録が無い像がある (review946 [3]、 残す)
-//! - commit は書いた所まで伸ばす (先回りは 64 KiB まで。 #1075: 倍々の歩幅は page を詰めて足す file の後ろに穴を作る)
+//! - commit は書いた所まで伸ばす (先回りは 64 KiB まで。 #1075: 倍々の歩幅は page を詰めて足す file の後ろに穴を作る)。 page を
+//!   足す時の先回りは 0.38.x の予約 ([`old_reserve`]) で止める (0.38.x が予約より長い file を開けないので、 review [3])
 //! - 前の形 (`PRV4` / `PRV3`) は、 書ける open が `prev.seg` を開く前に横の file へ写して rename で置き換える ([`upgrade_file`])。
 //!   上げられなかった open と readonly の open は前の形のまま使う
 //! - Windows は `PRV4` のまま (0 から作る形も、 [`PAGED_FORM`]。 上げない)。 Windows の segment は予約の長さの file を全部 map
