@@ -4336,6 +4336,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// heads の塊を作れずに繋げなかった entry は stale を立て、 書き出しは heads の file を置かない (次に開く時に全部を繋ぎ直して
+    /// その entry が読める)。 塊の mmap を address space の上限で断らせる子 process で (レビュー A1 の後半)。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_link_that_cannot_make_a_heads_chunk_is_relinked_at_open() {
+        if std::env::var_os("HIST_LINKFAIL_CHILD").is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["history::tests::a_link_that_cannot_make_a_heads_chunk_is_relinked_at_open", "--exact", "--test-threads=1"])
+                .env("HIST_LINKFAIL_CHILD", "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "child: {}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"), "child did not run the test");
+            return;
+        }
+        fn vm_bytes() -> u64 {
+            let s = std::fs::read_to_string("/proc/self/status").unwrap();
+            let l = s.lines().find(|l| l.starts_with("VmSize:")).unwrap();
+            l.split_whitespace().nth(1).unwrap().parse::<u64>().unwrap() * 1024
+        }
+        let d = tmp("linkfail");
+        {
+            let c = HistCol::create(&d, 1, 10, 16).unwrap();
+            c.note_raw(1, 1, Some(1), 20, 0).unwrap();
+            c.catch_up();
+            // 塊 (3 MiB) を作れない上限 (今の大きさ + 1 MiB)。 上の上限は変えない (後で戻す)
+            let mut old = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut old) }, 0);
+            let lim = libc::rlimit { rlim_cur: vm_bytes() + (1 << 20), rlim_max: old.rlim_max };
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_AS, &lim) }, 0);
+            c.note_raw(5_000_000, 5_000_000, Some(7), 21, 0).unwrap();
+            c.catch_up();
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_AS, &old) }, 0);
+            assert!(c.heads_stale());
+            c.persist_heads().unwrap();
+        }
+        let c = HistCol::open(&d, 1, 16, false).unwrap();
+        c.finish_open(|e| e).unwrap();
+        assert!(!c.heads_stale());
+        assert_eq!(c.value_at(5_000_000, 5_000_000, 30).unwrap().value, Some(7));
+        assert_eq!(c.value_at(1, 1, 30).unwrap().value, Some(1));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// 書き手の列を作る: 場所 0 の identity 0 に時刻 100, 101, ... で値 1, 2, ... を `n` 回 (区間 16 件)。
     pub(super) fn filled(tag: &str, n: u64) -> (PathBuf, HistCol) {
         let d = tmp(tag);
