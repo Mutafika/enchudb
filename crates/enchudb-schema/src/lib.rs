@@ -2069,11 +2069,24 @@ fn check_history(cols: &[(String, ColumnType)], history: &[String]) -> Result<Ve
     Ok(out)
 }
 
-/// 表 `t` の、 検査済みの宣言 `history` の列に履歴を足す (足すだけ。 外すのは engine の `drop_history`)。
+/// 表 `t` の、 検査済みの宣言 `history` の列に履歴を足す (足すだけ。 外すのは engine の `drop_history`)。 途中の列で断られたら、
+/// この呼び出しで足した宣言を外してから Err (前は前の列の宣言が残った: レビュー B12)。
 fn add_history(eng: &Engine, t: &TableInner, history: &[String]) -> Result<(), SchemaError> {
+    let mut added: Vec<&str> = Vec::new();
     for c in &t.cols {
         if history.iter().any(|m| m.eq_ignore_ascii_case(&c.name)) {
-            eng.declare_history(&c.himo_name).map_err(SchemaError::BadValue)?;
+            match eng.declare_history(&c.himo_name) {
+                Ok(true) => added.push(&c.himo_name),
+                Ok(false) => {}
+                Err(e) => {
+                    for h in added {
+                        if let Err(d) = eng.drop_history(h) {
+                            eprintln!("warning: history on {h:?}: could not undo the declaration after a refused one: {d}");
+                        }
+                    }
+                    return Err(SchemaError::BadValue(e));
+                }
+            }
         }
     }
     Ok(())
@@ -7407,9 +7420,16 @@ pub struct RowVersion {
     pub uncertain: bool,
 }
 
-/// ms → 履歴の時刻 (その ms の終わり: その ms の中の変更を全部含む)。
+/// 履歴の時刻が表せる ms の上限 (時刻は wall << 20 | logical)。
+const HIST_MS_MAX: u64 = (1 << 44) - 1;
+
+/// ms → 履歴の時刻 (その ms の終わり: その ms の中の変更を全部含む)。 表せない先の ms は時刻の最大 (今の値) に飽和させる (前は
+/// wall << 20 があふれて小さい時刻になった: レビュー B11)。
 fn hist_time_of_ms(ms: u64) -> u64 {
-    enchudb_engine::history::pack(enchudb_oplog::Hlc { wall: ms.saturating_add(1), logical: 0, peer: 0 }).saturating_sub(1)
+    if ms >= HIST_MS_MAX {
+        return u64::MAX;
+    }
+    enchudb_engine::history::pack(enchudb_oplog::Hlc { wall: ms + 1, logical: 0, peer: 0 }).saturating_sub(1)
 }
 
 fn ms_of_hist_time(t: u64) -> u64 {
@@ -7470,8 +7490,10 @@ impl<'a> Table<'a> {
     /// 「今」 を控えて後で問う時はこれを使う (壁時計は同じ ms に書いた分だけ遅れうる)。
     pub fn history_now_ms(&self, col: &str) -> Result<u64, TemporalError> {
         let cd = hist_col(self.inner, col)?;
-        let t = self.db.eng.history_clock(&cd.himo_name).map_err(|e| hist_err(col, e))?;
-        Ok(ms_of_hist_time(t))
+        let t = self.db.eng.history_settle_now(&cd.himo_name).map_err(|e| hist_err(col, e))?;
+        // 確定の線 t までに終わった最後の ms (`as_of(ms)` は ms の終わりまでを含む: t が ms の途中なら、 その ms の t より後の書き込みが
+        // 後から入る。 レビュー B2)
+        Ok(ms_of_hist_time(t.saturating_add(1)).saturating_sub(1))
     }
 
     /// 列 `col` の履歴の始まり (ms): これより前の時点は [`TemporalError::BeforeHorizon`]。
@@ -7568,6 +7590,10 @@ impl<'a> SystemTimeRange<'a> {
         let cd = hist_col(self.table, col)?;
         let eng = self.db.engine();
         let h = eng.history(eid, &cd.himo_name).map_err(|e| hist_err(col, e))?;
+        // 端が逆 (BETWEEN は to < from、 FROM-TO は to <= from) の期間は空 (SQL:2011 の ASYMMETRIC。 レビュー B10)
+        if self.to_ms.is_some_and(|to| if self.to_inclusive { to < self.from_ms } else { to <= self.from_ms }) {
+            return Ok(Vec::new());
+        }
         let mut out = Vec::with_capacity(h.len());
         for (i, c) in h.iter().enumerate() {
             let start = ms_of_hist_time(c.time);

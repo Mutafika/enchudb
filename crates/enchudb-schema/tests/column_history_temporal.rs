@@ -137,3 +137,83 @@ fn delete_history_before() {
     drop(db);
     let _ = std::fs::remove_dir_all(&path);
 }
+
+/// README の例をそのまま回す: 挿した後の `history_now_ms` の時点は、 すぐ後 (同じ ms) の書き換えを含まない (前は確定の線の ms を
+/// そのまま返し、 `as_of` がその ms の終わりまでを含むので、 同じ ms の書き換えが見えた: レビュー B2)。
+#[test]
+fn readme_example_history_now_ms() {
+    for round in 0..30 {
+        let path = tmp(&format!("readme{round}"));
+        let mut db = Database::create(&path).unwrap();
+        db.table("ticket").number("id").tag("status").number("prio").primary_key("id").history("id").history("status").build().unwrap();
+        let t = db.get_table("ticket").unwrap();
+        let a = t.insert().set("id", 1).set("status", "open").set("prio", 3).commit().unwrap();
+        let before = t.history_now_ms("status").unwrap();
+        t.entity(a).set("status", "closed").commit().unwrap();
+        assert_eq!(t.for_system_time_as_of(before).get(a, "status").unwrap(), text("open"), "round {round}");
+        assert_eq!(t.for_system_time_as_of(before).where_eq("status", "open").unwrap(), vec![a], "round {round}");
+        drop(t);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+}
+
+/// `history_now_ms` 以下の時点の答えは、 その後すぐに書いても変わらない。
+#[test]
+fn answers_up_to_history_now_ms_do_not_change() {
+    let path = tmp("nowstable");
+    let mut db = Database::create(&path).unwrap();
+    db.table("c").number("id").number("n").primary_key("id").history("n").build().unwrap();
+    let t = db.get_table("c").unwrap();
+    let a = t.insert().set("id", 1).set("n", 0).commit().unwrap();
+    for k in 1..200i64 {
+        let now = t.history_now_ms("n").unwrap();
+        let seen = t.for_system_time_as_of(now).get(a, "n").unwrap();
+        t.entity(a).set("n", k).commit().unwrap();
+        assert_eq!(t.for_system_time_as_of(now).get(a, "n").unwrap(), seen, "k {k}: 時点 {now} の答えが後の書き込みで変わった");
+    }
+    // 壁時計が最後の書き込みの ms を過ぎれば、 その書き込みも入る
+    tick();
+    tick();
+    let now = t.history_now_ms("n").unwrap();
+    assert_eq!(t.for_system_time_as_of(now).get(a, "n").unwrap(), Some(Value::Number(199)));
+}
+
+/// 端が逆の期間 (BETWEEN の to < from、 FROM-TO の to <= from) は空 (SQL:2011 の ASYMMETRIC: レビュー B10)。 表せない先の ms は今の値
+/// (前は wall << 20 があふれて小さい時刻になり、 始まりより前として断った: レビュー B11)。
+#[test]
+fn reversed_ranges_and_far_future_times() {
+    let path = tmp("reversed");
+    let mut db = Database::create(&path).unwrap();
+    db.table("c").number("id").number("n").primary_key("id").history("n").build().unwrap();
+    let t = db.get_table("c").unwrap();
+    let a = t.insert().set("id", 1).set("n", 1).commit().unwrap();
+    // 変わらない行: 1 つの版が逆の端の両方にまたがる
+    let b = t.insert().set("id", 2).set("n", 9).commit().unwrap();
+    let t0 = tick();
+    t.entity(a).set("n", 2).commit().unwrap();
+    let t1 = tick();
+    assert_eq!(t.for_system_time_between(t0, t1).versions(b, "n").unwrap().len(), 1);
+    assert_eq!(t.for_system_time_between(t1, t0).versions(b, "n").unwrap(), Vec::<RowVersion>::new());
+    assert_eq!(t.for_system_time_from_to(t1, t0).versions(b, "n").unwrap(), Vec::<RowVersion>::new());
+    assert_eq!(t.for_system_time_from_to(t0, t0).versions(b, "n").unwrap(), Vec::<RowVersion>::new());
+    assert_eq!(t.for_system_time_between(t0, t1).versions(a, "n").unwrap().len(), 2);
+    assert_eq!(t.for_system_time_between(t1, t0).versions(a, "n").unwrap(), Vec::<RowVersion>::new());
+    assert_eq!(t.for_system_time_from_to(t1, t0).versions(a, "n").unwrap(), Vec::<RowVersion>::new());
+    assert_eq!(t.for_system_time_from_to(t1, t1).versions(a, "n").unwrap(), Vec::<RowVersion>::new());
+    assert_eq!(t.for_system_time_between(t1, t1).versions(a, "n").unwrap().len(), 1, "BETWEEN の両端が同じ時点は 1 点");
+    for ms in [u64::MAX, 1 << 44, (1 << 44) - 1, 1 << 50] {
+        assert_eq!(t.for_system_time_as_of(ms).get(a, "n").unwrap(), Some(Value::Number(2)), "ms {ms}");
+    }
+}
+
+/// `.history()` の途中の列で断られたら、 前の列の宣言も残さない (レビュー B12)。
+#[test]
+fn a_refused_history_column_undoes_the_earlier_ones() {
+    let path = tmp("partial");
+    let mut db = Database::create(&path).unwrap();
+    db.engine().enable_vocab_reclaim().unwrap();
+    let r = db.table("ticket").number("id").tag("status").primary_key("id").history("id").history("status").build();
+    assert!(r.is_err(), "語を回収する DB の Tag 列に履歴を付けた");
+    assert_eq!(db.engine().history_declarations(), Vec::<String>::new(), "断った build の前の列の宣言が残った");
+}

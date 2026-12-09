@@ -745,6 +745,26 @@ impl Engine {
         Ok(self.hist_col(himo)?.settled())
     }
 
+    /// 列 `himo` の今の確定の線を、 書きかけが無ければ壁時計の今の ms の終わりより後まで進めて返す: 列の時計と WAL の時計を次の ms の
+    /// 始まりまで進めてから ([`Self::history_clock`] と同じに) 書きかけを数える。 後の書き込みの時刻は次の ms 以後なので、 返した時刻の
+    /// ms までの時点の読みは後から変わらない (時計を進めずに確定の線だけを返すと、 同じ ms の後の書き込みがその ms の読みに入った:
+    /// レビュー B2)。 readonly は進めない。
+    pub fn history_settle_now(&self, himo: &str) -> Result<u64, HistError> {
+        let h = self.hist_col(himo)?;
+        if !self.is_readonly() {
+            let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+            let next = Hlc { wall: ms.saturating_add(1), logical: 0, peer: 0 };
+            let t = history::pack(next);
+            if t > h.clock() {
+                h.advance_clock(t);
+                if let Some(w) = self.oplog.as_ref() {
+                    w.observe_hlc(next);
+                }
+            }
+        }
+        Ok(h.settled())
+    }
+
     /// 列 `himo` の履歴の大きさ: (entry の数 (外した物を除く), 「遅くとも」 の entry の数, entry の segment の byte, heads の byte)。
     pub fn history_stats(&self, himo: &str) -> Result<(u64, u64, u64, u64), HistError> {
         let h = self.hist_col(himo)?;

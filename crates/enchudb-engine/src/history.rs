@@ -1520,6 +1520,11 @@ impl HistCol {
     }
 
 
+    /// 列の時計を `t` まで進める (後に足す entry の時刻は `t` より後)。
+    pub fn advance_clock(&self, t: u64) {
+        self.clock.fetch_max(t, Ordering::AcqRel);
+    }
+
     /// 時刻の分からない entry に付ける今 (見た最大 + 1)。
     pub fn tick(&self) -> u64 {
         // 末尾 (まだ繋いでいない entry) の時刻も時計に入れてから (書き手は `top` を上げない)
