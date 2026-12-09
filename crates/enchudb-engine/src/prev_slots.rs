@@ -1889,6 +1889,7 @@ mod tests {
         assert_eq!(other.read(3), None);
     }
 
+    #[cfg(unix)]
     fn scratch(name: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("enchu_prevslots_{}_{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -1897,6 +1898,7 @@ mod tests {
     }
 
     /// file `path` を `slots` 場所の予約の大きさの buffer に読む (残りは 0)。
+    #[cfg(unix)]
     fn load(path: &std::path::Path, slots: u32) -> Vec<u64> {
         let bytes = std::fs::read(path).unwrap();
         let mut buf = vec![0u64; segment_len(slots).div_ceil(8)];
@@ -1904,6 +1906,7 @@ mod tests {
         buf
     }
 
+    #[cfg(unix)]
     fn bytes_of(buf: &[u64], len: usize) -> Vec<u8> {
         buf.iter().flat_map(|w| w.to_le_bytes()).take(len).collect()
     }
@@ -1912,6 +1915,7 @@ mod tests {
     /// 配列は記録のある場所の page だけになる (遠い場所の記録で file が伸びない)。 写しの途中 (rename の前 / 後) で止まっても、 file は
     /// 前の形か上げた形のどちらかで、 次の open がやり直す / そのまま使う。 場所の bit の違う file と `PRV5` は触らない。
     #[test]
+    #[cfg(unix)]
     fn a_previous_form_file_is_upgraded_by_a_copy_and_a_rename() {
         const SLOTS: u32 = 1_000_000;
         let dir = scratch("upgrade");
@@ -2014,6 +2018,7 @@ mod tests {
     /// review [3]: `PRV5` の file は、 page の数が 0.38.x の予約に収まる間は 0.38.x の予約で開ける長さに留まる (page を足す時の
     /// 先回りの commit は 0.38.x の予約を越えない)。 越えるのは page がそれ以上要る時 (予約のほぼ全部の場所に page を足した時) だけ。
     #[test]
+    #[cfg(unix)]
     fn a_prv5_file_stays_openable_with_the_reservation_of_0_38() {
         const SLOTS: u32 = 10_000;
         let dir = scratch("old_reserve");
@@ -2111,6 +2116,7 @@ mod tests {
     /// #1075: 書き出しは印のある page だけ (遠い場所の記録の間の page を msync の範囲に入れない)。 0 の位置に page を足す書き込みは
     /// その場では書き出さない (system call なし)。
     #[test]
+    #[cfg(unix)]
     fn only_the_written_pages_are_written_out() {
         const SLOTS: u32 = 1_000_000;
         let dir = scratch("marks");
@@ -2204,6 +2210,7 @@ mod tests {
     /// 0 に戻してその場で書き出してから足す (指す語と page の数が先に disk へ届いても、 前の中身を記録と読まない)。 書き出せなければ
     /// 足さない。 0 の位置 (穴) は書き出さない。
     #[test]
+    #[cfg(unix)]
     fn a_stale_page_is_zeroed_on_disk_before_it_is_dealt_again() {
         const SLOTS: u32 = 1024;
         let dir = scratch("stale");

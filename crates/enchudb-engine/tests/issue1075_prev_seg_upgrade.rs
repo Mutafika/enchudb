@@ -6,6 +6,9 @@
 //!
 //! 前の形の像は、 今の binary で作った落ちた像 (kill = page cache は残る) の `prev.seg` を、 前の形の並びに byte で組み直して作る
 //! (header の 0..24 は同じ、 magic を `PRV4` に、 配列の件 (32 B) を場所の並びの位置 `4 KiB + 2 MiB + 32 × 場所` に)。
+//!
+//! unix だけ (Windows は `PRV4` のまま使い、 上げない)。
+#![cfg(unix)]
 
 use enchudb_engine::engine::Engine;
 use enchudb_engine::ValueType;

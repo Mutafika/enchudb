@@ -2337,7 +2337,12 @@ mod tests {
     /// 小さい machine を、 子 process の address space の上限 (今の大きさ + 512 MiB) で作る (印の表の確保は heap を通らない mmap
     /// だったので、 heap を数えるだけでは前の形を落とせない)。 その中で 2 億の列に印を宣言して 1 万行を書き、 組んで、 書き換える。
     /// 印が効いていて、 数えた thread の確保の最大 1 回と生きている量の最大が小さい。
+    ///
+    /// Linux だけ (review [4]): 今の大きさを `/proc/self/status` の VmSize で読み、 `RLIMIT_AS` で絞る。 macOS は `/proc` が無く、
+    /// `RLIMIT_AS` は `RLIMIT_RSS` と同じ番号で address space の上限として効かない (XNU) ので、 前の形 (heap を通らない匿名 mmap)
+    /// を落とす測りを置けない。 Windows の libc には `setrlimit` が無い。
     #[test]
+    #[cfg(target_os = "linux")]
     fn a_marked_column_of_a_large_reservation_is_built_in_a_small_address_space() {
         const CHILD: &str = "ENCHUDB_TEST_1080_CHILD";
         const NAME: &str = "himo_store::tests::a_marked_column_of_a_large_reservation_is_built_in_a_small_address_space";

@@ -7,6 +7,11 @@
 //!
 //! 形は issue の測りと同じ: 前に表 9 個 (各 100 万) を置き、 後ろの表 t9 を埋めてから、 1 行 / 100 行 / 1 万行を散らして消して足す
 //! (t9 の枠は 2 万に縮めた。 場所は 900 万の後ろで同じ)。 見るのは file の見かけの長さと実ディスク (`st_blocks`) の上限。
+//!
+//! unix だけ (Windows は `prev.seg` を `PRV4` のまま使い、 見かけは予約の長さ)。 実ディスクの上限は Linux だけで見る (review [5]):
+//! APFS は書いた所に挟まれた 16 MiB 未満の穴を実体化する (#400) ので、 log の 2 区画の書いていない所 (各 1 MiB 弱) も実ディスクに
+//! なる見込み (確かめていない)。
+#![cfg(unix)]
 
 use enchudb_engine::{Engine, ValueType};
 use std::os::unix::fs::MetadataExt;
@@ -107,7 +112,9 @@ fn prev_seg_grows_with_the_pages_of_the_reused_slots() {
         let disk_max = 128 * 1024 + u64::from(n) * 48 + dir + pages * PAGE;
         eprintln!("n {n}: pages {pages}, prev.seg {len} B apparent / {disk} B on disk (max {apparent_max} / {disk_max})");
         assert!(len <= apparent_max, "n {n}: prev.seg の見かけ {len} B が使い回した page の分 ({apparent_max} B) を越えた");
-        assert!(disk <= disk_max, "n {n}: prev.seg の実ディスク {disk} B が使い回した page の分 ({disk_max} B) を越えた");
+        if cfg!(target_os = "linux") {
+            assert!(disk <= disk_max, "n {n}: prev.seg の実ディスク {disk} B が使い回した page の分 ({disk_max} B) を越えた");
+        }
         // 開き直しても記録が引ける
         let last = *slots.last().unwrap();
         let rec = eng.prev_resident_of_slot(last);

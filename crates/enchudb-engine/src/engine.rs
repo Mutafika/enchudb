@@ -44869,6 +44869,7 @@ mod tests {
     /// 下限) が前の長さを覚えたまま落ちると、 次の open は 「途中で切れた segment」 で DB を開かない。 上げる前に manifest から
     /// `prev.seg` の長さを外す: 上げた直後 (manifest を書き直す前) に止めた像も開ける。
     #[test]
+    #[cfg(unix)]
     fn an_open_stopped_right_after_the_prev_seg_upgrade_opens_again() {
         let dir = std::env::temp_dir().join(format!("enchu_issue1075_manifest_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
