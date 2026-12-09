@@ -27279,8 +27279,11 @@ impl Engine {
             let prev = &self.generations().prev;
             let ok = prev.write(slot, &r);
             if !ok && prev.active() {
-                // review946 [12]: 書けない (commit を伸ばせない = 空き不足) 使い回しは記録なしで進む (落ちた時は前の形 = #914 の窓)
-                self.record_fault(FaultKind::DiskSpace, "prev.seg: the former resident of a reused slot was not recorded");
+                // review946 [12]: 書けない (commit を伸ばせない = 空き不足) 使い回しは記録なしで進む (落ちた時は前の形 = #914 の窓)。
+                // 2 回目の review [4] (#1075): page を足さない open (`prev.seg` の書き出しが失敗した) で log の区画が一杯の時も書けない。
+                // 原因は空き不足でないので文を分ける (`PrevSlots::unrecorded_reason`)。 種類は書き出しの失敗と同じ `DiskSpace`
+                // (`sync_for_checkpoint` の msync の失敗と同じ)
+                self.record_fault(FaultKind::DiskSpace, prev.unrecorded_reason());
             }
             ok
         });

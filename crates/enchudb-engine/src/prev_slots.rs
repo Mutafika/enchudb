@@ -399,6 +399,12 @@ fn upgrade_stop(at: u8) -> std::io::Result<()> {
 /// 失敗して返る時は、 その場で消す、 review [8])。 写すのは header の周期 (書き出した周期・一杯だった周期)、 log の 2 区画 (そのまま)、
 /// 配列の読める件 (場所の page に、 場所の順に詰める。 目次の page は要る所で足す)。
 /// 配列の読めない件 (書きかけ / check の合わない件) は写さない (前の形でも記録なしと読んだ)。
+///
+/// Err は rename の前か rename の失敗 = `prev.seg` は前の形のまま。 rename の後の directory の fsync の失敗は警告して Ok(true)
+/// (file はもう上げた形、 2 回目の review [3])。
+///
+/// 上げる前から開いている readonly の process は、 rename で外れた前の形の file (古い inode) を開いたまま読み続け、 上げた後に書いた
+/// 記録は見えない (開き直すと見える。 2 回目の review [6])。
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn upgrade_file(
     path: &std::path::Path,
@@ -473,8 +479,19 @@ fn upgrade_file_unix(
     }
     #[cfg(test)]
     upgrade_stop(2)?;
+    // 2 回目の review [3]: rename の後は file がもう `PRV5` なので、 dir の fsync の失敗は 「上げられなかった (前の形のまま)」 では
+    // ない。 上げた (Ok(true)) と返し、 ここで事実を警告する。 rename は後の dir の fsync (書き出しの周期の `prev.dir_sync`) で disk
+    // に届く。 その前の電源断では前の形の file が戻りうる (次の書ける open が上げ直す。 この open の記録は戻らない)
     if let Some(d) = path.parent() {
-        crate::db_files::sync_dir_plain(d, "prev.upgrade_dir_sync")?;
+        let synced = crate::db_files::sync_dir_plain(d, "prev.upgrade_dir_sync");
+        #[cfg(test)]
+        let synced = synced.and_then(|()| upgrade_stop(3));
+        if let Err(e) = synced {
+            eprintln!(
+                "warning: prev.seg was upgraded to PRV5, but the directory could not be synced ({e}); until a later directory \
+                 sync, a power loss can bring back the previous form (upgraded again on the next open)"
+            );
+        }
     }
     Ok(true)
 }
@@ -984,6 +1001,18 @@ impl PrevSlots {
         self.slots.store(slots, Ordering::Relaxed);
         self.legacy.store(legacy, Ordering::Relaxed);
         self.load_state();
+    }
+
+    /// 書けなかった記録 ([`Self::write`] が false) の理由 (engine の fault の文)。 2 回目の review [4]: page を足さない open (開く時の
+    /// 目次の後始末か、 前の中身を 0 に戻した page を書き出せなかった) では、 新しい場所の記録は log にだけ書き、 log の区画が一杯なら
+    /// 書けない。 空き不足 (commit を伸ばせない) とは原因が違うので分けて言う。
+    pub(crate) fn unrecorded_reason(&self) -> &'static str {
+        if self.no_new_pages.load(Ordering::Relaxed) {
+            "prev.seg: the former resident of a reused slot was not recorded (the log section is full, and no page is added in \
+             this open because a write-out of prev.seg failed)"
+        } else {
+            "prev.seg: the former resident of a reused slot was not recorded"
+        }
     }
 
     /// 前の形 `PRV4` のまま使っているか (観測・試験用)。
@@ -2068,6 +2097,15 @@ mod tests {
         UPGRADE_STOP.with(|s| s.set(None));
         assert!(!upgrade_file(&path, 24, SLOTS, || Ok(())).unwrap());
         check(&path);
+        // 2 回目の review [3]: rename の後の dir の fsync が失敗しても、 file はもう上げた形。 「上げられなかった (前の形のまま)」 と
+        // 返さない (呼び手はそれを前の形のままと警告する)
+        std::fs::write(&path, &legacy).unwrap();
+        UPGRADE_STOP.with(|s| s.set(Some(3)));
+        let up = upgrade_file(&path, 24, SLOTS, || Ok(()));
+        UPGRADE_STOP.with(|s| s.set(None));
+        assert!(up.expect("rename の後の dir の fsync の失敗を、 上げられなかったと返した"), "上げたと返さない");
+        assert!(!upgrade_file(&path, 24, SLOTS, || Ok(())).unwrap(), "前提: 上げた形");
+        check(&path);
         // `PRV3` も上げる
         let mut b3 = buf.clone();
         {
@@ -2420,6 +2458,17 @@ mod tests {
         assert_eq!(q.pages(), 1, "目次の後始末を書き出せないのに page を足した");
         assert_eq!(q.read(y), None);
         assert_eq!(q.unpersisted(), vec![(x, own(x, 1, 5)), (y, own(y, 2, 7))]);
+        // 2 回目の review [4]: その open で log の区画が一杯になると、 記録はどこにも書けない。 理由は空き不足と分けて言う
+        let mut n = 0u64;
+        while q.write(y, &own(y, 3, n)) {
+            n += 1;
+            assert!(n <= u64::from(LOG_ENTRIES), "log の区画が一杯にならない");
+        }
+        assert!(q.unrecorded_reason().contains("no page is added"), "空き不足と同じ文: {}", q.unrecorded_reason());
+        let fine = PrevSlots::off();
+        let mut b = vec![0u64; segment_len(SLOTS).div_ceil(8)];
+        fine.prepare(region(&mut b), 24, SLOTS, no_flush).unwrap();
+        assert!(!fine.unrecorded_reason().contains("no page is added"), "page を足せる open で page の理由を言った");
     }
 
     /// review [2]: 足す位置に前の open の page の中身が残る像 (page の中身は届き、 page の数と指す語は届かなかった) で page を足す時は、
