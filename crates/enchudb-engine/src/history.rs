@@ -2009,6 +2009,10 @@ impl HistCol {
                     if b.value == v && extra & flag::BASE == 0 {
                         return None; // 土台と同じ値 = 変更ではない
                     }
+                    if hc.is_some_and(|(_, h)| h.eid != eid) {
+                        // 前の住人 (鎖の頭は今の住人): 頭にはできない。 足した後にその場所を繋ぎ直す (レビュー 2 回目 C8)
+                        disordered = true;
+                    }
                     (NONE, (b.fd & DEPTH_MASK) + 1, NONE, 0)
                 }
                 None => {
@@ -2025,7 +2029,10 @@ impl HistCol {
             jump,
             flags: flags | flag::VALID | extra,
             disordered,
-            to_head: latest.is_none() || latest.is_some_and(|(li, _)| head == li + 1),
+            to_head: match latest {
+                None => !disordered,
+                Some((li, _)) => head == li + 1,
+            },
             old: latest.map(|(_, e)| e.value).or_else(|| self.base_of(eid).map(|b| b.value)).unwrap_or(ABSENT),
         })
     }
@@ -3280,7 +3287,12 @@ impl HistCol {
     fn relink_upto(&self, slot_of: impl Fn(u32) -> u32, upto: Option<u64>) -> io::Result<usize> {
         // 裏の係と並ばない (どちらも鎖を書き換える)
         let _one = self.apply_lock.lock().unwrap_or_else(|p| p.into_inner());
-        self.relink_locked(slot_of, upto)
+        let r = self.relink_locked(slot_of, upto);
+        if let Err(e) = &r {
+            // heads は空にした後の途中: 読みは答えず、 書き出しは heads の file を置かない (レビュー 2 回目 C4)
+            self.link_failed(e);
+        }
+        r
     }
 
     /// [`Self::relink_upto`] の本体 (呼び手が `apply_lock` を握っている)。
@@ -3394,9 +3406,11 @@ impl HistCol {
 
     /// [`Self::link_slot`]。 `out` があれば entry に書かずに `out[位置]` = (flags | 深さ, prev, jump) に出す (呼び手が位置の順に書く)。
     fn link_slot_into(&self, slot: u32, items: &mut [(u32, u64, u64)], mut out: Option<&mut Linked>) -> io::Result<usize> {
+        // 住人の順 = 最初の変更の時刻。 前の entry を捨てた identity は土台の時刻から (捨てた後に足した前の住人の entry が、 今の住人
+        // より後に並んで鎖の頭を取らない: レビュー 2 回目 C8)
         let mut first_time: HashMap<u32, u64> = HashMap::new();
         for &(eid, t, _) in items.iter() {
-            let f = first_time.entry(eid).or_insert(t);
+            let f = first_time.entry(eid).or_insert_with(|| self.base_of(eid).map_or(t, |b| b.time.min(t)));
             *f = (*f).min(t);
         }
         items.sort_unstable_by_key(|&(eid, t, idx)| (first_time[&eid], eid, t, idx));
@@ -4410,6 +4424,59 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// 開く時の全部の繋ぎ直しが途中で失敗したら stale を立てる (heads は空にした後の途中。 前は stale にならず、 きれいに閉じると
+    /// その heads を置いた: レビュー 2 回目 C4)。 塊の mmap を address space の上限で断らせる子 process で。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_relink_at_open_is_stale() {
+        if std::env::var_os("HIST_RELINKFAIL_CHILD").is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["history::tests::a_failed_relink_at_open_is_stale", "--exact", "--test-threads=1"])
+                .env("HIST_RELINKFAIL_CHILD", "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "child: {}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"), "child did not run the test");
+            return;
+        }
+        fn vm_bytes() -> u64 {
+            let s = std::fs::read_to_string("/proc/self/status").unwrap();
+            let l = s.lines().find(|l| l.starts_with("VmSize:")).unwrap();
+            l.split_whitespace().nth(1).unwrap().parse::<u64>().unwrap() * 1024
+        }
+        let d = tmp("relinkfail");
+        {
+            let c = HistCol::create(&d, 1, 10, 16).unwrap();
+            c.note_raw(1, 1, Some(1), 20, 0).unwrap();
+            c.note_raw(5_000_000, 5_000_000, Some(7), 21, 0).unwrap();
+            c.catch_up();
+            c.write_out(false).unwrap();
+            // 書き出しの後の entry (heads の差分の log に無い = 開いた時に塊の無い場所)
+            c.note_raw(9_000_000, 9_000_000, Some(9), 22, 0).unwrap();
+            c.catch_up();
+            c.flush_sections(true).unwrap();
+            // 落ちた: heads の file を置かない
+        }
+        {
+            let c = HistCol::open(&d, 1, 16, false).unwrap();
+            let mut old = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut old) }, 0);
+            let lim = libc::rlimit { rlim_cur: vm_bytes() + (1 << 20), rlim_max: old.rlim_max };
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_AS, &lim) }, 0);
+            let r = c.relink(|e| e);
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_AS, &old) }, 0);
+            assert!(r.is_err(), "前提: 繋ぎ直しが塊を作れずに失敗した");
+            assert!(c.heads_stale());
+            c.persist_heads().unwrap();
+        }
+        let c = HistCol::open(&d, 1, 16, false).unwrap();
+        c.finish_open(|e| e).unwrap();
+        assert_eq!(c.value_at(9_000_000, 9_000_000, 30).unwrap().value, Some(9));
+        assert_eq!(c.value_at(5_000_000, 5_000_000, 30).unwrap().value, Some(7));
+        assert_eq!(c.value_at(1, 1, 30).unwrap().value, Some(1));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// 書き手の列を作る: 場所 0 の identity 0 に時刻 100, 101, ... で値 1, 2, ... を `n` 回 (区間 16 件)。
     pub(super) fn filled(tag: &str, n: u64) -> (PathBuf, HistCol) {
         let d = tmp(tag);
@@ -4638,6 +4705,33 @@ mod tests {
         c.catch_up();
         c.drop_before(150, || {}).unwrap().expect("dropped");
         assert_eq!(c.latest_value(0, 0), Some((Some(16), 115)));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 前の住人 (entry を全部捨てて土台だけ) への書き込みが、 今の住人の鎖の頭を取らない (前は土台の道で無条件に heads の頭にした:
+    /// レビュー 2 回目 C8)。
+    #[test]
+    fn a_write_to_a_former_resident_with_only_a_base_keeps_the_head() {
+        let (d, c) = filled("c8", 16);
+        c.note_raw(1, 1, Some(5), 200, 0).unwrap(); // 区間 1 に別の行 (区間 0 だけを捨てる)
+        c.catch_up();
+        c.drop_before(150, || {}).unwrap().expect("dropped");
+        // 場所 0 の今の住人 (identity 2)
+        c.note_raw(0, 2, Some(50), 210, 0).unwrap();
+        c.catch_up();
+        // 前の住人 (identity 0、 土台だけ) への書き込み
+        c.note_raw(0, 0, Some(17), 220, 0).unwrap();
+        c.catch_up();
+        assert_eq!(c.latest_value(0, 2), Some((Some(50), 210)), "今の住人の最新");
+        assert_eq!(c.latest_value(0, 0), Some((Some(17), 220)), "前の住人の最新");
+        assert_eq!(c.value_at(0, 2, 300).unwrap().value, Some(50));
+        assert_eq!(c.value_at(0, 0, 300).unwrap().value, Some(17));
+        assert_eq!(c.value_at(0, 0, 215).unwrap().value, Some(16));
+        // 今の住人への次の書き込みは鎖の頭から続く
+        c.note_raw(0, 2, Some(51), 230, 0).unwrap();
+        c.catch_up();
+        assert_eq!(c.history(0, 2).iter().map(|x| x.value.unwrap()).collect::<Vec<_>>(), vec![50, 51]);
+        assert_eq!(c.head_copy(0).map(|(_, e)| e.eid), Some(2), "heads の頭は今の住人");
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -694,5 +694,23 @@
   "file": "crates/enchudb-engine/src/history.rs",
   "find": "            #[cfg(test)]\n            if let Some(f) = self.test_rewrite_mid.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {\n                f(self);\n            }\n            AtomicU64::from_ptr(p as *mut u64).store(fd_of(e.flags, e.depth), Ordering::Release);\n            m.mark_dirty(off, ENTRY);",
   "replace": "            m.mark_dirty(off, ENTRY);\n            #[cfg(test)]\n            if let Some(f) = self.test_rewrite_mid.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {\n                f(self);\n            }\n            AtomicU64::from_ptr(p as *mut u64).store(fd_of(e.flags, e.depth), Ordering::Release);"
+ },
+ {
+  "name": "C4 開く時の繋ぎ直しの失敗で stale を立てない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        if let Err(e) = &r {\n            // heads は空にした後の途中: 読みは答えず、 書き出しは heads の file を置かない (レビュー 2 回目 C4)\n            self.link_failed(e);\n        }",
+  "replace": ""
+ },
+ {
+  "name": "C8 土台だけの前の住人への書き込みを鎖の頭にする",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "                    if hc.is_some_and(|(_, h)| h.eid != eid) {\n                        // 前の住人 (鎖の頭は今の住人): 頭にはできない。 足した後にその場所を繋ぎ直す (レビュー 2 回目 C8)\n                        disordered = true;\n                    }",
+  "replace": ""
+ },
+ {
+  "name": "C8 住人の順に土台の時刻を入れない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": ".or_insert_with(|| self.base_of(eid).map_or(t, |b| b.time.min(t)));",
+  "replace": ".or_insert(t);"
  }
 ]
