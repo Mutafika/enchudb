@@ -58,6 +58,89 @@ pub const MIN_SECTION_SHIFT: u32 = 4;
 /// 区間の表の大きさ。 表は区間の番号 mod これで引く (捨てた区間の場所を後の区間が使う): 残した区間 (境から末尾まで) がこの数を
 /// 越える書き込みは断る
 const MAX_SECTIONS: u64 = 1 << 20;
+
+/// 区間 `k` の表の位置 (表の大きさは 2 の冪)。
+#[inline]
+fn sec_index(k: u64) -> usize {
+    (k & (MAX_SECTIONS - 1)) as usize
+}
+
+/// 0 で埋めた表 (calloc: 触るまで memory を取らない)。
+fn zeroed_table(n: usize) -> Box<[std::sync::atomic::AtomicUsize]> {
+    let v = vec![0usize; n].into_boxed_slice();
+    // SAFETY: AtomicUsize は usize と同じ大きさ・並び
+    unsafe { Box::from_raw(Box::into_raw(v) as *mut [std::sync::atomic::AtomicUsize]) }
+}
+
+/// 壁時計の ms (書き込みの道: `SystemTime` の差と `Duration` を通らず、 clock を 1 回読むだけ)。
+#[inline]
+pub(crate) fn wall_ms() -> u64 {
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: `ts` は書ける領域
+        if unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut ts) } == 0 && ts.tv_sec >= 0 {
+            return ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000;
+        }
+        0
+    }
+    #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
+    {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    }
+}
+
+/// heads を変えた場所の集まり (書き出しで場所の順に取り出す)。 場所 2^16 ごとの bit の塊: 書き込みのたびに 1 bit を立て、 書き出しは
+/// 並べ替えずに順に読む (前は書き込みのたびに Vec に積み、 書き出しで並べ替えて重なりを除いた)。
+#[derive(Default)]
+struct DirtySlots {
+    chunks: Vec<Option<Box<[u64]>>>,
+    n: usize,
+}
+
+const DIRTY_CHUNK_SHIFT: u32 = 16;
+
+impl DirtySlots {
+    #[inline]
+    fn insert(&mut self, slot: u32) {
+        let c = (slot >> DIRTY_CHUNK_SHIFT) as usize;
+        if c >= self.chunks.len() {
+            self.chunks.resize_with(c + 1, || None);
+        }
+        let w = self.chunks[c].get_or_insert_with(|| vec![0u64; 1 << (DIRTY_CHUNK_SHIFT - 6)].into_boxed_slice());
+        let i = (slot & ((1 << DIRTY_CHUNK_SHIFT) - 1)) as usize;
+        let b = 1u64 << (i & 63);
+        if w[i >> 6] & b == 0 {
+            w[i >> 6] |= b;
+            self.n += 1;
+        }
+    }
+
+    /// 場所の順に取り出して空にする (塊は次に使う)。
+    fn take(&mut self) -> Vec<u32> {
+        let mut out = Vec::with_capacity(self.n);
+        for (c, w) in self.chunks.iter_mut().enumerate() {
+            let Some(w) = w else { continue };
+            if out.len() == self.n {
+                break;
+            }
+            for (j, x) in w.iter_mut().enumerate() {
+                let mut v = std::mem::take(x);
+                while v != 0 {
+                    let b = v.trailing_zeros();
+                    out.push(((c as u32) << DIRTY_CHUNK_SHIFT) | ((j as u32) << 6) | b);
+                    v &= v - 1;
+                }
+            }
+        }
+        self.n = 0;
+        out
+    }
+
+    fn clear(&mut self) {
+        let _ = self.take();
+    }
+}
 /// 位置の上限 (糸 = 位置 + 1、 差分の並びは位置 << 1 を持つ)。 越える書き込みは断る (2^56 件 = 4 EB: 届かない)
 const MAX_POS: u64 = 1 << 56;
 /// 土台の file の magic と 1 件の大きさ
@@ -655,6 +738,8 @@ pub struct HistCol {
     /// 区間 k の entry の file の map (`Box<Sec>` の pointer、 0 = 無い / 捨てた) を k mod 表の大きさに置く。 位置 i は区間
     /// i >> shift の (i & mask) 番目
     secs: Box<[std::sync::atomic::AtomicUsize]>,
+    /// 表に置いた区間の番号の最大 (区間の表をなめる所は境の区間からここまで: 表は 2^20 件 = 8 MiB)
+    sec_hi: AtomicU64,
     /// 区間の大きさ (entry 2^shift 件)
     shift: u32,
     /// 区間の file を作るのは 1 本ずつ
@@ -736,7 +821,9 @@ pub struct HistCol {
     /// 古い区間を捨てた列 (WAL の再生が始まり以前の record を足さない)
     trimmed: AtomicBool,
     /// heads を変えた場所 (前の印から。 繋ぐ lock の下で足す)。 書き出しで差分の log に書き足す
-    head_dirty: Mutex<Vec<u32>>,
+    head_dirty: Mutex<DirtySlots>,
+    /// 前の印の後に 「繋ぎ直した」 を差分の log に置いた (繋ぐ lock の下で読み書き。 印を取る時に倒す): 置くのは印の間に 1 回
+    relink_noted: AtomicBool,
     /// 値の行集合の log に書き足す待ち (繋ぐ lock の下で足す)
     deck_pending: Mutex<Vec<DeckOp>>,
     /// 書き出した印: heads の差分の log がこの位置まで (この位置より前の entry は繋いで書き出した)
@@ -760,8 +847,8 @@ pub struct HistCol {
 
 impl Drop for HistCol {
     fn drop(&mut self) {
-        for c in self.secs.iter() {
-            let p = c.swap(0, Ordering::AcqRel);
+        for k in self.sec_range() {
+            let p = self.secs[sec_index(k)].swap(0, Ordering::AcqRel);
             if p != 0 {
                 drop(unsafe { Box::from_raw(p as *mut Sec) });
             }
@@ -1348,7 +1435,7 @@ impl HistCol {
             }
             let m = SegmentMap::open(&p, c.sec_bytes(), readonly)?;
             end = end.max((k << shift) + (m.committed() / ENTRY) as u64);
-            c.secs[(k % nsec) as usize].store(Box::into_raw(Box::new(Sec { k, m })) as usize, Ordering::Release);
+            c.put_sec(k, m);
         }
         let len = len.min(end).max(boundary_sec << shift);
         c.len.store(len, Ordering::Relaxed);
@@ -1395,7 +1482,8 @@ impl HistCol {
         HistCol {
             hid,
             meta,
-            secs: (0..nsec).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(),
+            secs: zeroed_table(nsec),
+            sec_hi: AtomicU64::new(0),
             shift,
             sec_lock: Mutex::new(()),
             trim: AtomicPtr::new(std::ptr::null_mut()),
@@ -1444,7 +1532,8 @@ impl HistCol {
             settled: Pad(AtomicU64::new(horizon)),
             top: Pad(AtomicU64::new(horizon)),
             trimmed: AtomicBool::new(false),
-            head_dirty: Mutex::new(Vec::new()),
+            head_dirty: Mutex::new(DirtySlots::default()),
+            relink_noted: AtomicBool::new(false),
             deck_pending: Mutex::new(Vec::new()),
             mark: AtomicU64::new(0),
             deck_mark: Mutex::new(None),
@@ -1470,10 +1559,23 @@ impl HistCol {
     /// 区間 `k` の map (無い / 捨てたなら None)。
     #[inline]
     fn sec(&self, k: u64) -> Option<&SegmentMap> {
-        let p = self.secs[(k % self.secs.len() as u64) as usize].load(Ordering::Acquire);
+        let p = self.secs[sec_index(k)].load(Ordering::Acquire);
         // SAFETY: 捨てる側は読み手 (掴んだ者) と繋ぐ lock の持ち主が居なくなってから落とす
         let s = (p != 0).then(|| unsafe { &*(p as *const Sec) })?;
         (s.k == k).then_some(&s.m)
+    }
+
+    /// 区間 `k` の map を表に置く (作った時 / 開く時)。
+    fn put_sec(&self, k: u64, m: SegmentMap) {
+        self.secs[sec_index(k)].store(Box::into_raw(Box::new(Sec { k, m })) as usize, Ordering::Release);
+        self.sec_hi.fetch_max(k, Ordering::AcqRel);
+    }
+
+    /// 表に置きうる区間の番号 (境の区間から置いた最大まで、 表の大きさ以下)。
+    fn sec_range(&self) -> std::ops::RangeInclusive<u64> {
+        let hi = self.sec_hi.load(Ordering::Acquire);
+        let lo = (self.boundary() >> self.shift).max(hi.saturating_sub(MAX_SECTIONS - 1));
+        lo..=hi
     }
 
     /// 位置 `idx` の区間の中の offset (byte)。
@@ -1536,7 +1638,7 @@ impl HistCol {
 
     /// WAL の無い session の書き込みの時刻: 壁時計の ms と、 列の時計 + 1 の大きい方 (同じ列の時刻は戻らない)。 列の時計を進める。
     pub fn now(&self) -> u64 {
-        let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+        let ms = wall_ms();
         #[cfg(feature = "crashsim")]
         let ms = ms + self.test_skew_ms.load(Ordering::Relaxed);
         let wall = pack(enchudb_oplog::Hlc { wall: ms, logical: 0, peer: 0 });
@@ -1755,13 +1857,12 @@ impl HistCol {
         if k - (self.boundary() >> self.shift).min(k) >= nsec {
             return Err(io::Error::new(io::ErrorKind::StorageFull, "hist: too many sections kept (drop old history)"));
         }
-        let slot = &self.secs[(k % nsec) as usize];
-        if slot.load(Ordering::Acquire) != 0 {
+        if self.secs[sec_index(k)].load(Ordering::Acquire) != 0 {
             // 前に使った区間がまだ外れていない (捨てる途中)
             return Err(io::Error::new(io::ErrorKind::StorageFull, "hist: too many sections kept (drop old history)"));
         }
         let m = SegmentMap::create(&section_path(&self.dir, self.hid, k), self.sec_bytes(), (64 * ENTRY).min(self.sec_bytes()))?;
-        slot.store(Box::into_raw(Box::new(Sec { k, m })) as usize, Ordering::Release);
+        self.put_sec(k, m);
         Ok(self.sec(k).expect("section"))
     }
 
@@ -1858,8 +1959,11 @@ impl HistCol {
             }
             AtomicU64::from_ptr(p as *mut u64).store(if e.is_some() { link } else { NONE }, Ordering::Release);
         }
-        self.heads.hi.fetch_max(u64::from(slot) + 1, Ordering::AcqRel);
-        self.head_dirty.lock().unwrap_or_else(|p| p.into_inner()).push(slot);
+        // 場所の最大は大体変わらない: 読んで越える時だけ RMW
+        if self.heads.hi.load(Ordering::Relaxed) <= u64::from(slot) {
+            self.heads.hi.fetch_max(u64::from(slot) + 1, Ordering::AcqRel);
+        }
+        self.head_dirty.lock().unwrap_or_else(|p| p.into_inner()).insert(slot);
         Ok(())
     }
 
@@ -3076,6 +3180,7 @@ impl HistCol {
         self.heads.persist(&head_path(&self.dir, self.hid), l)?;
         self.reset_hlog(l)?;
         self.head_dirty.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        self.relink_noted.store(false, Ordering::Release);
         self.rewrite_decks(l)?;
         self.mark.store(l, Ordering::Release);
         Ok(())
@@ -3094,6 +3199,7 @@ impl HistCol {
         self.heads.persist(&head_path(&self.dir, self.hid), l)?;
         self.reset_hlog(l)?;
         self.head_dirty.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        self.relink_noted.store(false, Ordering::Release);
         self.mark.store(l, Ordering::Release);
         // 値の行集合の log の印が l より前なら、 書き足し待ちを書いて印を l に (heads と揃える)
         let ops = std::mem::take(&mut *self.deck_pending.lock().unwrap_or_else(|p| p.into_inner()));
@@ -3150,9 +3256,10 @@ impl HistCol {
         let (l, slots, recs, ops) = {
             let _one = self.apply_lock.lock().unwrap_or_else(|p| p.into_inner());
             let l = self.linked_upto.load(Ordering::Acquire);
-            let mut slots = std::mem::take(&mut *self.head_dirty.lock().unwrap_or_else(|p| p.into_inner()));
-            slots.sort_unstable();
-            slots.dedup();
+            // 場所の順 (重なりなし)
+            let slots = self.head_dirty.lock().unwrap_or_else(|p| p.into_inner()).take();
+            // 印 L の後の繋ぎ直しは、 また 「繋ぎ直した」 を置く (L の差分を書く前に落ちたら、 L より前の印の後の印は無い)
+            self.relink_noted.store(false, Ordering::Release);
             // (場所, 糸) の 8 B だけ (写しは開く時に糸の指す entry から作る)
             let mut recs = Vec::with_capacity(slots.len() * HLOG_REC);
             for &sl in &slots {
@@ -3175,7 +3282,10 @@ impl HistCol {
         if res.is_err() {
             // 書けなかった分は次の書き出しに回す (印は進めない: 次の差分は前の印から)
             let _one = self.apply_lock.lock().unwrap_or_else(|p| p.into_inner());
-            self.head_dirty.lock().unwrap_or_else(|p| p.into_inner()).extend(slots);
+            let mut d = self.head_dirty.lock().unwrap_or_else(|p| p.into_inner());
+            for s in slots {
+                d.insert(s);
+            }
             let mut p = self.deck_pending.lock().unwrap_or_else(|p| p.into_inner());
             let later = std::mem::take(&mut *p);
             *p = ops;
@@ -3626,8 +3736,12 @@ impl HistCol {
 
     /// 書き出した印より前の entry を書き換える前に、 heads の差分の log に 「位置 `idx` で繋ぎ直した」 を置いて fsync する (開く時に、
     /// これより後に取った印の差分が無ければ heads も鎖も信じない)。 開く道 (印より後をまとめて繋ぎ直す所) は呼ばない。
+    ///
+    /// 置くのは印の間に 1 回 (開く時は、 「繋ぎ直した」 の後に印の差分が無ければ全部を繋ぎ直す: 同じ印の間の 2 回目からは足すものが
+    /// 無い。 印の差分の終わりは、 印を取る前の繋ぎ直しの位置より後)。 fsync は繋ぐ lock の下 (レビュー 2 回目 C9: 時刻の戻る書き込みの
+    /// たびに fsync しない)。
     fn note_relink(&self, idx: u64) -> io::Result<()> {
-        if self.readonly {
+        if self.readonly || self.relink_noted.load(Ordering::Acquire) {
             return Ok(());
         }
         use std::io::Write;
@@ -3635,7 +3749,9 @@ impl HistCol {
         put_record(&mut b, HLOG_RELINK, &idx.to_le_bytes());
         let mut f = std::fs::OpenOptions::new().append(true).open(hlog_path(&self.dir, self.hid))?;
         f.write_all(&b)?;
-        f.sync_data()
+        f.sync_data()?;
+        self.relink_noted.store(true, Ordering::Release);
+        Ok(())
     }
 
     /// 繋いだ所 (この位置より前の entry は繋いだか外した)。
@@ -3646,11 +3762,9 @@ impl HistCol {
     /// 書いた最後の区間の終わりの位置 (区間の file の commit 済みの所まで)。
     fn mapped_end(&self) -> u64 {
         let mut end = self.boundary();
-        for c in self.secs.iter() {
-            let p = c.load(Ordering::Acquire);
-            if p != 0 {
-                let s = unsafe { &*(p as *const Sec) };
-                end = end.max((s.k << self.shift) + (s.m.committed() / ENTRY) as u64);
+        for k in self.sec_range() {
+            if let Some(m) = self.sec(k) {
+                end = end.max((k << self.shift) + (m.committed() / ENTRY) as u64);
             }
         }
         end
@@ -3758,9 +3872,8 @@ impl HistCol {
         let mut gone: Vec<(u64, Box<Sec>)> = Vec::new();
         {
             let _one = self.apply_lock.lock().unwrap_or_else(|p| p.into_inner());
-            let nsec = self.secs.len() as u64;
             for s in b0..k {
-                let c = &self.secs[(s % nsec) as usize];
+                let c = &self.secs[sec_index(s)];
                 let p = c.load(Ordering::Acquire);
                 if p != 0 && unsafe { (*(p as *const Sec)).k } == s {
                     c.store(0, Ordering::Release);
@@ -4004,18 +4117,16 @@ impl Histories {
 
     /// 読み手 (と WAL の無い書き手) の掴み方: 列を掴む間、 古い区間を捨てる側はその区間を外さない (`quiesce`)。 世代を読み → 世代の数を上げ → 世代を読み直し、
     /// 変わっていれば下げてやり直す。 変わっていなければ、 入れ替えた側はこの数を見てから前の列を捨てる。
+    ///
+    /// WAL の無い書き手は書き込みのたびに通る (宣言した列は掴む): 書き込みの道の中に畳む (前は `#[cold]` の別の関数で、 宣言の
+    /// ある DB の書き込みのたびに呼んでいた)。
     #[inline]
     pub fn pin(&self, hid: usize) -> Option<HistPin<'_>> {
         if !self.any.load(Ordering::Acquire) {
             return None;
         }
-        self.pin_slow(hid)
-    }
-
-    #[cold]
-    fn pin_slow(&self, hid: usize) -> Option<HistPin<'_>> {
-        let t = self.table.get()?;
         let ps = self.pins.get()?.get(hid)?.get()?;
+        let t = self.table.get()?;
         let s = stripe();
         loop {
             let g = ps.epoch.load(Ordering::SeqCst);
@@ -4855,6 +4966,59 @@ mod tests {
         let h = c.history(0, 0);
         assert_eq!(h.iter().map(|x| x.value.unwrap()).collect::<Vec<_>>(), (1..=10).collect::<Vec<u64>>(), "{h:?}");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 「繋ぎ直した」 は印の間に 1 回だけ差分の log に置く (時刻の戻る書き込みのたびに fsync しない)。 印の後の繋ぎ直しはまた置き、
+    /// その後に落ちた像でも鎖は全部の entry を持つ (レビュー 2 回目 C9)。
+    #[test]
+    fn a_relink_is_noted_once_between_marks() {
+        let relinks = |c: &HistCol| {
+            let b = std::fs::read(hlog_path(&c.dir, c.hid)).unwrap();
+            read_records(&b, HLOG_HEADER).into_iter().filter(|(k, _, _)| *k == HLOG_RELINK).count()
+        };
+        let (d, c) = filled("relink_once", 10);
+        c.write_out(false).unwrap();
+        // 場所 0 の最新 (時刻 109) より前の時刻を 2 回: どちらも繋ぎ直す
+        c.note_raw(0, 0, Some(98), 104, 0).unwrap();
+        c.catch_up();
+        c.note_raw(0, 0, Some(99), 105, 0).unwrap();
+        c.catch_up();
+        assert_eq!(relinks(&c), 1, "同じ印の間の 2 回目は置かない");
+        c.write_out(false).unwrap();
+        assert_eq!(relinks(&c), 1);
+        // 印の後の繋ぎ直し: また置く。 その後の印の前に落ち、 新しい entry の page が届かなかった像
+        let idx = c.len();
+        c.note_raw(0, 0, Some(97), 103, 0).unwrap();
+        c.catch_up();
+        assert_eq!(relinks(&c), 2, "印の後の繋ぎ直しは置く");
+        unsafe { std::ptr::write_bytes(c.ptr(idx), 0, ENTRY) };
+        c.flush_sections(true).unwrap();
+        drop(c);
+        let c = HistCol::open(&d, 1, 64, false).unwrap();
+        c.finish_open(|e| e).unwrap();
+        let mut want: Vec<u64> = (1..=10).collect();
+        want.extend([98, 99]);
+        let mut got: Vec<u64> = c.history(0, 0).iter().map(|x| x.value.unwrap()).collect();
+        got.sort_unstable();
+        want.sort_unstable();
+        assert_eq!(got, want);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// heads を変えた場所の集まり: 場所の順に重なりなく取り出し、 取り出した後は空 (塊をまたぐ場所も)。
+    #[test]
+    fn dirty_slots_come_out_in_order_once() {
+        let mut d = DirtySlots::default();
+        for s in [70_000u32, 5, 5, 65_535, 65_536, 0, 1 << 31, 64, 63, 70_000] {
+            d.insert(s);
+        }
+        assert_eq!(d.take(), vec![0, 5, 63, 64, 65_535, 65_536, 70_000, 1 << 31]);
+        assert!(d.take().is_empty());
+        d.insert(9);
+        d.clear();
+        assert!(d.take().is_empty());
+        d.insert(3);
+        assert_eq!(d.take(), vec![3]);
     }
 
     /// 電源断で、 繋いだ entry の欄 (jump = 糸) は届き flags は糸なし (LAZY) のままの像: 開く時に jump を場所として読まない (前は

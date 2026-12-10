@@ -26799,6 +26799,28 @@ impl Engine {
         } else {
             None
         };
+        // 履歴の道は宣言のある DB だけ (外に出す: 宣言の無い DB の消しは atomic の読み 2 回だけを足す)
+        if self.hist.any() {
+            self.live_remove_hist(hid, local, hlc, deleting);
+        } else {
+            self.himos[hid].remove(local);
+            // 宣言が書き手を止めている間に 「宣言なし」 を見た WAL の無い書き手: cell の後に見直す (`live_set` と同じ)
+            if self.oplog.is_none() && let Some(h) = self.hist.pin(hid) {
+                self.hist_note(&h, local, None, hlc, deleting);
+            }
+        }
+        self.order_note(hid as u16, local);
+        self.live.touch(hid as u16, local);
+        if let Some(o) = old {
+            self.vocab.release(o);
+            // #708: `live_set` と同じ
+            self.settle_retired_words_after_apply();
+        }
+    }
+
+    /// [`Self::live_remove`] の宣言のある DB の道: 履歴の entry を cell より先に足して cell を外す。
+    #[inline(never)]
+    fn live_remove_hist(&self, hid: usize, local: u32, hlc: enchudb_oplog::Hlc, deleting: bool) {
         // 履歴: entry を cell より先に足す (`live_set` と同じ)
         let count_here = self.oplog.is_none();
         let pin = if count_here { self.hist.pin(hid) } else { None };
@@ -26816,13 +26838,6 @@ impl Engine {
             }
         } else if count_here && let Some(h) = self.hist.pin(hid) {
             self.hist_note(&h, local, None, hlc, deleting);
-        }
-        self.order_note(hid as u16, local);
-        self.live.touch(hid as u16, local);
-        if let Some(o) = old {
-            self.vocab.release(o);
-            // #708: `live_set` と同じ
-            self.settle_retired_words_after_apply();
         }
     }
 

@@ -790,5 +790,29 @@
   "file": "crates/enchudb-engine/src/engine_history.rs",
   "find": "        if let Err(e) = stamped {\n            eprintln!(\"warning: drop_history: dropped, but the file version could not be set back yet ({e}); it is set back the next time a writer opens the DB\");\n        }\n        Ok(true)",
   "replace": "        stamped.map_err(|e| format!(\"drop_history: dropped, but the file version could not be set back: {e}\"))?;\n        Ok(true)"
+ },
+ {
+  "name": "C9 「繋ぎ直した」 を繋ぎ直すたびに置く",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "if self.readonly || self.relink_noted.load(Ordering::Acquire) {",
+  "replace": "if self.readonly {"
+ },
+ {
+  "name": "C9 印を取る時に 「繋ぎ直した」 の控えを倒さない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "            self.relink_noted.store(false, Ordering::Release);\n            // (場所, 糸)",
+  "replace": "            // (場所, 糸)"
+ },
+ {
+  "name": "C9 heads の場所の最大を読んで越える時の比べを 1 つずらす",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "if self.heads.hi.load(Ordering::Relaxed) <= u64::from(slot) {",
+  "replace": "if self.heads.hi.load(Ordering::Relaxed) < u64::from(slot) {"
+ },
+ {
+  "name": "C9 区間の表をなめる範囲を 1 つ狭める",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        let lo = (self.boundary() >> self.shift).max(hi.saturating_sub(MAX_SECTIONS - 1));",
+  "replace": "        let lo = (self.boundary() >> self.shift).max(hi.saturating_sub(MAX_SECTIONS - 1)) + 1;"
  }
 ]

@@ -180,19 +180,14 @@ impl Engine {
         false
     }
 
-    /// 宣言 (`tables` の `HIS1`) を今書く。 書けなければ Err (宣言・外しは何も変えずに断る。 レビュー B8)。
-    pub(super) fn persist_hist_decls(&self) -> io::Result<()> {
-        let g = self.hist_decls_guard();
-        self.persist_hist_decls_under(&g)
-    }
-
     /// `tables` の書き出しの lock (宣言の表を変えてから書き終えるまで握る: 並んだ `persist_tables` が、 書けずに戻す途中の表を
     /// 書かない。 レビュー 2 回目 D8)。
     pub(super) fn hist_decls_guard(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
         (!self.path.is_empty()).then(|| self.sidecar_persist_lock.lock().unwrap_or_else(|p| p.into_inner()))
     }
 
-    /// [`Self::persist_hist_decls`] の、 lock を握った呼び手の形。
+    /// 宣言 (`tables` の `HIS1`) を今書く (`g` は [`Self::hist_decls_guard`] で握った lock)。 書けなければ Err (宣言・外しは何も
+    /// 変えずに断る。 レビュー B8)。
     pub(super) fn persist_hist_decls_under(&self, g: &Option<std::sync::MutexGuard<'_, ()>>) -> io::Result<()> {
         #[cfg(not(target_arch = "wasm32"))]
         if g.is_some() {
