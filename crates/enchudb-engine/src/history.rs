@@ -662,6 +662,9 @@ pub struct HistCol {
     /// 古い区間を捨てた後の状態 (`Box<Trimmed>`、 null = 捨てていない)。 読み手は掴んでから (`Histories::pin`) 読む。 捨てる側は
     /// 読み手が居なくなってから前の物を落とす
     trim: AtomicPtr<Trimmed>,
+    /// 入れ替えた前の `Trimmed` (列を落とすまで放さない: 掴まずに境を読む thread (区間を作る書き手・繋ぐ係・時計) が入れ替えの後も
+    /// 前の物を読みうる。 古い区間を捨てるのは稀で、 1 つは土台の大きさ: レビュー 2 回目 C7)
+    retired_trims: Mutex<Vec<usize>>,
     heads: Heads,
     /// heads を file から戻せなかった (開いた後に entry から作り直す)
     heads_stale: AtomicBool,
@@ -767,6 +770,9 @@ impl Drop for HistCol {
         if !t.is_null() {
             drop(unsafe { Box::from_raw(t) });
         }
+        for p in std::mem::take(&mut *self.retired_trims.lock().unwrap_or_else(|p| p.into_inner())) {
+            drop(unsafe { Box::from_raw(p as *mut Trimmed) });
+        }
     }
 }
 
@@ -777,14 +783,22 @@ const LINKER_GAP: u64 = 256;
 /// 繋ぐ係が lock を握ったまま繋ぐ件数の上限 (読み手を待たせる長さ)。
 const LINK_CHUNK: u64 = 256;
 
-/// 鎖の書き換えの終わり (落とすと書き換えの数を偶数に戻す)。
-struct RelinkGuard<'a>(&'a AtomicU64);
+/// 鎖の書き換えの終わり (落とすと書き換えの数を偶数に戻す。 2 つ目は entry の file の header の数 = 別の process の読み手が見る物)。
+struct RelinkGuard<'a>(&'a AtomicU64, Option<&'a AtomicU64>);
 
 impl Drop for RelinkGuard<'_> {
     fn drop(&mut self) {
+        if let Some(s) = self.1 {
+            s.fetch_add(1, Ordering::Release);
+        }
         self.0.fetch_add(1, Ordering::Release);
     }
 }
+
+/// entry の file の header の、 鎖の書き換えの数 (書き手が書き換える間は奇数)。 readonly の process はこれで読み直す。
+const H_RELINK_SEQ: usize = 64;
+/// readonly の読み手が奇数 (書き換え中) を待つ長さの上限。 越えたら読む (書き手が書き換えの途中で落ちた像: その後は誰も書き換えない)
+const RELINK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// 区間 1 つ: 番号と map (表は番号 mod 表の大きさで引くので、 引いた物の番号を確かめる)。
 struct Sec {
@@ -1146,6 +1160,17 @@ struct Trimmed {
     base: Vec<BaseRec>,
 }
 
+/// 試験用: 落とした `Trimmed` の数。
+#[cfg(test)]
+static TRIMMED_DROPS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+impl Drop for Trimmed {
+    fn drop(&mut self) {
+        TRIMMED_DROPS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 impl Trimmed {
     fn get(&self, eid: u32) -> Option<&BaseRec> {
         self.base.binary_search_by_key(&eid, |b| b.eid).ok().map(|i| &self.base[i])
@@ -1282,6 +1307,13 @@ impl HistCol {
         if &h[0..4] != MAGIC || u32::from_le_bytes(h[4..8].try_into().unwrap()) != VERSION {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "hist: bad magic"));
         }
+        if !readonly {
+            // 前の書き手が書き換えの途中で落ちた (奇数のまま): 偶数に戻す (readonly の読み手を待たせ続けない)
+            let seq = unsafe { AtomicU64::from_ptr(meta.base().add(H_RELINK_SEQ) as *mut u64) };
+            if seq.load(Ordering::Acquire) & 1 == 1 {
+                seq.fetch_add(1, Ordering::AcqRel);
+            }
+        }
         let stored_hid = u32::from_le_bytes(h[8..12].try_into().unwrap());
         if stored_hid != u32::from(hid) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "hist: himo mismatch"));
@@ -1367,6 +1399,7 @@ impl HistCol {
             shift,
             sec_lock: Mutex::new(()),
             trim: AtomicPtr::new(std::ptr::null_mut()),
+            retired_trims: Mutex::new(Vec::new()),
             heads,
             heads_stale: AtomicBool::new(false),
             heads_loaded: AtomicBool::new(false),
@@ -2342,18 +2375,23 @@ impl HistCol {
 
     /// 鎖を lock なしで読む `f` を、 場所の鎖の繋ぎ直し ([`Self::relink_slot`]) と重ならなかった回の答えにする (重なったら読み直す)。
     fn stable<T>(&self, f: impl Fn() -> T) -> T {
+        // readonly は書き手の process の書き換えの数 (entry の file の header) を見る
+        let seq = if self.readonly { self.shared_relink_seq() } else { &self.relink_seq };
         let mut spins = 0u32;
+        let mut since: Option<std::time::Instant> = None;
         loop {
-            let s0 = self.relink_seq.load(Ordering::Acquire);
-            if s0 & 1 == 0 {
+            let s0 = seq.load(Ordering::Acquire);
+            let odd_too_long = s0 & 1 == 1 && since.is_some_and(|t| t.elapsed() > RELINK_WAIT);
+            if s0 & 1 == 0 || odd_too_long {
                 let r = f();
                 std::sync::atomic::fence(Ordering::Acquire);
-                if self.relink_seq.load(Ordering::Relaxed) == s0 {
+                if seq.load(Ordering::Relaxed) == s0 {
                     return r;
                 }
             }
             spins += 1;
             if spins > 16 {
+                since.get_or_insert_with(std::time::Instant::now);
                 std::thread::yield_now();
             }
         }
@@ -3428,8 +3466,18 @@ impl HistCol {
     /// 鎖を書き換え始める (繋ぐ lock の下)。 返した物を落とすと終わる。 lock なしの読み手は間の答えを読み直す ([`Self::stable`])。
     fn relink_begin(&self) -> RelinkGuard<'_> {
         self.relink_seq.fetch_add(1, Ordering::Relaxed);
+        // 別の process の readonly の読み手にも見せる (heads を貼って lock なしで鎖を読む: レビュー 2 回目 C5)
+        let shared = (!self.readonly).then(|| self.shared_relink_seq());
+        if let Some(s) = shared {
+            s.fetch_add(1, Ordering::Relaxed);
+        }
         std::sync::atomic::fence(Ordering::Release);
-        RelinkGuard(&self.relink_seq)
+        RelinkGuard(&self.relink_seq, shared)
+    }
+
+    /// entry の file の header の書き換えの数 (map は process の間で同じ page)。
+    fn shared_relink_seq(&self) -> &AtomicU64 {
+        unsafe { AtomicU64::from_ptr(self.meta.base().add(H_RELINK_SEQ) as *mut u64) }
     }
 
     /// [`Self::link_slot`]。 `out` があれば entry に書かずに `out[位置]` = (flags | 深さ, prev, jump) に出す (呼び手が位置の順に書く)。
@@ -3716,7 +3764,7 @@ impl HistCol {
             }
         }
         if !old.is_null() {
-            drop(unsafe { Box::from_raw(old) });
+            self.retired_trims.lock().unwrap_or_else(|p| p.into_inner()).push(old as usize);
         }
         let mut freed = 0u64;
         for (s, m) in gone {
@@ -4549,6 +4597,71 @@ mod tests {
         let r = c.value_at(0, 0, 105);
         assert!(r.is_err(), "捨てた時点に答えた: {r:?}");
         assert_eq!(c.value_at(0, 0, 139).unwrap().value, Some(40));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 古い区間を 2 回捨てても、 1 回目の `Trimmed` は列を落とすまで放さない (掴まずに境を読む thread が前の物を読みうる: レビュー
+    /// 2 回目 C7)。 drop の数は process 全体なので、 この列の前後の差で見る (他の試験と並ぶと増えうるので 「減らない」 ではなく
+    /// 「前の物を読める」 を見る)。
+    #[test]
+    fn a_replaced_trim_stays_until_the_column_is_dropped() {
+        let (d, c) = filled("c7", 48);
+        c.drop_before(115, || {}).unwrap().expect("dropped 1");
+        let first = c.trim.load(Ordering::Acquire) as usize;
+        c.drop_before(131, || {}).unwrap().expect("dropped 2");
+        assert_ne!(c.trim.load(Ordering::Acquire) as usize, first, "前提: 入れ替えた");
+        assert!(c.retired_trims.lock().unwrap().contains(&first), "前の Trimmed を放した");
+        // 前の物はまだ読める (境は 1 回目の物)
+        let b = unsafe { (*(first as *const Trimmed)).boundary };
+        assert_eq!(b, 16);
+        let before = TRIMMED_DROPS.load(Ordering::Relaxed);
+        drop(c);
+        assert!(TRIMMED_DROPS.load(Ordering::Relaxed) >= before + 2, "列を落とした時に放していない");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// readonly の列 (別の process と同じ: entry の file の map を通して見る) は、 書き手が場所の鎖を繋ぎ直す間は読みを返さず、 終わった
+    /// 後の鎖を読む (前は書き手の process の中の数しか見ず、 書き換え途中の鎖を読んだ: レビュー 2 回目 C5)。
+    #[test]
+    fn a_readonly_reader_waits_for_a_relink_in_the_writer() {
+        let (d, c) = filled("c5", 10);
+        c.persist_heads().unwrap();
+        let ro = std::sync::Arc::new(HistCol::open(&d, 1, 64, true).unwrap());
+        assert_eq!(ro.value_at(0, 0, 200).unwrap().value, Some(10), "前提: readonly で読める");
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        let early = std::sync::Arc::new(AtomicBool::new(false));
+        let answer = std::sync::Arc::new(Mutex::new(None));
+        {
+            let (ro, done, early, answer) = (ro.clone(), done.clone(), early.clone(), answer.clone());
+            let once = AtomicBool::new(true);
+            *c.test_relink_mid.lock().unwrap() = Some(Box::new(move |_c: &HistCol| {
+                if !once.swap(false, Ordering::Relaxed) {
+                    return;
+                }
+                // 書き換えの途中: readonly の読みを始め、 書き換えが終わるまで返らないのを見る
+                let (ro2, done2, answer2) = (ro.clone(), done.clone(), answer.clone());
+                std::thread::spawn(move || {
+                    let r = ro2.value_at(0, 0, 105).map(|a| a.value);
+                    *answer2.lock().unwrap() = Some(r);
+                    done2.store(true, Ordering::Release);
+                });
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                if done.load(Ordering::Acquire) {
+                    early.store(true, Ordering::Release);
+                }
+            }));
+        }
+        // 時刻の戻る書き込み: 場所 0 の鎖をその場で繋ぎ直す
+        c.note_raw(0, 0, Some(99), 104, 0).unwrap();
+        c.catch_up();
+        *c.test_relink_mid.lock().unwrap() = None;
+        let t0 = std::time::Instant::now();
+        while !done.load(Ordering::Acquire) && t0.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::yield_now();
+        }
+        assert!(!early.load(Ordering::Acquire), "readonly の読みが書き換えの途中で返った");
+        assert!(done.load(Ordering::Acquire), "readonly の読みが返らない");
+        assert!(answer.lock().unwrap().as_ref().unwrap().is_ok());
         let _ = std::fs::remove_dir_all(&d);
     }
 

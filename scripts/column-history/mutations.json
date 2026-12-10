@@ -730,5 +730,23 @@
   "file": "crates/enchudb-engine/src/history.rs",
   "find": "self.observe_e_with(&[v], tries > 2);",
   "replace": "self.observe_e_with(&[v], false);"
+ },
+ {
+  "name": "C7 入れ替えた前の Trimmed をすぐ放す",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "            self.retired_trims.lock().unwrap_or_else(|p| p.into_inner()).push(old as usize);",
+  "replace": "            drop(unsafe { Box::from_raw(old) });"
+ },
+ {
+  "name": "C5 readonly の読みが書き手の process の書き換えの数を見ない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "let seq = if self.readonly { self.shared_relink_seq() } else { &self.relink_seq };",
+  "replace": "let seq = &self.relink_seq;"
+ },
+ {
+  "name": "C5 書き換えの始めに header の数を上げない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        if let Some(s) = shared {\n            s.fetch_add(1, Ordering::Relaxed);\n        }\n        std::sync::atomic::fence",
+  "replace": "        std::sync::atomic::fence"
  }
 ]
