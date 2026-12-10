@@ -3,7 +3,11 @@
 EnchuDB の主要 release ごとの変更を時系列で記録。 0.x 段階につき **semver 厳密
 ではない**が、 patch (z) は非 breaking、 minor (y) は API/format 変更を含む方針。
 
-## Unreleased
+## 0.40.0 — 2026-12-10
+
+minor。 列の履歴 (system-versioned の列、 sync しない DB だけ) を足す (#1083)。 **履歴を宣言した DB だけ file version 16** になり
+0.39.0 以前の binary で開けない (戻す手順は下の 「互換」)。 宣言の無い DB は 1 byte も変わらず、 oplog v5・wire 形式・既存の公開 API は
+0.39.0 と同じ。
 
 ### Added: 列の履歴 (system-versioned の列)
 
@@ -48,7 +52,7 @@ FROM ... TO / ALL`) と MariaDB の `DELETE HISTORY ... BEFORE SYSTEM_TIME`。 �
 
 ### 互換
 
-- **宣言のある DB は file version 16** (`header.seg`)。 0.38.2 以前の binary は開かない (`unsupported EnchuDB file version 16`)。
+- **宣言のある DB は file version 16** (`header.seg`)。 0.39.0 以前の binary は開かない (`unsupported EnchuDB file version 16`)。
   旧 binary に開かせると書き込みを履歴に足さず、 `tables` を書き直す時に宣言 (`HIS1`) を落としうるため
 - 上げる前の version を header の 108 byte 目 (u32) に控える。 宣言のある間に他の理由で上がる印 (v15 の世代など) は控えの方を
   上げる。 宣言を全部外す (`drop_history`) と控えた version に戻し、 欄を 0 に戻す。 **宣言の無い DB は 1 byte も変わらない**
@@ -83,6 +87,9 @@ FROM ... TO / ALL`) と MariaDB の `DELETE HISTORY ... BEFORE SYSTEM_TIME`。 �
   変更 1 回 64 B (測りで 64.1 B) と行ごとの最新 48 B / 行 (heads は場所 2^16 ごとの塊を初めて書く時に作る)
 - 時点 t の 1 行 0.39〜0.42 µs、 時点 t の値の行集合 (約 1000 行) 26〜35 µs、 値を最初に見た時だけ並びを作る 69〜85 ms、 宣言 1 回
   (100 万行) 208〜248 ms、 entry 240 万件の DB を開く 8〜12 ms
+- 別の機械で確かめ (Linux arm64 の VM、 cachegrind、 全 thread、 行 10 万、 回数 N と 2N の差): 1 列の書き換えは v0.39.0 → 宣言の無い DB
+  → 宣言した列が WAL なし 773 → 798 → 1583、 場所を使い回した DB 866 → 892 → 1710、 WAL 付き 1673 → 1718 → 2530。 `get_by_id` は
+  93 / 93 / 93 (使い回した DB 126 / 126 / 126)。 宣言した列の上乗せ +810〜857 は x86 の数と同じ水準、 宣言の無い DB は +2.7〜3.2%
 - 書き手 8 本では entry の場所を取る取り合いの上乗せがある (既知の値段。 直すなら WAL に積む所で場所を決める形)
 
 ### 外す物 (この版では作らない)
