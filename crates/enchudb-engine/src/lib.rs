@@ -39,6 +39,7 @@
 //! `create_growable_*` を使う。
 
 pub(crate) mod append_vec;
+pub(crate) mod paged;
 pub(crate) mod append_bucket;
 pub(crate) mod lockfree_cylinder;
 pub(crate) mod order_index;
@@ -105,6 +106,9 @@ pub(crate) mod value_locks;
 pub(crate) mod consumer_waker;
 #[cfg(test)]
 mod tests_issue131;
+// crate の中の test の確保を数える (#1080)。 数えるのは数え始めた thread だけ
+#[cfg(test)]
+pub(crate) mod test_alloc;
 
 /// 試験の DB の path (`/tmp/{stem}_{pid}_{連番}_{時刻}.db`)。 並べて回した別の process の試験と取り合わない (#906)。
 /// 呼んだ thread (= 試験 1 本) が終わる時に消す。 名前が run ごとに変わるので、 試験の中で消さない helper
