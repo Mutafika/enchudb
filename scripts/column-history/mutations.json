@@ -1,0 +1,818 @@
+[
+ {
+  "name": "重複落としを外す (同じ時刻の entry を足す)",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "                        if f.value == v && f.flags & flag::OBSERVED == 0 {\n                            return None;",
+  "replace": "                        if false {\n                            return None;"
+ },
+ {
+  "name": "時刻を運ばない (set_cell_in の書き込みに ZERO)",
+  "file": "crates/enchudb-engine/src/engine.rs",
+  "find": "if !self.live_set(himo_id as usize, local, value, hlc) {",
+  "replace": "if !self.live_set(himo_id as usize, local, value, enchudb_oplog::Hlc::ZERO) {"
+ },
+ {
+  "name": "外す (untie) の時刻を運ばない",
+  "file": "crates/enchudb-engine/src/engine.rs",
+  "find": "self.remove_cell_freeing_leaf(local, himo_id as usize, hlc, false);",
+  "replace": "self.remove_cell_freeing_leaf(local, himo_id as usize, enchudb_oplog::Hlc::ZERO, false);"
+ },
+ {
+  "name": "削除の時刻を運ばない (削除優先の ZERO を渡す)",
+  "file": "crates/enchudb-engine/src/engine.rs",
+  "find": "self.remove_cell_freeing_leaf(local, hid, at, true);",
+  "replace": "self.remove_cell_freeing_leaf(local, hid, hlc, true);"
+ },
+ {
+  "name": "書き出しに入れない",
+  "file": "crates/enchudb-engine/src/engine.rs",
+  "find": "self.write_out_history(all || catch_up)?;",
+  "replace": "let _ = catch_up;"
+ },
+ {
+  "name": "再生で cell が弾いた書き込みを履歴に足さない",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "if h.note_raw(slot, eid, value, history::pack(hlc), if deleting { flag::DELETE } else { 0 }).is_err() {",
+  "replace": "if (h, eid, value, deleting).0.is_empty() && false {"
+ },
+ {
+  "name": "時刻の戻る entry を足した後に繋ぎ直さない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "self.relink_slot(slot, idx)?;",
+  "replace": "let _ = idx;"
+ },
+ {
+  "name": "時刻の戻る entry: 前の値と同じでも足す",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "if before == v && extra & flag::BASE == 0 {",
+  "replace": "if false {"
+ },
+ {
+  "name": "書き直し (値が変わらない) も変更として足す",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "if le.value == v && extra & flag::BASE == 0 && time >= le.time {",
+  "replace": "if false {"
+ },
+ {
+  "name": "前の住人の削除を突き合わせで足さない",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "appends.push((slot, r, None, next_first.map(|nf| nf | OBSERVED_AT), true));",
+  "replace": "let _ = (r, next_first);"
+ },
+ {
+  "name": "飛び糸で t 以前の entry まで飛び越す",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "                && je.time > t\n",
+  "replace": "                && je.time != t\n"
+ },
+ {
+  "name": "宣言の時の値を入れない",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "                col.note_raw(slot, self.generations().local(slot), Some(v), horizon, flag::BASE)",
+  "replace": "                Ok::<bool, std::io::Error>(v == u64::MAX)"
+ },
+ {
+  "name": "WAL の無い書き込みを 「遅くとも」 にする",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "            (t, 0)\n        } else if hlc == HIST_NO_TIME",
+  "replace": "            (t, flag::OBSERVED)\n        } else if hlc == HIST_NO_TIME"
+ },
+ {
+  "name": "WAL の無い書き込みの時刻を壁時計だけで (列の時計を見ない)",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        let t = wall.max(self.clock.load(Ordering::Acquire) + 1);",
+  "replace": "        let t = wall;"
+ },
+ {
+  "name": "WAL を付ける時に WAL の時計を履歴の時計より先へ進めない",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "        wal.observe_hlc(history::unpack(top));",
+  "replace": "        let _ = (wal, top);"
+ },
+ {
+  "name": "engine の中の道を 「遅くとも」 にしない (印の値をそのまま時刻に)",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "        } else if hlc == HIST_NO_TIME {",
+  "replace": "        } else if false && hlc == HIST_NO_TIME {"
+ },
+ {
+  "name": "R3 同じ時刻で値の違う書き込みを重複として捨てる",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "                        if f.value == v && f.flags & flag::OBSERVED == 0 {",
+  "replace": "                        if f.flags & flag::OBSERVED == 0 {"
+ },
+ {
+  "name": "R4 宣言の後の語の回収を断らない",
+  "file": "crates/enchudb-engine/src/engine.rs",
+  "find": ".any(|h| self.value_types.get(h as usize) == Some(&ValueType::Tag))",
+  "replace": ".any(|_h| false)"
+ },
+ {
+  "name": "R5 宣言で書き手を止めない",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "            let _w = self.himos[id].write_guard();",
+  "replace": "            let _w = ();"
+ },
+ {
+  "name": "R5 始まりより前の時刻を始まりに寄せない",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "        let (time, extra) = if time <= h.horizon() {",
+  "replace": "        let (time, extra) = if false && time <= h.horizon() {"
+ },
+ {
+  "name": "R8 readonly で heads が合わない時も答える",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "        // heads が entry と合わない (readonly で戻せなかった / 書き手で繋げなかった): 答えない\n        if h.heads_stale() {",
+  "replace": "        if false {"
+ },
+ {
+  "name": "R6 確定の線でなく今の時計を返す",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "        Ok(self.hist_col(himo)?.settled())",
+  "replace": "        Ok(self.hist_col(himo)?.clock())"
+ },
+ {
+  "name": "R6 書きかけを WAL に積む前から数えない (LocalApply で数えない)",
+  "file": "crates/enchudb-engine/src/engine.rs",
+  "find": "                let hist = self.hist.get(hid).inspect(|h| h.begin_write());",
+  "replace": "                let hist = None::<&crate::history::HistCol>;"
+ },
+ {
+  "name": "E 読み手が末尾を繋がない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "    pub fn drain(&self) {\n        // 末尾を繋ぐ (係を手伝う)\n        self.catch_up();",
+  "replace": "    pub fn drain(&self) {\n        // 末尾を繋ぐ (係を手伝う)\n        let _ = 0;"
+ },
+ {
+  "name": "E 書き終わっていない entry で止まらずに飛ばす",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "                    let Some(e) = self.valid(i) else {\n                        if self.is_hole(i) {",
+  "replace": "                    let Some(e) = self.valid(i) else {\n                        if true {"
+ },
+ {
+  "name": "E 係が見た値の差分を足さない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        if self.e_observed.load(Ordering::Acquire) && pl.old != e.value {",
+  "replace": "        if false && self.e_observed.load(Ordering::Acquire) && pl.old != e.value {"
+ },
+ {
+  "name": "E 控えより前に入った差分で控えを捨てない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        if self.snaps.last().is_some_and(|(i, _)| *i > pos) {",
+  "replace": "        if false && self.snaps.last().is_some_and(|(i, _)| *i > pos) {"
+ },
+ {
+  "name": "E 控えの後の差分を当てない (控えだけで答える)",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        for d in &self.diffs[from..k] {\n            last.insert(d.eid, d.idx_in & 1 == 1);\n        }",
+  "replace": "        let _ = (from, k);"
+ },
+ {
+  "name": "E 値の変わらない entry を繋ぐ時に落とさない (plan の書き直しの判定)",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "                if le.value == v && extra & flag::BASE == 0 && time >= le.time {",
+  "replace": "                if false && le.value == v && extra & flag::BASE == 0 && time >= le.time {"
+ },
+ {
+  "name": "E 最初の並びで [n0, 繋いだ所) をなめない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        self.scan_decks(&want, n0, n1, &mut tail);",
+  "replace": "        self.scan_decks(&want, n1, n1, &mut tail);"
+ },
+ {
+  "name": "E 並びから作る控えで出た eid を外さない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "                now.remove(&d.eid);",
+  "replace": "                let _ = d.eid;"
+ },
+ {
+  "name": "E 係・読み手が区切り 1 つで止まる (末尾まで繋がない)",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "                if pending.is_none() && i >= n {\n                    return done;",
+  "replace": "                if true {\n                    return done;"
+ },
+ {
+  "name": "まとめて作る時に値を取り違える (いつも最初の値)",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "vs.binary_search(&x).ok()",
+  "replace": "vs.binary_search(&x).ok().map(|_| 0)"
+ },
+ {
+  "name": "C1 確定の線が書きかけを見ない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        if self.inflight.iter().all(|c| c.load(Ordering::Acquire) == 0) {",
+  "replace": "        if true || self.inflight.iter().all(|c| c.load(Ordering::Acquire) == 0) {"
+ },
+ {
+  "name": "C1 確定の線を出す前に末尾を繋がない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        if !self.readonly {\n            self.catch_up();\n        }\n        let t0 = self.clock();",
+  "replace": "        let t0 = self.clock();"
+ },
+ {
+  "name": "C1 繋ぐ係が時計 (top) を上げない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "                self.top.fetch_max(top, Ordering::AcqRel);\n                self.linked_upto.store(i, Ordering::Release);",
+  "replace": "                let _ = top;\n                self.linked_upto.store(i, Ordering::Release);"
+ },
+ {
+  "name": "C1 時刻の分からない entry の前に末尾を繋がない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        self.catch_up();\n        let t = self.clock() + 1;",
+  "replace": "        let t = self.clock() + 1;"
+ },
+ {
+  "name": "LocalApply が 2 本目からの履歴の列の書きかけを終えない",
+  "file": "crates/enchudb-engine/src/engine.rs",
+  "find": "                        unsafe { &*h }.end_write();",
+  "replace": "                        let _ = h;"
+ },
+ {
+  "name": "S1 時点の読みが捨てた所で土台を見ない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "            Some(b) if b.time <= t => {",
+  "replace": "            Some(b) if b.time <= t && false => {"
+ },
+ {
+  "name": "S2 前の住人へ渡る所を捨てた時に止まらない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "            let (_, first) = self.first_of(idx, e);\n            if first.depth > 0 {\n                return None;\n            }",
+  "replace": "            let (_, first) = self.first_of(idx, e);\n            if first.depth > 0 && false {\n                return None;\n            }"
+ },
+ {
+  "name": "S3 一覧に土台を足さない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "            if let Some(b) = self.base_of(eid) {\n                let bd = b.fd & DEPTH_MASK;",
+  "replace": "            if let Some(b) = None::<BaseRec> {\n                let bd = b.fd & DEPTH_MASK;"
+ },
+ {
+  "name": "S4 回の数で土台を答えない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "let from_base = || self.base_of(eid).filter(|b| b.fd & DEPTH_MASK == n).map(|b| b.change());",
+  "replace": "let from_base = || self.base_of(eid).filter(|b| b.fd & DEPTH_MASK == n + 1).map(|b| b.change());"
+ },
+ {
+  "name": "S5 値の行集合の差分の前の値を土台から取らない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "None => self.base_of(e.eid).map_or(ABSENT, |b| b.value),",
+  "replace": "None => ABSENT,"
+ },
+ {
+  "name": "S6 値の行集合の最初の束に土台を入れない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "                    init[i].push(b.eid);",
+  "replace": "                    let _ = (i, b);"
+ },
+ {
+  "name": "S7 捨てる中の最新でなく最古を土台に",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "Some(&(lt, lp, _)) if (lt, lp) >= key => {}",
+  "replace": "Some(&(lt, lp, _)) if (lt, lp) <= key => {}"
+ },
+ {
+  "name": "S8 区間の時刻の最大を見ずに捨てる",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "            if sec_max > limit {",
+  "replace": "            if sec_max > limit && false {"
+ },
+ {
+  "name": "S9 捨てる時刻を確定の線で抑えない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "let limit = t.min(self.settled());",
+  "replace": "let limit = t;"
+ },
+ {
+  "name": "S10 前の土台を重ねない (捨てる)",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": ".filter(|b| !latest.contains_key(&b.eid))",
+  "replace": ".filter(|_| false)"
+ },
+ {
+  "name": "S11 開く時に境より前の区間の file を消さない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "            if k < boundary_sec {\n                if !readonly {\n                    let _ = remove_released(&p);\n                }\n                continue;\n            }",
+  "replace": "            if k < boundary_sec {\n                continue;\n            }"
+ },
+ {
+  "name": "S12 繋ぎ直しで土台の回の数から続けない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "let depth0 = base.map_or(0, |b| (b.fd & DEPTH_MASK) + 1);",
+  "replace": "let depth0 = base.map_or(0, |_| 0);"
+ },
+ {
+  "name": "S13 繋ぎ直しで土台の値を前の値にしない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "let mut last_value: Option<u64> = base.map(|b| b.value);",
+  "replace": "let mut last_value: Option<u64> = None;"
+ },
+ {
+  "name": "S14 詰め直した列の再生を始まりで落とさない",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "if h.trimmed() && extra & flag::OBSERVED == 0 && time <= h.horizon() {",
+  "replace": "if false {"
+ },
+ {
+  "name": "S15 読み手を待たずに区間を外す",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        while ps.n[parity].iter().any(|c| c.load(Ordering::SeqCst) != 0) {",
+  "replace": "        while ps.n[parity].iter().any(|c| c.load(Ordering::SeqCst) != 0) && false {"
+ },
+ {
+  "name": "S16 値の無い土台も持つ",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": ".filter(|r| r.value != ABSENT)",
+  "replace": ".filter(|_| true)"
+ },
+ {
+  "name": "S17 時刻の戻る entry の前の値を土台から取らない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "None => self.base_of(eid).filter(|b| b.time <= time).map_or(ABSENT, |b| b.value),",
+  "replace": "None => ABSENT,"
+ },
+ {
+  "name": "S18 住人の並びで捨てた所で止まらない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "            if first.depth > 0 {\n                break; // 前は捨てた区間\n            }",
+  "replace": "            if first.depth > 0 && false {\n                break; // 前は捨てた区間\n            }"
+ },
+ {
+  "name": "S19 書き出しが境より前の区間も触る",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        let lo = self.boundary() >> self.shift;\n        let hi = self.len().min(MAX_POS)",
+  "replace": "        let lo = 0u64;\n        let hi = self.len().min(MAX_POS)"
+ },
+ {
+  "name": "P1 差分の糸の先の entry を確かめない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "Some(e) if e.flags & (flag::LAZY | flag::VOID) == 0 && link - 1 < to => recs.push((slot, link, Some(e))),",
+  "replace": "Some(e) => recs.push((slot, link, Some(e))),"
+ },
+ {
+  "name": "P2 差分の from が今の印と合うかを見ない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "if from != m || to < m",
+  "replace": "if to < m"
+ },
+ {
+  "name": "P3 開く時に印より後の速い道を繋がない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        fast.sort_unstable();\n        for idx in fast {",
+  "replace": "        fast.clear();\n        for idx in fast {"
+ },
+ {
+  "name": "P4 速い道の条件を外す (いつも頭に繋ぐ)",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "            if ok {\n                fast.extend_from_slice(&by_slot[&slot]);",
+  "replace": "            if ok || true {\n                fast.extend_from_slice(&by_slot[&slot]);"
+ },
+ {
+  "name": "P5 遅い道 (鎖ごと) を使わない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "            self.link_slot(slot, &mut items)?;\n        }\n        self.top.fetch_max(clock, Ordering::AcqRel);",
+  "replace": "            let _ = &mut items;\n        }\n        self.top.fetch_max(clock, Ordering::AcqRel);"
+ },
+ {
+  "name": "P6 値の行集合の log の末尾の確かめをしない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        for i in vstart..recs.len() {",
+  "replace": "        for i in recs.len()..recs.len() {"
+ },
+ {
+  "name": "P7 値の行集合の差分を log に書き足さない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "                    d.push(x, kmin);\n                    self.deck_pending.lock().unwrap_or_else(|p| p.into_inner()).push(DeckOp::Diff(val, x));",
+  "replace": "                    d.push(x, kmin);"
+ },
+ {
+  "name": "P8 見始めた値の行集合を log に書かない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "push(DeckOp::Observe(v, d.clone()));",
+  "replace": "len();"
+ },
+ {
+  "name": "P9 畳む所を時刻 < h に",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        let k = self.diffs.partition_point(|x| x.time <= h);",
+  "replace": "        let k = self.diffs.partition_point(|x| x.time < h);"
+ },
+ {
+  "name": "P10 畳んだ時刻以下の差分も足す",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        if x.time <= self.floor && self.floor > 0 {",
+  "replace": "        if x.time <= self.floor && self.floor > 0 && false {"
+ },
+ {
+  "name": "P11 heads を変えた場所を覚えない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        self.head_dirty.lock().unwrap_or_else(|p| p.into_inner()).push(slot);\n        Ok(())",
+  "replace": "        Ok(())"
+ },
+ {
+  "name": "P12 値の行集合の印より前の差分を足さない (印から)",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "                self.scan_decks(&vs, dm.min(from), top, &mut add);",
+  "replace": "                self.scan_decks(&vs, from, top, &mut add);"
+ },
+ {
+  "name": "P13 書けなかった差分を戻さない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "            self.head_dirty.lock().unwrap_or_else(|p| p.into_inner()).extend(slots);",
+  "replace": "            let _ = slots;"
+ },
+ {
+  "name": "P14 書き出しで entry より先に印を書く",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        // 1. entry (L より前の糸を file に)\n        self.flush_sections(all)?;",
+  "replace": "        // 1. entry (L より前の糸を file に)"
+ },
+ {
+  "name": "P15 log の土台が違っても当てる",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        if log_base != Some(m) {",
+  "replace": "        if log_base != Some(m) && false {"
+ },
+ {
+  "name": "P16 捨てた後に土台を置き直さない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        // heads の差分が捨てた区間の entry を指さないように土台を置き直す\n        self.rebase_heads()?;",
+  "replace": ""
+ },
+ {
+  "name": "P17 読んでいない並びに開いた後の差分を足さない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "                    self.deck_lazy_tail.lock().unwrap_or_else(|p| p.into_inner()).entry(val).or_default().push(x);",
+  "replace": ""
+ },
+ {
+  "name": "T12 読み手の印の世代を読み直さない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "            if ps.epoch.load(Ordering::SeqCst) == g {",
+  "replace": "            if true {"
+ },
+ {
+  "name": "D2 位置の順の書きで prev を書かない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "                std::ptr::write(p.add(E_PREV) as *mut u64, prev);\n",
+  "replace": ""
+ },
+ {
+  "name": "開く時に cell と突き合わせない",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "                self.reconcile_history(&h);",
+  "replace": "                let _ = &h;"
+ },
+ {
+  "name": "前の住人へ飛ばない (場所の使い回しの後に古い eid を読めない)",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "            cur = self.at(first.jump);\n        }\n        None\n    }\n\n    /// identity の最初の entry (深さ 0) まで",
+  "replace": "            let _ = first.jump;\n            cur = None;\n        }\n        None\n    }\n\n    /// identity の最初の entry (深さ 0) まで"
+ },
+ {
+  "name": "R1 開く時に heads の土台を貼らない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        let base = self.heads.load(&head_path(&self.dir, self.hid), limit);",
+  "replace": "        let base: Option<u64> = { let _ = limit; None };"
+ },
+ {
+  "name": "A1 繋げなかった時に stale を立てない (読みが孤立した entry を答える)",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        if !self.heads_stale.swap(true, Ordering::AcqRel) {",
+  "replace": "        if false {"
+ },
+ {
+  "name": "R5 宣言の間に 「履歴なし」 を見た書き込みを見直さない",
+  "file": "crates/enchudb-engine/src/engine.rs",
+  "find": "        } else if count_here && ok && let Some(h) = self.hist.pin(hid) {",
+  "replace": "        } else if false && count_here && ok && let Some(h) = self.hist.pin(hid) {"
+ },
+ {
+  "name": "V1 宣言で version を上げない",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "            self.stamp_history_version(true).map_err(|e| undo(format!(\"declare_history: {e}\")))?;",
+  "replace": ""
+ },
+ {
+  "name": "V2 宣言を全部外しても version を戻さない",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "        let stamped = if self.hist.any_declared() { Ok(()) } else { self.stamp_history_version(false) };",
+  "replace": "        let stamped: io::Result<()> = Ok(());"
+ },
+ {
+  "name": "V3 宣言中に上がる印を控えに上げない (version を直に書く)",
+  "file": "crates/enchudb-engine/src/engine.rs",
+  "find": "    if cur == FILE_VERSION_HISTORY {\n        let below",
+  "replace": "    if false && cur == FILE_VERSION_HISTORY {\n        let below"
+ },
+ {
+  "name": "V4 開く時に version を宣言に合わせない",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "        self.settle_history_version();\n",
+  "replace": ""
+ },
+ {
+  "name": "V5 外した時に控えを戻さず前の版の最小 (v10) に下げる",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "                buf[H_VERSION..H_VERSION + 4].copy_from_slice(&below.clamp(FILE_VERSION, FILE_VERSION_GEN).to_le_bytes());",
+  "replace": "                buf[H_VERSION..H_VERSION + 4].copy_from_slice(&{ let _ = below; FILE_VERSION }.to_le_bytes());"
+ },
+ {
+  "name": "S20 境より前の entry も区間の pointer を読む (捨てる側と競る)",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        if idx < self.boundary() {\n            return None;\n        }\n        let m = self.sec(idx >> self.shift)?;",
+  "replace": "        let m = self.sec(idx >> self.shift)?;"
+ },
+ {
+  "name": "A2 位置を u32 で切る (2^32 を越えた位置を巡回で潰す)",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "const MAX_POS: u64 = 1 << 56;",
+  "replace": "const MAX_POS: u64 = 1 << 32;"
+ },
+ {
+  "name": "A3 深さを 24 bit に戻す",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "const DEPTH_MASK: u64 = (1 << 56) - 1;",
+  "replace": "const DEPTH_MASK: u64 = (1 << 24) - 1;"
+ },
+ {
+  "name": "A4 取れなかった位置を穴に数えない (繋ぐのが止まる)",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "                self.holes.lock().unwrap_or_else(|p| p.into_inner()).insert(idx);",
+  "replace": ""
+ },
+ {
+  "name": "A10 捨てた後の始まり以下の時刻を寄せない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "let (time, extra) = if self.trimmed() && time <= self.horizon() {",
+  "replace": "let (time, extra) = if false && time <= self.horizon() {"
+ },
+ {
+  "name": "A13 宣言の無い列の file を開く時に消さない",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "            for h in history::hids_on_disk(set.dir()) {\n                if !listed.contains(&h) {",
+  "replace": "            for h in history::hids_on_disk(set.dir()) {\n                if false && !listed.contains(&h) {"
+ },
+ {
+  "name": "B1 宣言が header の語の回収の印を見ない",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "self.vocab.reclaim_enabled() || self.vocab_reclaim_stamped()",
+  "replace": "self.vocab.reclaim_enabled()"
+ },
+ {
+  "name": "B3 書き手で開けない宣言を持ち越して開く",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "                Err(e) if readonly => {",
+  "replace": "                Err(e) if true => {"
+ },
+ {
+  "name": "B4 WAL の無い途中の flush で 「きれい」 を立てる",
+  "file": "crates/enchudb-engine/src/engine.rs",
+  "find": "(self.oplog.is_none() && !self.history_declared())",
+  "replace": "self.oplog.is_none()"
+ },
+ {
+  "name": "B5 外しが持ち主の lock の外で印を倒す",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        let left = owned.iter().any(|c| !t[c.hid as usize].load(Ordering::Acquire).is_null());\n",
+  "replace": "        let left = owned.iter().any(|c| !t[c.hid as usize].load(Ordering::Acquire).is_null());\n        drop(owned);\n"
+ },
+ {
+  "name": "B6 宣言のある DB を replica にする",
+  "file": "crates/enchudb-engine/src/engine.rs",
+  "find": "        if on && self.hist.any_declared() {",
+  "replace": "        if false {"
+ },
+ {
+  "name": "B7 再生が語の番号を付け替えても前の番号の entry を残す",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "            h.void_at(slot, eid, history::pack(hlc), old);",
+  "replace": "            let _ = old;"
+ },
+ {
+  "name": "B8 宣言を書けなくても宣言する",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "        if let Err(e) = self.persist_hist_decls() {\n            self.hist.remove(id);",
+  "replace": "        if let Err(e) = Ok::<(), String>(()) {\n            self.hist.remove(id);"
+ },
+ {
+  "name": "B8 宣言を書けなくても外す",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "        let r = self.persist_hist_decls();",
+  "replace": "        let r = Ok::<(), String>(()); let _ = self.persist_hist_decls();"
+ },
+ {
+  "name": "B9 写す時に hist/ を後に写す",
+  "file": "crates/enchudb-engine/src/engine.rs",
+  "find": "entries.sort_by_key(|e| e.file_name() != \"hist\");",
+  "replace": "entries.sort_by_key(|e| e.file_name() == \"hist\");"
+ },
+ {
+  "name": "B13 engine の時計の書き込みが WAL の時計を進めない",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "            let t = h.now();\n            if let Some(w) = self.oplog.as_ref() {",
+  "replace": "            let t = h.now();\n            if let Some(w) = self.oplog.as_ref().filter(|_| false) {"
+ },
+ {
+  "name": "B2 history_now_ms が確定の線の ms をそのまま返す",
+  "file": "crates/enchudb-schema/src/lib.rs",
+  "find": "        Ok(ms_of_hist_time(t.saturating_add(1)).saturating_sub(1))",
+  "replace": "        Ok(ms_of_hist_time(t))"
+ },
+ {
+  "name": "B2 history_now_ms が時計を進めない",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "            if t > h.clock() {",
+  "replace": "            if false {"
+ },
+ {
+  "name": "B10 端が逆の期間を空にしない",
+  "file": "crates/enchudb-schema/src/lib.rs",
+  "find": "        if self.to_ms.is_some_and(",
+  "replace": "        if false && self.to_ms.is_some_and("
+ },
+ {
+  "name": "B11 先の ms を飽和させない",
+  "file": "crates/enchudb-schema/src/lib.rs",
+  "find": "    if ms >= HIST_MS_MAX {",
+  "replace": "    if false {"
+ },
+ {
+  "name": "B12 断られた .history() の前の列の宣言を残す",
+  "file": "crates/enchudb-schema/src/lib.rs",
+  "find": "                    for h in added {",
+  "replace": "                    for h in added.into_iter().take(0) {"
+ },
+ {
+  "name": "A5 始まりを境の後に上げる (間の読みが値なしを返す)",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        self.horizon.fetch_max(h, Ordering::AcqRel);\n        self.settled.fetch_max(h, Ordering::AcqRel);\n",
+  "replace": ""
+ },
+ {
+  "name": "A6 並びの世代を比べない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        if self.deck_gen.load(Ordering::SeqCst) != g0 {\n            return 0;",
+  "replace": "        if false {\n            return 0;"
+ },
+ {
+  "name": "A8 繋ぎ直しの seqlock を見ない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "            if s0 & 1 == 0 {\n                let r = f();\n                std::sync::atomic::fence(Ordering::Acquire);\n                if self.relink_seq.load(Ordering::Relaxed) == s0 {",
+  "replace": "            if true {\n                let r = f();\n                std::sync::atomic::fence(Ordering::Acquire);\n                if true {"
+ },
+ {
+  "name": "A9 印より前を書き直す前に hlog に載せない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        self.note_relink(also)?;",
+  "replace": ""
+ },
+ {
+  "name": "A10 latest_value が土台を見ない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "            // 鎖の entry を全部捨てた identity: 最新は土台\n            None => self.base_of(eid)",
+  "replace": "            None => None::<BaseRec>"
+ },
+ {
+  "name": "C1 戻した印が境より前でも印の heads から続ける",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "if rm != u64::MAX && rm >= self.boundary() {",
+  "replace": "if rm != u64::MAX {"
+ },
+ {
+  "name": "C6 開く時に糸なしの entry の jump を場所として読む",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "            let slot = slot_of(e.eid);\n            by_slot",
+  "replace": "            let slot = if e.flags & flag::LAZY != 0 { e.jump as u32 } else { slot_of(e.eid) };\n            by_slot"
+ },
+ {
+  "name": "C6 開く時に糸なしの entry の jump を場所に戻さない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "if e.flags & flag::LAZY != 0 && e.jump == u64::from(slot_of(e.eid)) {",
+  "replace": "if e.flags & flag::LAZY != 0 {"
+ },
+ {
+  "name": "C6 lock の下の書き直しで汚れの印を flags より前に付ける",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "            #[cfg(test)]\n            if let Some(f) = self.test_rewrite_mid.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {\n                f(self);\n            }\n            AtomicU64::from_ptr(p as *mut u64).store(fd_of(e.flags, e.depth), Ordering::Release);\n            m.mark_dirty(off, ENTRY);",
+  "replace": "            m.mark_dirty(off, ENTRY);\n            #[cfg(test)]\n            if let Some(f) = self.test_rewrite_mid.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {\n                f(self);\n            }\n            AtomicU64::from_ptr(p as *mut u64).store(fd_of(e.flags, e.depth), Ordering::Release);"
+ },
+ {
+  "name": "C4 開く時の繋ぎ直しの失敗で stale を立てない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        if let Err(e) = &r {\n            // heads は空にした後の途中: 読みは答えず、 書き出しは heads の file を置かない (レビュー 2 回目 C4)\n            self.link_failed(e);\n        }",
+  "replace": ""
+ },
+ {
+  "name": "C8 土台だけの前の住人への書き込みを鎖の頭にする",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "                    if hc.is_some_and(|(_, h)| h.eid != eid) {\n                        // 前の住人 (鎖の頭は今の住人): 頭にはできない。 足した後にその場所を繋ぎ直す (レビュー 2 回目 C8)\n                        disordered = true;\n                    }",
+  "replace": ""
+ },
+ {
+  "name": "C8 住人の順に土台の時刻を入れない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": ".or_insert_with(|| self.base_of(eid).map_or(t, |b| b.time.min(t)));",
+  "replace": ".or_insert(t);"
+ },
+ {
+  "name": "C2 境の入れ替えで値の索引の世代を上げない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "            self.deck_gen.fetch_add(1, Ordering::SeqCst);\n            self.trim.swap(",
+  "replace": "            self.trim.swap("
+ },
+ {
+  "name": "C2 始まり以前の土台より前の entry も差分にする",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "            if e.time <= hz && self.base_of(e.eid).is_some_and(|b| b.time >= e.time) {\n                continue;\n            }",
+  "replace": ""
+ },
+ {
+  "name": "C3 値の索引を lock の外で作り直し続ける",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "self.observe_e_with(&[v], tries > 2);",
+  "replace": "self.observe_e_with(&[v], false);"
+ },
+ {
+  "name": "C7 入れ替えた前の Trimmed をすぐ放す",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "            self.retired_trims.lock().unwrap_or_else(|p| p.into_inner()).push(old as usize);",
+  "replace": "            drop(unsafe { Box::from_raw(old) });"
+ },
+ {
+  "name": "C5 readonly の読みが書き手の process の書き換えの数を見ない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "let seq = if self.readonly { self.shared_relink_seq() } else { &self.relink_seq };",
+  "replace": "let seq = &self.relink_seq;"
+ },
+ {
+  "name": "C5 書き換えの始めに header の数を上げない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        if let Some(s) = shared {\n            s.fetch_add(1, Ordering::Relaxed);\n        }\n        std::sync::atomic::fence",
+  "replace": "        std::sync::atomic::fence"
+ },
+ {
+  "name": "D1 file が無い / 壊れた宣言で書き手が開くのを断る",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof) => {",
+  "replace": "Err(e) if false => {"
+ },
+ {
+  "name": "D2 WAL の無い宣言で 「きれい」 の印を倒さない",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "            if self.oplog.is_none() {\n                self.himo_reg.mark_index_clean(false);",
+  "replace": "            if false {\n                self.himo_reg.mark_index_clean(false);"
+ },
+ {
+  "name": "D3 版数の無い 「遅くとも」 を列の時計の次にする (壁時計を見ない)",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "None => (h.tick().max(wall), flag::OBSERVED),",
+  "replace": "None => (h.tick(), flag::OBSERVED),"
+ },
+ {
+  "name": "D4 settle_now が名を挙げた列の時計だけを進める",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "            for c in self.hist.cols() {\n                if t > c.clock() {\n                    c.advance_clock(t);\n                }\n            }",
+  "replace": "            if t > h.clock() {\n                h.advance_clock(t);\n            }"
+ },
+ {
+  "name": "D10 始まりを宣言した ms の途中にする",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "        let horizon = history::pack(next) - 1;",
+  "replace": "        let horizon = history::pack(Hlc { wall: ms, logical: 0, peer: 0 });"
+ },
+ {
+  "name": "D11 語を入れ直せない再生でも履歴を足す",
+  "file": "crates/enchudb-engine/src/engine.rs",
+  "find": "let word_lost = renamed_from.is_some() && value == u64::from(u32::MAX);",
+  "replace": "let word_lost = false;"
+ },
+ {
+  "name": "D8 外し終えた後に version を戻せないと Err を返す",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "        if let Err(e) = stamped {\n            eprintln!(\"warning: drop_history: dropped, but the file version could not be set back yet ({e}); it is set back the next time a writer opens the DB\");\n        }\n        Ok(true)",
+  "replace": "        stamped.map_err(|e| format!(\"drop_history: dropped, but the file version could not be set back: {e}\"))?;\n        Ok(true)"
+ },
+ {
+  "name": "C9 「繋ぎ直した」 を繋ぎ直すたびに置く",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "if self.readonly || self.relink_noted.load(Ordering::Acquire) {",
+  "replace": "if self.readonly {"
+ },
+ {
+  "name": "C9 印を取る時に 「繋ぎ直した」 の控えを倒さない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "            self.relink_noted.store(false, Ordering::Release);\n            // (場所, 糸)",
+  "replace": "            // (場所, 糸)"
+ },
+ {
+  "name": "C9 heads の場所の最大を読んで越える時の比べを 1 つずらす",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "if self.heads.hi.load(Ordering::Relaxed) <= u64::from(slot) {",
+  "replace": "if self.heads.hi.load(Ordering::Relaxed) < u64::from(slot) {"
+ },
+ {
+  "name": "C9 区間の表をなめる範囲を 1 つ狭める",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        let lo = (self.boundary() >> self.shift).max(hi.saturating_sub(MAX_SECTIONS - 1));",
+  "replace": "        let lo = (self.boundary() >> self.shift).max(hi.saturating_sub(MAX_SECTIONS - 1)) + 1;"
+ }
+]

@@ -1,6 +1,6 @@
 [package]
 name = "enchudb-engine"
-version = "0.39.0"
+version = "0.40.0"
 edition = "2024"
 rust-version = "1.89"   # std::fs::File::lock (#133 Windows 対応)
 description = "EnchuDB engine — 紐ベース円柱エンジン本体。WAL / BlobStore / HLC primitive / keys / ACL まで含む、単独 DB として動く層。"
@@ -11,6 +11,8 @@ repository = "https://github.com/mutafika/enchudb"
 [features]
 # 電源断の模擬 (テスト専用、 tests/power_loss.rs)。 enchudb-oplog の crashsim を引く。
 crashsim = ["enchudb-oplog/crashsim"]
+# 列の履歴の測りの数え口 (examples/column_history_*.rs)。 宣言の無い DB の比べは同じ example を前の版の tree でも build するので、 数え口は feature で分ける
+column-history-bench = []
 # AsyncBlobStore trait + tokio-based default adapter。
 # S3 / HTTP / 遠隔ストア向け。引かない限り tokio / async-trait は依存に入らない。
 async-blob = ["dep:async-trait", "dep:tokio"]

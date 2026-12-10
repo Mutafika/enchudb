@@ -3,6 +3,100 @@
 EnchuDB の主要 release ごとの変更を時系列で記録。 0.x 段階につき **semver 厳密
 ではない**が、 patch (z) は非 breaking、 minor (y) は API/format 変更を含む方針。
 
+## 0.40.0 — 2026-12-10
+
+minor。 列の履歴 (system-versioned の列、 sync しない DB だけ) を足す (#1083)。 **履歴を宣言した DB だけ file version 16** になり
+0.39.0 以前の binary で開けない (戻す手順は下の 「互換」)。 宣言の無い DB は 1 byte も変わらず、 oplog v5・wire 形式・既存の公開 API は
+0.39.0 と同じ。
+
+### Added: 列の履歴 (system-versioned の列)
+
+列ごとに変更を全部残し、 過去の時点で読む。 読みの形は SQL:2011 の system-versioned table (`FOR SYSTEM_TIME AS OF / BETWEEN /
+FROM ... TO / ALL`) と MariaDB の `DELETE HISTORY ... BEFORE SYSTEM_TIME`。 時刻は UNIX epoch の ms。 sync しない DB だけ。
+
+- 宣言: engine の `Engine::declare_history(col)` / `drop_history(col)` / `history_declarations()`、 schema の
+  `TableBuilder::history(col)` (表を作る時。 外すのは engine の `drop_history`)。 履歴は宣言した時から (既に値のある行は
+  その値から始まる)。 それより前を聞くと `TemporalError::BeforeHistoryStart`。 WAL は要らない (WAL の無い書き込みは engine の時計で刻む)
+- 読み: 1 行の時点 t の値 (`Engine::value_at` / schema の `for_system_time_as_of(t).get(eid, col)`)、 時点 t にその値だった行の集合
+  (`pull_at` / `.where_eq(col, v)`、 後で消えた行も入る)、 1 行の版の並び (`history` / `for_system_time_all()` /
+  `for_system_time_between(t1, t2)` / `for_system_time_from_to(t1, t2)` の `.versions(eid, col)`: 値・`sys_start_ms`・`sys_end_ms`・
+  消えたか)。 版は列ごと (SQL:2011 は行ごと。 行の時点 t の版 = 各列の時点 t の版)。 版に 「誰が」 は持たない (要るならアプリの列に
+  履歴を付ける)
+- 確定の線: `Engine::history_clock(col)` / schema の `history_now_ms(col)` (engine は `Engine::history_settle_now(col)`)。 この時刻
+  以下の時点の答えは後から変わらない (書きかけの書き込みがある間、 壁時計より数 ms 遅れうる)。 `history_now_ms` は ms の単位で、
+  同じ ms の後の書き込みも入らない (宣言した列の時計と WAL の時計を次の ms へ進めてから取る)。 その副作用で、 直後に同じ ms に
+  書いた変更は次の ms の時刻で刻まれる (壁時計より最大 1 ms 先): 自分の書き込みを `SystemTime::now()` の ms で問うと見えないことが
+  ある (書いた後に `history_now_ms` を取り直す)。 履歴の始まりは宣言した ms の終わり (宣言の直後に書き込みの無い列の今も始まり以後)
+- `for_system_time_between` / `from_to` の端が逆なら空 (SQL:2011 の ASYMMETRIC)。 表せない先の ms (2^44 − 1 以上) は今の値
+- 古い履歴を捨てる: `Engine::delete_history_before(col, t)` / schema の `Table::delete_history_before(t_ms)`。 残す長さは DB が持た
+  ない (いつ・どれだけはアプリ)。 entry 約 100 万件の区間ごとに頭から捨てるので、 t より少し古い版が残りうる (`history_starts_at`
+  が今の始まり)。 書き手は止めない
+- 写し: `copy_to` / `snapshot_export` は `hist/` を写し、 写し先の `tables` に宣言 (`HIS1`) を書く。 写し先は写した時点の
+  本体と履歴が揃う (書き手と並べて取っても、 写し先の各行の履歴の最新 = 写し先の cell)
+- 電源断・落ちた後に開く時は、 履歴の糸 (同じ行の鎖・行ごとの最新・値の行集合) を 「ここまで作った」 印から戻し、 WAL の再生の後に
+  cell と突き合わせる。 cell と違う行は cell の値を 「遅くとも」 の印 (`uncertain`) 付きで足す (時刻は cell の版数、 無ければ
+  列の時計の次と開いた時の壁時計の遅い方)
+- readonly の process は、 生きた書き手と並んでも履歴を揃った形で読む (書き手が行の鎖を繋ぎ直す間は待つ。 書き換えの数を
+  entry の file の header に置く)
+- WAL の無い DB で宣言した後は、 `flush` / `flush_clean` が 「きれい」 の印を立てない (印を立てるのは engine を落とす時): `flush_clean`
+  で終えて engine を落とさない process の次の open は、 紐名の索引の作り直しと履歴の突き合わせ (表の行 × 宣言した列) を払う
+- 断る (宣言が理由付きの `Err`): sync する DB (`enable_sync`、 ホストも)、 Leaf の列、 語を回収する DB (`vocab_reclaim`) の Tag の
+  列 (同じ session で `enable_vocab_reclaim` を呼んだ後も)、 packed / memory の DB、 replica (宣言のある DB は replica で開けず、
+  `set_replica_mode(true)` は panic)、 wasm (wasm は build はできて、 宣言が断る)。 readonly で開いた process は、 書き手がきれいに
+  閉じていない間は履歴の読みが `Unavailable` (今の値の読みは今まで通り)
+- 宣言 / 外しは `tables` を書けなければ何も変えずに `Err`。 外しが宣言・列・file を外した後に version を戻せなかった時は `Ok` (警告を
+  出し、 次に書き手で開いた時に戻す)
+- 開く時に使えない宣言は持ち越す (読みは `Unavailable`、 `drop_history` で外して宣言し直せる): 列の file が無い / 壊れた (backup が
+  `hist/` を落とした・magic / 版 / 土台の file が壊れた)、 条件に合わない列 (型・語の回収・sync・表)。 書き手で開くのを断るのは、 file が
+  在って開けない時 (EMFILE / ENOMEM / EIO 等) だけ (宣言は捨てない。 原因を直して開き直す)
+
+### 互換
+
+- **宣言のある DB は file version 16** (`header.seg`)。 0.39.0 以前の binary は開かない (`unsupported EnchuDB file version 16`)。
+  旧 binary に開かせると書き込みを履歴に足さず、 `tables` を書き直す時に宣言 (`HIS1`) を落としうるため
+- 上げる前の version を header の 108 byte 目 (u32) に控える。 宣言のある間に他の理由で上がる印 (v15 の世代など) は控えの方を
+  上げる。 宣言を全部外す (`drop_history`) と控えた version に戻し、 欄を 0 に戻す。 **宣言の無い DB は 1 byte も変わらない**
+  (version も 108 の欄も、 `tables` の形も)
+- 旧 binary に戻す手順: 宣言を全部 `drop_history` してから閉じる。 `hist/` の file は消え、 `tables` から宣言が落ち、 version が
+  宣言の前に戻る。 0.38.2 の binary で、 v16 の DB を断り、 外して閉じた後の DB を開いて書けることを確かめた
+- v16 を刻んだ後・宣言を `tables` に書く前に落ちた DB や、 外した後に version を戻せなかった DB (宣言の無い v16) は、 この版の
+  書き手で 1 度開けば控えへ戻る
+
+### 値段
+
+命令数は cachegrind / callgrind (x86 VM 4 vCPU、 `column_history_ir`: 行 10 万、 Number の列 3 本、 書き手 1 本、 回数 N と 2N の差、
+3 回の中央値)。 「全 thread」 は繋ぐ係と WAL の裏の thread も込み。 WAL 付きの数は裏の thread の働く時機で ±100 ほど揺れる。
+
+| 1 回あたりの命令数 | v0.39.0 | 宣言の無い DB | 宣言した列 (書き手 / 全 thread) |
+|---|---|---|---|
+| `get_by_id` | 99 | 100 | 100 / 100 |
+| 1 列の書き換え、 WAL なし | 794 | 813 | 1166 / 1581 |
+| 1 列の書き換え、 WAL 付き | 1664 | 1708 〜 1786 | 1986 / 2400 |
+| insert (3 列)、 WAL なし | 3146 | 3160 | 3652 / 4089 |
+| insert (3 列)、 WAL 付き | 5746 | 5548 〜 5826 | 6164 / 6690 |
+| 削除 (3 列)、 WAL なし | 2400 | 2491 | 3010 / 3417 |
+| 削除 (3 列)、 WAL 付き | 3511 | 3608 〜 3743 | 4097 / 4504 |
+
+- 宣言した列の書き換えの上乗せ (全 thread): WAL なし +1014 → +768、 WAL 付き +869 → +692 (この版で減らした分: 書き込みの時刻は
+  clock を 1 回読むだけ、 列を掴む道を書き込みの道に畳む、 heads を変えた場所を bit で控えて書き出しで並べ替えない、 「繋ぎ直した」
+  の fsync を印の間に 1 回、 区間の表の mod → mask)。 残りは entry を足す (書き手 約 350) と繋ぐ係 (約 400)
+- 宣言の無い DB: WAL なしの書き換え +2.4%、 insert +0.4%、 削除 +3.8% (列の外しの道に宣言の有無の読みが 2 回)。 読みは同じ
+- 時間 (v0.39.0 と交互に 5 run、 行 100 万、 中央値。 VM の揺れが ±10%): 書き込み 847 → 794 ns、 読み 19.6 → 18.7 ns、 値 1 つの
+  行の束 15.1 → 15.5 µs、 開く 0.7 → 0.6 ms
+- 宣言した列 (3 run): 書き換えの上乗せ 82〜112 ns (値の行集合を見た後 94〜178 ns。 時間は揺れが大きいので命令数で見る)。 disk は
+  変更 1 回 64 B (測りで 64.1 B) と行ごとの最新 48 B / 行 (heads は場所 2^16 ごとの塊を初めて書く時に作る)
+- 時点 t の 1 行 0.39〜0.42 µs、 時点 t の値の行集合 (約 1000 行) 26〜35 µs、 値を最初に見た時だけ並びを作る 69〜85 ms、 宣言 1 回
+  (100 万行) 208〜248 ms、 entry 240 万件の DB を開く 8〜12 ms
+- 別の機械で確かめ (Linux arm64 の VM、 cachegrind、 全 thread、 行 10 万、 回数 N と 2N の差): 1 列の書き換えは v0.39.0 → 宣言の無い DB
+  → 宣言した列が WAL なし 773 → 798 → 1583、 場所を使い回した DB 866 → 892 → 1710、 WAL 付き 1673 → 1718 → 2530。 `get_by_id` は
+  93 / 93 / 93 (使い回した DB 126 / 126 / 126)。 宣言した列の上乗せ +810〜857 は x86 の数と同じ水準、 宣言の無い DB は +2.7〜3.2%
+- 書き手 8 本では entry の場所を取る取り合いの上乗せがある (既知の値段。 直すなら WAL に積む所で場所を決める形)
+
+### 外す物 (この版では作らない)
+
+- sync する DB の履歴 (受けた書き込みの時刻・LWW で負けた書き込みの扱い・peer の間の始まりの揃えが要る)
+- Leaf の列、 語を回収する DB の Tag の列、 packed / memory の DB
+
 ## 0.39.0 — 2026-12-10
 
 minor。 sync する v15 の DB の `prev.seg` の形が `PRV5` に変わる (#1075、 下の Changed。 書ける open が前の形から上げる)。 本体の

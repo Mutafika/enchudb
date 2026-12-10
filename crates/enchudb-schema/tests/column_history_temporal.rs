@@ -1,0 +1,243 @@
+//! 列の履歴: schema の時点の読み (SQL:2011 の `FOR SYSTEM_TIME AS OF` / `BETWEEN` / `FROM … TO` / `ALL`)。 時刻は ms。
+
+use enchudb_schema::{Database, RowVersion, TemporalError, Value};
+
+fn tmp(tag: &str) -> String {
+    let p = std::env::temp_dir().join(format!("enchu_temporal_{}_{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&p);
+    p.to_str().unwrap().to_string()
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64
+}
+
+/// 今の ms を返し、 次の ms に進むまで待つ (前の書き込みは返した ms 以前、 後の書き込みはそれより後)。
+fn tick() -> u64 {
+    let a = now_ms();
+    while now_ms() <= a {
+        std::thread::sleep(std::time::Duration::from_micros(200));
+    }
+    a
+}
+
+fn text(s: &str) -> Option<Value> {
+    Some(Value::Text(s.into()))
+}
+
+#[test]
+fn as_of_between_and_all() {
+    let path = tmp("basic");
+    let mut db = Database::create(&path).unwrap();
+    let declared_ms = now_ms();
+    db.table("ticket").number("id").tag("status").number("prio").number("note").primary_key("id").history("status").history("prio").build().unwrap();
+    let t = db.get_table("ticket").unwrap();
+    let a = t.insert().set("id", 1).set("status", "open").set("prio", 3).commit().unwrap();
+    let b = t.insert().set("id", 2).set("status", "open").set("prio", 1).commit().unwrap();
+    let c = t.insert().set("id", 3).set("status", "open").set("prio", 2).commit().unwrap();
+    let t0 = tick();
+    t.entity(a).set("status", "closed").commit().unwrap();
+    t.entity(b).set("prio", 5).commit().unwrap();
+    let t1 = tick();
+    t.entity(c).delete().unwrap();
+    t.entity(b).set("status", "closed").commit().unwrap();
+    let t2 = tick();
+
+    // AS OF: 1 行
+    let then = t.for_system_time_as_of(t0);
+    assert_eq!(then.get(a, "status").unwrap(), text("open"));
+    assert_eq!(then.get(b, "prio").unwrap(), Some(Value::Number(1)));
+    assert_eq!(then.get_many(c, &["status", "prio"]).unwrap(), vec![text("open"), Some(Value::Number(2))]);
+    assert_eq!(t.for_system_time_as_of(t1).get(a, "status").unwrap(), text("closed"));
+    // 消えた行も前の eid で読める
+    assert_eq!(t.for_system_time_as_of(t1).get(c, "status").unwrap(), text("open"));
+    assert_eq!(t.for_system_time_as_of(t2).get(c, "status").unwrap(), None);
+
+    // AS OF: その時に値だった行
+    let sorted = |mut v: Vec<u64>| {
+        v.sort();
+        v
+    };
+    assert_eq!(sorted(then.where_eq("status", "open").unwrap()), sorted(vec![a, b, c]));
+    assert_eq!(t.for_system_time_as_of(t1).count_eq("status", "open").unwrap(), 2);
+    assert_eq!(t.for_system_time_as_of(t2).where_eq("status", "open").unwrap(), Vec::<u64>::new());
+    assert_eq!(sorted(t.for_system_time_as_of(t2).where_eq("status", "closed").unwrap()), sorted(vec![a, b]));
+    // 辞書に無い語はどの時点にも無い
+    assert_eq!(then.count_eq("status", "nope").unwrap(), 0);
+
+    // ALL: 版の並び (期間 [start, end))
+    let vs = t.for_system_time_all().versions(b, "status").unwrap();
+    assert_eq!(vs.len(), 2, "{vs:?}");
+    assert_eq!(vs[0].value, text("open"));
+    assert_eq!(vs[1].value, text("closed"));
+    assert_eq!(vs[0].sys_end_ms, Some(vs[1].sys_start_ms));
+    assert_eq!(vs[1].sys_end_ms, None);
+    assert!(vs[1].sys_start_ms > t1 && vs[1].sys_start_ms <= t2);
+    let vc = t.for_system_time_all().versions(c, "status").unwrap();
+    assert!(vc.last().unwrap().deleted && vc.last().unwrap().value.is_none(), "{vc:?}");
+
+    // BETWEEN (両端を含む) / FROM … TO (終わりを含まない)
+    let change = vs[1].sys_start_ms;
+    let between = t.for_system_time_between(t0, change).versions(b, "status").unwrap();
+    assert_eq!(between.len(), 2, "BETWEEN は終わりの時刻に始まる版を含む");
+    let from_to = t.for_system_time_from_to(t0, change).versions(b, "status").unwrap();
+    assert_eq!(from_to.len(), 1, "FROM … TO は終わりの時刻に始まる版を含まない");
+    assert_eq!(from_to[0].value, text("open"));
+    let later = t.for_system_time_between(t2, t2 + 10).versions(b, "status").unwrap();
+    assert_eq!(later.iter().map(|v| v.value.clone()).collect::<Vec<_>>(), vec![text("closed")]);
+
+    // 宣言していない列 / 宣言より前
+    assert!(matches!(then.get(a, "note"), Err(TemporalError::NoHistory(c)) if c == "note"));
+    assert!(matches!(t.for_system_time_as_of(1).get(a, "status"), Err(TemporalError::BeforeHistoryStart { .. })));
+    assert!(matches!(t.for_system_time_as_of(1).where_eq("status", "nope"), Err(TemporalError::BeforeHistoryStart { .. })));
+    let starts = t.history_starts_at("status").unwrap();
+    assert!(starts >= declared_ms && starts <= t0, "履歴の始まり {starts}");
+    let e = t.for_system_time_as_of(starts - 1).get(a, "status").unwrap_err();
+    assert!(e.to_string().contains("before the kept history"), "{e}");
+    assert!(matches!(then.get(a, "nope"), Err(TemporalError::Schema(_))));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&path);
+}
+
+/// `DELETE HISTORY … BEFORE SYSTEM_TIME`: 古い版を区間ごと捨てた後、 始まりより前は BeforeHistoryStart、 始まり以後の答えは前と同じ。 各行の
+/// 最初の版は `from_history_start` (本当の時刻のまま)。
+#[test]
+fn delete_history_before() {
+    let path = tmp("delete");
+    let mut db = Database::create(&path).unwrap();
+    db.table("acct").number("id").number("balance").primary_key("id").build().unwrap();
+    // 区間を小さく (16 件) して宣言する (schema の `.history()` は既定の大きさ: entry 100 万件ほど)
+    db.engine().declare_history_with_sections("acct.balance", 4).unwrap();
+    let t = db.get_table("acct").unwrap();
+    let rows: Vec<u64> = (0..4).map(|i| t.insert().set("id", i).set("balance", 100).commit().unwrap()).collect();
+    let mut marks = Vec::new();
+    for k in 0..12i64 {
+        for &e in &rows {
+            t.entity(e).set("balance", 100 + k * 10 + (e as i64 % 3)).commit().unwrap();
+        }
+        marks.push(tick());
+    }
+    let before: Vec<Vec<Option<Value>>> = marks.iter().map(|&m| rows.iter().map(|&e| t.for_system_time_as_of(m).get(e, "balance").unwrap()).collect()).collect();
+    assert_eq!(t.delete_history_before(marks[6]).unwrap(), 1);
+    let starts = t.history_starts_at("balance").unwrap();
+    assert!(starts <= marks[6], "始まり {starts} は ms {} 以前", marks[6]);
+    for (i, &m) in marks.iter().enumerate() {
+        for (j, &e) in rows.iter().enumerate() {
+            match t.for_system_time_as_of(m).get(e, "balance") {
+                Ok(v) => assert_eq!(v, before[i][j], "時点 {i} 行 {j}"),
+                Err(TemporalError::BeforeHistoryStart { starts_at_ms }) => assert!(m < starts_at_ms && starts_at_ms == starts),
+                Err(x) => panic!("{x}"),
+            }
+        }
+    }
+    let vs: Vec<RowVersion> = t.for_system_time_all().versions(rows[0], "balance").unwrap();
+    assert!(vs[0].from_history_start && vs.iter().skip(1).all(|v| !v.from_history_start), "{vs:?}");
+    assert!(vs.len() < 13, "古い版が残った: {vs:?}");
+    assert_eq!(vs.last().unwrap().value, Some(Value::Number(100 + 110)));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&path);
+}
+
+/// README の例をそのまま回す: 挿した後の `history_now_ms` の時点は、 すぐ後 (同じ ms) の書き換えを含まない (前は確定の線の ms を
+/// そのまま返し、 `as_of` がその ms の終わりまでを含むので、 同じ ms の書き換えが見えた: レビュー B2)。
+#[test]
+fn readme_example_history_now_ms() {
+    for round in 0..30 {
+        let path = tmp(&format!("readme{round}"));
+        let mut db = Database::create(&path).unwrap();
+        db.table("ticket").number("id").tag("status").number("prio").primary_key("id").history("id").history("status").build().unwrap();
+        let t = db.get_table("ticket").unwrap();
+        let a = t.insert().set("id", 1).set("status", "open").set("prio", 3).commit().unwrap();
+        let before = t.history_now_ms("status").unwrap();
+        t.entity(a).set("status", "closed").commit().unwrap();
+        assert_eq!(t.for_system_time_as_of(before).get(a, "status").unwrap(), text("open"), "round {round}");
+        assert_eq!(t.for_system_time_as_of(before).where_eq("status", "open").unwrap(), vec![a], "round {round}");
+        drop(t);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+}
+
+/// `history_now_ms` 以下の時点の答えは、 その後すぐに書いても変わらない。
+#[test]
+fn answers_up_to_history_now_ms_do_not_change() {
+    let path = tmp("nowstable");
+    let mut db = Database::create(&path).unwrap();
+    db.table("c").number("id").number("n").primary_key("id").history("n").build().unwrap();
+    let t = db.get_table("c").unwrap();
+    let a = t.insert().set("id", 1).set("n", 0).commit().unwrap();
+    for k in 1..200i64 {
+        let now = t.history_now_ms("n").unwrap();
+        let seen = t.for_system_time_as_of(now).get(a, "n").unwrap();
+        t.entity(a).set("n", k).commit().unwrap();
+        assert_eq!(t.for_system_time_as_of(now).get(a, "n").unwrap(), seen, "k {k}: 時点 {now} の答えが後の書き込みで変わった");
+    }
+    // 壁時計が最後の書き込みの ms を過ぎれば、 その書き込みも入る
+    tick();
+    tick();
+    let now = t.history_now_ms("n").unwrap();
+    assert_eq!(t.for_system_time_as_of(now).get(a, "n").unwrap(), Some(Value::Number(199)));
+}
+
+/// 端が逆の期間 (BETWEEN の to < from、 FROM-TO の to <= from) は空 (SQL:2011 の ASYMMETRIC: レビュー B10)。 表せない先の ms は今の値
+/// (前は wall << 20 があふれて小さい時刻になり、 始まりより前として断った: レビュー B11)。
+#[test]
+fn reversed_ranges_and_far_future_times() {
+    let path = tmp("reversed");
+    let mut db = Database::create(&path).unwrap();
+    db.table("c").number("id").number("n").primary_key("id").history("n").build().unwrap();
+    let t = db.get_table("c").unwrap();
+    let a = t.insert().set("id", 1).set("n", 1).commit().unwrap();
+    // 変わらない行: 1 つの版が逆の端の両方にまたがる
+    let b = t.insert().set("id", 2).set("n", 9).commit().unwrap();
+    let t0 = tick();
+    t.entity(a).set("n", 2).commit().unwrap();
+    let t1 = tick();
+    assert_eq!(t.for_system_time_between(t0, t1).versions(b, "n").unwrap().len(), 1);
+    assert_eq!(t.for_system_time_between(t1, t0).versions(b, "n").unwrap(), Vec::<RowVersion>::new());
+    assert_eq!(t.for_system_time_from_to(t1, t0).versions(b, "n").unwrap(), Vec::<RowVersion>::new());
+    assert_eq!(t.for_system_time_from_to(t0, t0).versions(b, "n").unwrap(), Vec::<RowVersion>::new());
+    assert_eq!(t.for_system_time_between(t0, t1).versions(a, "n").unwrap().len(), 2);
+    assert_eq!(t.for_system_time_between(t1, t0).versions(a, "n").unwrap(), Vec::<RowVersion>::new());
+    assert_eq!(t.for_system_time_from_to(t1, t0).versions(a, "n").unwrap(), Vec::<RowVersion>::new());
+    assert_eq!(t.for_system_time_from_to(t1, t1).versions(a, "n").unwrap(), Vec::<RowVersion>::new());
+    assert_eq!(t.for_system_time_between(t1, t1).versions(a, "n").unwrap().len(), 1, "BETWEEN の両端が同じ時点は 1 点");
+    for ms in [u64::MAX, 1 << 44, (1 << 44) - 1, 1 << 50] {
+        assert_eq!(t.for_system_time_as_of(ms).get(a, "n").unwrap(), Some(Value::Number(2)), "ms {ms}");
+    }
+}
+
+/// `.history()` の途中の列で断られたら、 前の列の宣言も残さない (レビュー B12)。
+#[test]
+fn a_refused_history_column_undoes_the_earlier_ones() {
+    let path = tmp("partial");
+    let mut db = Database::create(&path).unwrap();
+    db.engine().enable_vocab_reclaim().unwrap();
+    let r = db.table("ticket").number("id").tag("status").primary_key("id").history("id").history("status").build();
+    assert!(r.is_err(), "語を回収する DB の Tag 列に履歴を付けた");
+    assert_eq!(db.engine().history_declarations(), Vec::<String>::new(), "断った build の前の列の宣言が残った");
+}
+
+/// 宣言の直後で書き込みの無い列の `history_now_ms` (readonly の process も) は始まりより前にならず、 その時点を問える (前は始まりの
+/// ms の前を返し、 `as_of` が `BeforeHistoryStart` になった: レビュー 2 回目 D10)。
+#[test]
+fn history_now_ms_right_after_declaring() {
+    for round in 0..20 {
+        let path = tmp(&format!("d10_{round}"));
+        let mut db = Database::create(&path).unwrap();
+        db.table("c").number("id").number("n").primary_key("id").history("n").build().unwrap();
+        let ro = Database::open_readonly(&path).unwrap();
+        let rt = ro.get_table("c").unwrap();
+        let now = rt.history_now_ms("n").unwrap();
+        assert!(now >= rt.history_starts_at("n").unwrap(), "round {round}: 今 {now} が始まりより前");
+        assert!(rt.for_system_time_as_of(now).where_eq("n", 0).is_ok(), "round {round}: 今 {now} を問えない");
+        let t = db.get_table("c").unwrap();
+        let wnow = t.history_now_ms("n").unwrap();
+        assert!(t.for_system_time_as_of(wnow).where_eq("n", 0).is_ok(), "round {round}: 書き手の今 {wnow} を問えない");
+        drop(rt);
+        drop(ro);
+        drop(t);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+}

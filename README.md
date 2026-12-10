@@ -165,6 +165,39 @@ db.cursor_set("adults", Cursor { kind: CURSOR_ANSWER, pos: version, hlc: None })
 - The oplog keeps writes in order: after a crash the replayed DB never has the position without the rows written before it. The other way round (rows without the position) can happen and means "process that batch again".
 - The same table holds changefeed positions: `Cursor { kind: CURSOR_CHANGEFEED, pos }` where `pos` is the next number to receive (`first + records.len()` from the last `on_changes_at`), passed to `add_change_listener_from` after a restart. Writes to local-only tables (`_cursors` included) are not handed to change listeners, so storing the position inside `on_changes_at` does not feed itself back into the stream.
 
+### Column history (system-versioned columns)
+
+Declare `.history(col)` on a column and every change to it is kept: what the column held at a past time, which rows had a value at that time, and the list of versions of a row. The reads follow SQL:2011's system-versioned tables; times are UNIX epoch milliseconds.
+
+```rust
+let mut db = Database::create("/tmp/app.db")?;
+db.table("ticket").number("id").tag("status").number("prio").primary_key("id")
+    .history("id").history("status").build()?;
+let t = db.get_table("ticket").unwrap();
+let a = t.insert().set("id", 1).set("status", "open").set("prio", 3).commit()?;
+let before = t.history_now_ms("status")?;
+t.entity(a).set("status", "closed").commit()?;
+
+// SELECT status FROM ticket FOR SYSTEM_TIME AS OF before WHERE eid = a
+t.for_system_time_as_of(before).get(a, "status")?;               // Some(Text("open"))
+// ... WHERE status = 'open'  (rows deleted since are included)
+t.for_system_time_as_of(before).where_eq("status", "open")?;      // [a]
+// FOR SYSTEM_TIME ALL / BETWEEN t1 AND t2 / FROM t1 TO t2: the versions (value, sys_start_ms, sys_end_ms, deleted)
+t.for_system_time_all().versions(a, "status")?;
+// DELETE HISTORY FROM ticket BEFORE SYSTEM_TIME cutoff (MariaDB)
+t.delete_history_before(cutoff_ms)?;
+```
+
+- History starts when the column is declared (rows that already have a value start from it); asking for an earlier time is `TemporalError::BeforeHistoryStart`. A WAL is not needed: writes without one are timed by the engine clock.
+- Versions are per column (SQL:2011 versions whole rows; a row's version at time t is its columns' versions at t). A version carries no "who"; keep a `changed_by` column with history if you need one.
+- How long history is kept is the app's decision: the DB only drops history older than a time when asked (`delete_history_before`, whole sections of about a million changes at a time, so slightly older versions can remain; `history_starts_at` tells where history now starts). Writers are not stopped while it runs.
+- `history_now_ms(col)` is the latest time whose answers will not change any more; a time taken from the wall clock can be a few ms ahead of it while writes are in flight. In the writer process it moves the clocks to the next ms, so a change written in the same ms right after it is stamped with the next ms (up to 1 ms ahead of the wall clock): to read your own write, take the time with `history_now_ms` after writing, not from `SystemTime::now()`.
+- Cost (single writer, x86 VM, 1 M rows): a change to a declared column costs about 80–110 ns more than to an undeclared one (about 700–770 more instructions, background linking included), 64 bytes on disk per change and 48 bytes per row for the latest change of each row; reading one row at a past time takes about 0.4 µs with about ten changes per row (more changes per row is slower); the rows that had a value at a time take about 25–35 µs per thousand rows, after a first read of that value that builds an index (about 80 ms for 1 M rows). DBs without a declaration cost about the same as before (0–4% more instructions per write).
+- Not supported (declaring is refused with a reason): DBs that sync tables between peers (`enable_sync`), Leaf columns, Tag columns of a DB that reclaims unused words, packed / in-memory DBs, replicas (a DB with a declaration cannot be opened as a replica), wasm. A process that opens the DB readonly while the writer did not close cleanly gets an error from the history reads (the current values read as usual); a readonly process next to a live writer reads history consistently.
+- A declaration that cannot be used when the DB is opened (its files are missing or damaged, e.g. a backup without `hist/`, or the column no longer allows history) is kept: history reads of that column return an error and `drop_history` removes it (declare again to start a new history). Opening for writing is refused only when the files exist but cannot be opened (file descriptor limit, memory, disk errors); fix the cause and open again.
+- A DB without a WAL that declared history does not mark itself clean on `flush` / `flush_clean`, only when the engine is dropped: a process that ends after `flush_clean` without dropping the engine pays a check of every row of the declared columns on the next open.
+- A DB with a declaration is format v16: 0.38 and older refuse to open it (they would not add writes to the history). Dropping every declaration (`Engine::drop_history`) and closing puts the DB back to its previous format (if the format could not be written back at that moment, the next writer open of this version does it).
+
 ### Engine layer (for graph ops / custom dispatch)
 
 ```rust
@@ -372,7 +405,7 @@ region grows independently and only what you write is materialised. Everything t
 belongs to the DB lives inside it — `mv`, `rm -r` and `cp -r` move the whole thing.
 
 ```
-{path}/                     the database (FILE_VERSION 10–14)
+{path}/                     the database (FILE_VERSION 10–16)
   header.seg                header: capacities, himo table, flags
   entities.seg              live bitmap + free stack
   vocab.{data,offsets,index}.seg
@@ -383,6 +416,10 @@ belongs to the DB lives inside it — `mv`, `rm -r` and `cp -r` move the whole t
   ver/NNNN.seg              per-cell HLC version column (syncing DBs only)
   tomb.seg                  tombstone column (syncing DBs only)
   sync.payload.seg          `_sync_ops` payload ring (syncing DBs only, since 0.31.0)
+  hist/                     column history (declared columns only): per column NNNN.seg (header),
+                            NNNN.KKKKKK.sec (changes, 64 B each, in sections), NNNN.head.seg /
+                            NNNN.hlog (latest change per row), NNNN.byval (value → rows index),
+                            NNNN.base (values kept when older sections were deleted)
   oplog                     WAL (when enabled)
   tables                    table definitions (+ PK / extent blocks)
   eidmap, vocabmap          foreign-eid / vocab translation (only when syncing)

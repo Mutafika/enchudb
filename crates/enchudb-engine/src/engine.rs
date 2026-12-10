@@ -1120,8 +1120,40 @@ fn serialize_tables_with(
 type OrderDecl = (u16, u16, Vec<u64>);
 /// 宣言された答え 1 つ: (名前, 形)。
 type AnswerDecl = (String, crate::live::AnswerSpec);
-/// `{db}/tables` の中身: (table 定義, 並びの索引の宣言, 位置の印を持つ紐, 宣言された答え)。
-type TablesSidecar = (Vec<TableDef>, Vec<OrderDecl>, Vec<u16>, Vec<AnswerDecl>);
+/// 履歴の宣言 1 つ: (紐, 始まり = 宣言の時刻 (`crate::history::pack`))。
+pub(crate) type HistDecl = (u16, u64);
+/// `{db}/tables` の中身: (table 定義, 並びの索引の宣言, 位置の印を持つ紐, 宣言された答え, 履歴の宣言)。
+type TablesSidecar = (Vec<TableDef>, Vec<OrderDecl>, Vec<u16>, Vec<AnswerDecl>, Vec<HistDecl>);
+
+/// 履歴の宣言 ([`Engine::declare_history`])。 ANS1 の後ろ (= 書いた物の末尾)。 宣言が無ければ書かない。
+///   his_magic: "HIS1" (4)
+///   his_count: u32
+///   [(himo: u32, horizon: u64)] × his_count
+fn serialize_history_decls(decls: &[HistDecl], out: &mut Vec<u8>) {
+    if decls.is_empty() {
+        return;
+    }
+    out.extend_from_slice(b"HIS1");
+    out.extend_from_slice(&(decls.len() as u32).to_le_bytes());
+    for (h, horizon) in decls {
+        out.extend_from_slice(&u32::from(*h).to_le_bytes());
+        out.extend_from_slice(&horizon.to_le_bytes());
+    }
+}
+
+/// `HIS1` block の中身 (magic の後ろ) を読む。 途中で切れている / 番号が紐の id に入らないなら None。
+fn deserialize_history_decls(buf: &[u8]) -> Option<(Vec<HistDecl>, usize)> {
+    let count = u32::from_le_bytes(buf.get(0..4)?.try_into().ok()?) as usize;
+    let mut off = 4usize;
+    let mut out = Vec::with_capacity(count.min(buf.len() / 12));
+    for _ in 0..count {
+        let h = u16::try_from(u32::from_le_bytes(buf.get(off..off + 4)?.try_into().ok()?)).ok()?;
+        let horizon = u64::from_le_bytes(buf.get(off + 4..off + 12)?.try_into().ok()?);
+        off += 12;
+        out.push((h, horizon));
+    }
+    Some((out, off))
+}
 
 /// `ANS1` block の中身 (magic の後ろ) を読む: (宣言, 読んだ byte 数)。 途中で切れている / 名前が UTF-8 でない / 形が
 /// 読めない (`AnswerSpec::decode`) なら None。
@@ -1263,6 +1295,7 @@ fn deserialize_tables(buf: &[u8]) -> Result<TablesSidecar, String> {
     let mut orders = Vec::new();
     let mut marks: Vec<u16> = Vec::new();
     let mut answers: Vec<AnswerDecl> = Vec::new();
+    let mut hist: Vec<HistDecl> = Vec::new();
     while off + 8 <= buf.len() {
         let magic = &buf[off..off + 4];
         if magic == b"PKS1" {
@@ -1350,11 +1383,23 @@ fn deserialize_tables(buf: &[u8]) -> Result<TablesSidecar, String> {
                     break;
                 }
             }
+        } else if magic == b"HIS1" {
+            // 履歴の宣言。 壊れていたら宣言なしとして読む (履歴の file は残るが、 開かない)
+            match deserialize_history_decls(&buf[off + 4..]) {
+                Some((decls, used)) => {
+                    hist = decls;
+                    off += 4 + used;
+                }
+                None => {
+                    eprintln!("warning: tables sidecar: broken history declarations (HIS1), ignored");
+                    break;
+                }
+            }
         } else {
             break;
         }
     }
-    Ok((tables, orders, marks, answers))
+    Ok((tables, orders, marks, answers, hist))
 }
 
 /// 0.8.15 (issue #52): persist 失敗で残った `.tables.tmp` を open 時に明示削除。
@@ -1583,6 +1628,11 @@ impl RowHids {
     }
 }
 
+#[path = "engine_history.rs"]
+mod engine_history;
+use engine_history::HIST_NO_TIME;
+pub use crate::history::DropReport;
+
 #[cfg(test)]
 mod row_hids_tests {
     use super::*;
@@ -1774,11 +1824,42 @@ pub(crate) struct LocalApply<'a> {
     intents: Intents<'a>,
     /// `IN_LOCAL_APPLY` を上げたか
     counted: bool,
+    /// 列の履歴: 書きかけを数えている履歴の列 (WAL に積む前 = HLC を取る前から、 当て終えるまで。 確定の線
+    /// `HistCol::settled` がこの書き込みの時刻を越えない)。 宣言の無い列では空 (確保しない)
+    #[cfg(not(target_arch = "wasm32"))]
+    hist: Option<&'a crate::history::HistCol>,
+    /// 2 本目からの履歴の列の数 (行の削除で宣言した列がいくつもある時だけ。 列は thread の [`HIST_MORE`] に積む: struct を大きくしない)
+    #[cfg(not(target_arch = "wasm32"))]
+    hist_more: u16,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    /// [`LocalApply`] の 2 本目からの履歴の列 (積んだ順。 LocalApply は入れ子でも後に作った物が先に落ちる)
+    static HIST_MORE: std::cell::RefCell<Vec<*const crate::history::HistCol>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 impl<'a> LocalApply<'a> {
     #[inline]
     fn new(eng: &'a Engine, wal: &'a enchudb_oplog::oplog::OpLog, intents: Intents<'a>) -> Self {
+        Self::with_hist(
+            eng,
+            wal,
+            intents,
+            #[cfg(not(target_arch = "wasm32"))]
+            None,
+        )
+    }
+
+    /// [`Self::new`] の、 書きかけを数え始めた履歴の列 `hist` を持つ形 (呼び手が門に入った後に数え始める)。 作った物をそのまま返す
+    /// (前は作ってから数え始めて返したので、 宣言の無い DB の書き込みも struct の写しを払った)。
+    #[inline]
+    fn with_hist(
+        eng: &'a Engine,
+        wal: &'a enchudb_oplog::oplog::OpLog,
+        intents: Intents<'a>,
+        #[cfg(not(target_arch = "wasm32"))] hist: Option<&'a crate::history::HistCol>,
+    ) -> Self {
         let bits = IN_LOCAL_APPLY.get();
         if bits & LOCAL_APPLY_DEPTH == 0 {
             let (one, eng, row, row_len) = match &intents {
@@ -1792,13 +1873,31 @@ impl<'a> LocalApply<'a> {
             LOCAL_APPLY_GATES.set(LocalApplyTls { one, eng, row, row_len });
         }
         IN_LOCAL_APPLY.set(bits + 1);
-        Self { eng, mark: Some(wal.applying()), intents, counted: true }
+        Self {
+            eng,
+            mark: Some(wal.applying()),
+            intents,
+            counted: true,
+            #[cfg(not(target_arch = "wasm32"))]
+            hist,
+            #[cfg(not(target_arch = "wasm32"))]
+            hist_more: 0,
+        }
     }
 
     /// WAL の無い engine (印も門も要らない)。
     #[inline]
     fn off(eng: &'a Engine) -> Self {
-        Self { eng, mark: None, intents: Intents::None, counted: false }
+        Self {
+            eng,
+            mark: None,
+            intents: Intents::None,
+            counted: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            hist: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            hist_more: 0,
+        }
     }
 
     /// #978: 印も門も持たず、 辞書と Leaf の旧 slot の書き出しを落とす時まで回さないだけの物 (削除の門の中で、 本体の書き出しを
@@ -1810,7 +1909,16 @@ impl<'a> LocalApply<'a> {
             LOCAL_APPLY_GATES.set(LocalApplyTls::EMPTY);
         }
         IN_LOCAL_APPLY.set(bits + 1);
-        Self { eng, mark: None, intents: Intents::None, counted: true }
+        Self {
+            eng,
+            mark: None,
+            intents: Intents::None,
+            counted: true,
+            #[cfg(not(target_arch = "wasm32"))]
+            hist: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            hist_more: 0,
+        }
     }
 
     /// `Engine::append_local_op` に渡す印。
@@ -1830,9 +1938,41 @@ impl<'a> LocalApply<'a> {
     }
 }
 
+impl<'a> LocalApply<'a> {
+    /// 履歴の列 `hid` の書きかけを数え始める (落とす時に終える)。 宣言の無い列は atomic の読み 1 回。
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    fn hist_begin(&mut self, hid: usize) {
+        if let Some(h) = self.eng.hist.get(hid) {
+            h.begin_write();
+            if self.hist.is_none() {
+                self.hist = Some(h);
+            } else {
+                HIST_MORE.with(|m| m.borrow_mut().push(h as *const crate::history::HistCol));
+                self.hist_more += 1;
+            }
+        }
+    }
+}
+
 impl Drop for LocalApply<'_> {
     #[inline]
     fn drop(&mut self) {
+        // 宣言の無い列は None を 2 つ見るだけ (前は Vec を drain して、 宣言の無い DB の書き込みに命令が 20 ほど乗った)
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(h) = self.hist.take() {
+            h.end_write();
+            if self.hist_more > 0 {
+                HIST_MORE.with(|m| {
+                    let mut m = m.borrow_mut();
+                    for _ in 0..std::mem::take(&mut self.hist_more) {
+                        let h = m.pop().expect("HIST_MORE");
+                        // SAFETY: 列は engine が閉じるまで生きる (`Histories::owned`)。 この LocalApply が engine を借りている
+                        unsafe { &*h }.end_write();
+                    }
+                });
+            }
+        }
         // 印を外し (書き出しが覆う)、 門を出る (止める側が始められる)
         drop(self.mark.take());
         drop(std::mem::replace(&mut self.intents, Intents::None));
@@ -2900,6 +3040,10 @@ pub mod write_out_hook {
         DeleteGateLeft,
         /// 0.37: `body_msync` が本体を書き出し終えた後 (書き出しが届かせた bridge の位置を置く前)
         WrittenOut,
+        /// 列の履歴: 本体の書き出しの最後、 tomb.seg の後・履歴の置き場 (`hist/`) を書き出す前
+        BeforeHistory,
+        /// 列の履歴: DB の写し (`snapshot_export` / `copy_db_dir`) で、 top level の entry を 1 つ写した後
+        CopiedEntry,
         /// #731: v15 に移る時、 `gen.seg` を書き出した後 (header に場所の bit と version 15 を書く前)
         GenerationsBeforeHeader,
         /// #731: 本体の書き出しで、 生きている印 (entities) を書き出した後、 場所の世代 (`gen.seg`) を書き出す前 (#978: sync する DB では
@@ -13946,8 +14090,7 @@ impl Engine {
                 if pad_columns {
                     hdr[H_COLUMN_PAD..H_COLUMN_PAD + 4].copy_from_slice(&1u32.to_le_bytes());
                     // version は下げない (#731: 世代を持つ packed = v15 を v13 にすると世代を読まなくなる)
-                    let cur = u32::from_le_bytes(hdr[H_VERSION..H_VERSION + 4].try_into().unwrap());
-                    hdr[H_VERSION..H_VERSION + 4].copy_from_slice(&cur.max(FILE_VERSION_COLPAD).to_le_bytes());
+                    raise_file_version(&mut hdr, FILE_VERSION_COLPAD);
                     write_header_crc(&mut hdr);
                 }
                 out.write_all(&hdr)?;
@@ -14060,8 +14203,7 @@ impl Engine {
             f.read_exact(&mut hdr)?;
             hdr[H_COLUMN_PAD..H_COLUMN_PAD + 4].copy_from_slice(&1u32.to_le_bytes());
             // 下げない: payload の ring を持つ DB は v14 (下げると 0.30 の binary が開いて ring の row を消す)
-            let cur = u32::from_le_bytes(hdr[H_VERSION..H_VERSION + 4].try_into().unwrap());
-            hdr[H_VERSION..H_VERSION + 4].copy_from_slice(&FILE_VERSION_COLPAD.max(cur).to_le_bytes());
+            raise_file_version(&mut hdr, FILE_VERSION_COLPAD);
             write_header_crc(&mut hdr);
             f.seek(SeekFrom::Start(0))?;
             f.write_all(&hdr[..HEADER_SIZE.min(hdr.len())])?;
@@ -14161,8 +14303,11 @@ fn copy_db_dir_filtered(
         return Ok(());
     }
     std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
+    let mut entries = std::fs::read_dir(src)?.collect::<io::Result<Vec<_>>>()?;
+    // 列の履歴 (`hist/`) を先に写す: 開いている DB (WAL の無い書き手) を写す時、 履歴より後の cell は 「遅くとも」 で揃う本当の
+    // 書き込みになるが、 cell より後の履歴は実在しない戻りを突き合わせに足させる (レビュー B9)
+    entries.sort_by_key(|e| e.file_name() != "hist");
+    for entry in entries {
         if !keep(&entry.file_name()) {
             continue;
         }
@@ -14173,6 +14318,8 @@ fn copy_db_dir_filtered(
         } else {
             copy_sparse(&from, &to)?;
         }
+        #[cfg(feature = "crashsim")]
+        write_out_hook::call(write_out_hook::Phase::CopiedEntry);
     }
     Ok(())
 }
@@ -14516,6 +14663,11 @@ const FILE_VERSION_SYNC_RING: u32 = 14;
 /// `H_SLOT_BITS` を持つ。 旧 binary は local を場所と読む (使い回した行の eid を範囲外の場所と読む) ので開かせない。
 /// **最初に場所を使い回した時に** 刻む (使い回しの無い DB は v14 以下のまま = 旧 binary で開ける)。
 const FILE_VERSION_GEN: u32 = 15;
+/// v16: 列の履歴 (system-versioned の列、 [`Engine::declare_history`]) を宣言した DB。 layout は変わらないが、 旧 binary は書き込みを
+/// 履歴 (`hist/`) に足さず、 `tables` を書き直す時に宣言 (`HIS1`) を落としうるので開かせない。 **宣言のある間だけ** 刻む: 上げる前の
+/// version を `H_HISTORY_BELOW` に控え、 宣言を全部外したら戻す (宣言の無い DB は 1 byte も変わらない)。 宣言のある間に他の印
+/// (v11〜v15) が上がる時は控えの方を上げる ([`raise_file_version`])。
+const FILE_VERSION_HISTORY: u32 = 16;
 /// v8 (0.15.0〜0.18.x)。 v9 binary で writer open すると version stamp は 9 に上がる
 /// (layout は変わらない — v9 領域は `H_CELL_VERSION` flag で管理)。
 const FILE_VERSION_LEGACY_V8: u32 = 8;
@@ -14733,6 +14885,21 @@ const H_COLUMN_PAD: usize = 100; // u32
 /// #731: 場所の bit `S` (u32、 0 = 世代を持たない)。 立っていれば file version は `FILE_VERSION_GEN` で、 `gen.seg` がある。
 /// header CRC の範囲外 (最初の使い回しで後から立てる)。
 const H_SLOT_BITS: usize = 104; // u32
+/// v16: 履歴の宣言で version を `FILE_VERSION_HISTORY` に上げる前の version (u32、 0 = 上げていない)。 宣言を全部外したらこの
+/// version に戻す。 header CRC の範囲外。
+const H_HISTORY_BELOW: usize = 108; // u32
+
+/// header の version を少なくとも `v` にする。 履歴の宣言で v16 に上げてある間は、 控え (`H_HISTORY_BELOW`) の方を上げる (外した時に
+/// 戻す version が、 その間に刻んだ印を下回らないように)。 CRC は呼び手が書く。
+fn raise_file_version(buf: &mut [u8], v: u32) {
+    let cur = u32::from_le_bytes(buf[H_VERSION..H_VERSION + 4].try_into().unwrap());
+    if cur == FILE_VERSION_HISTORY {
+        let below = u32::from_le_bytes(buf[H_HISTORY_BELOW..H_HISTORY_BELOW + 4].try_into().unwrap());
+        buf[H_HISTORY_BELOW..H_HISTORY_BELOW + 4].copy_from_slice(&below.max(v).to_le_bytes());
+    } else if cur < v {
+        buf[H_VERSION..H_VERSION + 4].copy_from_slice(&v.to_le_bytes());
+    }
+}
 
 /// v10 Phase 3: create 時の reservation 既定。 unix は仮想空間だけなので大きく取る (2^28 entity
 /// = Column 4 B で 1 GB / 版数 16 B で 4 GB の仮想)。 Windows は sparse file を reservation
@@ -16048,6 +16215,8 @@ pub struct Engine {
     live: std::sync::Arc<crate::live::LiveRegistry>,
     /// 宣言された答え (`declare_answer`): 名前・形・engine が持つ購読。 形は `{db}/tables` の `ANS1` に保存する。
     answers: std::sync::Mutex<Vec<AnswerEntry>>,
+    /// 履歴を宣言した列 (`declare_history`)。 宣言の無い engine は atomic 1 回で抜ける
+    hist: crate::history::Histories,
     /// 行ごとの書き込みの版 (#206 / #135)。 cell を書く経路は全部ここを握る (`crate::row_lock`)。
     row_locks: crate::row_lock::RowLocks,
     /// #419: 中身 (辞書の語 / Leaf の slot) を指す cell の書き込みを、 書き出しがその列を msync する間だけ
@@ -16693,6 +16862,7 @@ impl Engine {
             peer_id: std::sync::atomic::AtomicU32::new(0),
             live: std::sync::Arc::new(crate::live::LiveRegistry::new_with(0, generations.clone())),
             answers: std::sync::Mutex::new(Vec::new()),
+            hist: crate::history::Histories::default(),
             row_locks: crate::row_lock::RowLocks::new(),
             publish_gate: crate::publish_gate::PublishGate::new(),
             delete_gate: crate::delete_gate::DeleteGate::new(),
@@ -17030,6 +17200,8 @@ impl Engine {
         let eng = eng.relog_before_standalone_session(path, wal_len)?;
         // #976 の読み直し 2 [B2]: WAL を再生しない open は、 記録から戻した所で前の住人の後始末が揃う (`prev.seg` の周期を進め始める)
         eng.finish_open_restores();
+        // 列の履歴: 再生の後に履歴の集まりを cell と揃える (この後の書き出しが届かせる)
+        eng.settle_history_at_open();
         Ok(eng)
     }
 
@@ -17322,7 +17494,7 @@ impl Engine {
         // から再合成できるので、 sidecar 破損で全 DB が unreadable になる失敗
         // モードを避ける。
         match load_tables_from_sidecar(path) {
-            Ok(Some((persisted, orders, marks, answers))) => {
+            Ok(Some((persisted, orders, marks, answers, hist))) => {
                 eng.adopt_persisted_tables(persisted);
                 // 並びの索引の宣言を戻す (table 定義の後: ref の先の表の eid の始まりを使う)。 作るのは最初に読む時
                 // (WAL の replay や Leaf の修理の後)。 作る前の書き込みは何もしないので、 replay は遅くならない
@@ -17332,6 +17504,11 @@ impl Engine {
                 // 宣言された答え: 購読の route をここで張る (WAL の再生より前 = 再生で書かれる行も購読が追う)。 種 (表の走査)
                 // は最初の poll が作るので、 開くのも再生も遅くならない
                 eng.restore_answers(answers);
+                // 履歴の宣言: 列の file を開く (きれいに閉じなかった後は、 WAL の再生の前に鎖を繋ぎ直す)
+                if let Err(e) = eng.restore_history(hist, readonly) {
+                    eng.abandoned.store(true, std::sync::atomic::Ordering::Release);
+                    return Err(e);
+                }
             }
             Ok(None) => {} // 不在: 新規 DB or v4 legacy
             Err(e) if e.kind() == io::ErrorKind::InvalidData => {
@@ -17888,7 +18065,7 @@ impl Engine {
         let version = u32::from_le_bytes(buf[H_VERSION..H_VERSION + 4].try_into().unwrap());
         let legacy_packed = allow_legacy_packed
             && (FILE_VERSION_LEGACY_V8..=FILE_VERSION_LEGACY_V9).contains(&version);
-        if !(FILE_VERSION..=FILE_VERSION_GEN).contains(&version) && !legacy_packed {
+        if !(FILE_VERSION..=FILE_VERSION_HISTORY).contains(&version) && !legacy_packed {
             return Err(format!(
                 "unsupported EnchuDB file version {} (this build reads v{}; v8 / v9 single-file \
                  databases must be migrated with Engine::migrate_v9_to_v10, older ones are not supported)",
@@ -18462,6 +18639,7 @@ impl Engine {
             peer_id: std::sync::atomic::AtomicU32::new(0),
             live: std::sync::Arc::new(crate::live::LiveRegistry::new_with(0, generations.clone())),
             answers: std::sync::Mutex::new(Vec::new()),
+            hist: crate::history::Histories::default(),
             row_locks: crate::row_lock::RowLocks::new(),
             publish_gate: crate::publish_gate::PublishGate::new(),
             delete_gate: crate::delete_gate::DeleteGate::new(),
@@ -18625,6 +18803,10 @@ impl Engine {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open_replica(path: &str) -> io::Result<Self> {
         let eng = Self::open_standalone(path)?;
+        // 列の履歴を宣言した DB は replica にしない (履歴は相手と同期しない。 レビュー B6)
+        if eng.hist.any_declared() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "replica open: this DB declares column history (declare_history), which does not sync"));
+        }
         eng.is_replica.store(true, std::sync::atomic::Ordering::Release);
         Ok(eng)
     }
@@ -18633,13 +18815,25 @@ impl Engine {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open_concurrent_replica(path: &str, oplog_capacity: usize) -> io::Result<std::sync::Arc<Self>> {
         let eng = Self::open_concurrent_with_oplog(path, oplog_capacity)?;
+        // 列の履歴を宣言した DB は replica にしない (履歴は相手と同期しない。 レビュー B6)
+        if eng.hist.any_declared() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "replica open: this DB declares column history (declare_history), which does not sync"));
+        }
         eng.is_replica.store(true, std::sync::atomic::Ordering::Release);
         Ok(eng)
     }
 
     /// replica モードの動的切替。true にすると書き込み API が panic する。
     /// false に戻せば通常 DB として書き込み可能に復帰する。
+    ///
+    /// 列の履歴 (`declare_history`) を宣言した DB は replica にできない (履歴は相手と同期しない): `on` で panic する。
     pub fn set_replica_mode(&self, on: bool) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let _decl = self.hist.decl_lock.lock().unwrap_or_else(|p| p.into_inner());
+        #[cfg(not(target_arch = "wasm32"))]
+        if on && self.hist.any_declared() {
+            panic!("set_replica_mode: this DB declares column history (declare_history), which does not sync; drop_history first");
+        }
         self.is_replica.store(on, std::sync::atomic::Ordering::Release);
     }
 
@@ -18723,6 +18917,11 @@ impl Engine {
     /// 書けない (この build phase の残り・`open_standalone`・`concurrentize` (WAL なし)・`from_bytes` / wasm の書き込みは
     /// `FaultKind::NoWal` で断る)。 版数の無い初期の行が要るなら、 有効にする前に書く。
     pub fn enable_sync_tables(&mut self) -> Result<(), String> {
+        // 列の履歴: 履歴を宣言した DB は sync しない (次の切れ)
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.hist.any_declared() {
+            return Err("enable_sync_tables: the DB has history columns (declare_history), which do not sync yet".into());
+        }
         self.check_writable();
 
         // _sync_ops: 未配送 op の tail。 1 row = 1 oplog record、 metadata は
@@ -22253,10 +22452,11 @@ impl Engine {
         {
             let buf = self.backing.header_mut(header_size);
             let cur = u32::from_le_bytes(buf[H_VERSION..H_VERSION + 4].try_into().unwrap());
-            if cur >= FILE_VERSION_SYNC_RING {
+            let below = u32::from_le_bytes(buf[H_HISTORY_BELOW..H_HISTORY_BELOW + 4].try_into().unwrap());
+            if (cur != FILE_VERSION_HISTORY && cur >= FILE_VERSION_SYNC_RING) || (cur == FILE_VERSION_HISTORY && below >= FILE_VERSION_SYNC_RING) {
                 return Ok(());
             }
-            buf[H_VERSION..H_VERSION + 4].copy_from_slice(&FILE_VERSION_SYNC_RING.to_le_bytes());
+            raise_file_version(buf, FILE_VERSION_SYNC_RING);
             write_header_crc(buf);
         }
         self.backing.flush_header(header_size)
@@ -23122,7 +23322,7 @@ impl Engine {
             let _row = self.row_locks.write(local);
             for hid in 0..self.himos.len() {
                 if self.himos[hid].get_value(local).is_some() {
-                    self.remove_cell_freeing_leaf(local, hid);
+                    self.remove_cell_freeing_leaf(local, hid, HIST_NO_TIME, true);
                 }
             }
         }
@@ -24005,6 +24205,9 @@ impl Engine {
             &self.answer_decls_raw(),
             pending,
         );
+        // 履歴の宣言 (`HIS1`) は ANS1 の後ろ (宣言が無ければ書かない)
+        let mut bytes = bytes;
+        serialize_history_decls(&self.hist_decls_raw(), &mut bytes);
         let mut last = self.tables_persisted.lock().unwrap_or_else(|p| p.into_inner());
         if last.as_deref() != Some(bytes.as_slice()) {
             use std::sync::atomic::Ordering;
@@ -24482,7 +24685,7 @@ impl Engine {
             // 行を握って消す (#349、 `read_row` に消している途中の行を見せない)。
             let _row = self.row_locks.write(local);
             for hid in 0..self.himos.len() {
-                self.remove_cell_freeing_leaf(local, hid);
+                self.remove_cell_freeing_leaf(local, hid, HIST_NO_TIME, true);
             }
             self.live_free(local, None);
             cleared += 1;
@@ -24689,7 +24892,7 @@ impl Engine {
             let _pass = gated.then(|| self.delete_gate.enter(d));
             for hid in 0..self.himos.len() {
                 if self.himos[hid].get_value(d).is_some() && self.version_of(d, hid as u16) <= tomb {
-                    self.remove_cell_freeing_leaf(d, hid);
+                    self.remove_cell_freeing_leaf(d, hid, HIST_NO_TIME, true);
                 }
             }
         }
@@ -25813,7 +26016,19 @@ impl Engine {
     #[inline]
     fn local_apply(&self, hid: usize) -> LocalApply<'_> {
         match self.oplog.as_ref() {
-            Some(wal) => LocalApply::new(self, wal, Intents::One(self.himos[hid].write_intent())),
+            Some(wal) => {
+                // 門に入ってから履歴の書きかけを数え始める (門で待つ間に宣言された列も数える)
+                let intents = Intents::One(self.himos[hid].write_intent());
+                #[cfg(not(target_arch = "wasm32"))]
+                let hist = self.hist.get(hid).inspect(|h| h.begin_write());
+                LocalApply::with_hist(
+                    self,
+                    wal,
+                    intents,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    hist,
+                )
+            }
             None => LocalApply::off(self),
         }
     }
@@ -25859,7 +26074,14 @@ impl Engine {
             }
             break g;
         };
-        LocalApply::new(self, wal, Intents::Row(gates))
+        let mut la = LocalApply::new(self, wal, Intents::Row(gates));
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.hist.any() {
+            for &h in hids.as_slice() {
+                la.hist_begin(h as usize);
+            }
+        }
+        la
     }
 
     /// #553 / #554: WAL に載らなかった書き込みを断る (呼び手は本体に当てない)。 計上して返す。
@@ -26221,7 +26443,10 @@ impl Engine {
     /// #381: 回収する辞書の Tag の列なら、 新しい値の参照を取って古い値の参照を返す。 新しい値の番号が古い (回収された)
     /// なら書かずに `StaleValue` を計上して false。
     #[inline]
-    fn live_set(&self, hid: usize, local: u32, value: impl Into<u64>) -> bool {
+    ///
+    /// 履歴 (`declare_history`) を宣言した列なら、 書けた後に `hlc` (この書き込みの WAL の時刻、 分からなければ `ZERO`) で
+    /// identity の集まりに 1 件足す (行の lock の下)。
+    fn live_set(&self, hid: usize, local: u32, value: impl Into<u64>, hlc: enchudb_oplog::Hlc) -> bool {
         let value = value.into();
         let tracked = self.vocab_tracks(hid);
         let old = if tracked { self.himos[hid].get_value32(local) } else { None };
@@ -26230,7 +26455,25 @@ impl Engine {
             self.record_fault(FaultKind::StaleValue, "Tag の値の番号が古い (語が回収された) — write rejected");
             return false;
         }
-        let ok = if self.points_to_content(hid) && !self.content_is_durable(hid, value) {
+        // 履歴: entry を cell より先に足す (レビュー 1 回目の 6: 先に cell を書くと、 その間の読みが円柱で後の変更を見た)
+        // 書きかけは WAL の書き手なら `LocalApply` が数える (HLC を取る前から)。 WAL の無い書き手はここで。 WAL の無い書き手は列を
+        // 掴む (詰め直しの入れ替えは門の外のこの書き手を止めない: 入れ替えの前に掴んだ列は、 この書き手が終わるまで捨てない)
+        let count_here = self.oplog.is_none();
+        let pin = if count_here { self.hist.pin(hid) } else { None };
+        let hist = if count_here { pin.as_deref() } else { self.hist.get(hid) };
+        if let Some(h) = hist {
+            if count_here {
+                h.begin_write();
+            }
+            self.hist_note(h, local, Some(value), hlc, false);
+        }
+        #[cfg(feature = "crashsim")]
+        let fail = hist.is_some_and(|h| h.test_take_fail_cell_write());
+        #[cfg(not(feature = "crashsim"))]
+        let fail = false;
+        let ok = if fail {
+            false
+        } else if self.points_to_content(hid) && !self.content_is_durable(hid, value) {
             // #419: 中身を指す cell は門の中で書く (書き出しがこの列を msync する間は待つ。 中身はこの前に書いてある)。
             // #656: 書き出しの済んだ語を指す cell は門を通らない (先に届いても中身はディスクにある)
             let _pass = self.publish_gate.enter(hid as u16, local);
@@ -26238,6 +26481,20 @@ impl Engine {
         } else {
             self.himos[hid].set(local, value)
         };
+        if let Some(h) = hist {
+            if !ok {
+                // cell を書けなかった (cell は前の値のまま): 履歴を cell の値に戻す (「遅くとも」)
+                self.hist_note(h, local, self.himos[hid].get_value(local), HIST_NO_TIME, false);
+            }
+            if count_here {
+                h.end_write();
+            }
+        } else if count_here && ok && let Some(h) = self.hist.pin(hid) {
+            // 宣言が書き手を止めている間に 「履歴なし」 を見た書き込み: cell を書いた後に見直して足す (`declare_history`)。 WAL に積む
+            // 書き手は門 (`IntentGate`) の中に居るので、 宣言は出るのを待ってから列を入れる (見直しは要らない)。 見直すのは WAL の無い
+            // 書き手 (門は cell の書き込みの所: 宣言はその前に入れうる) だけ
+            self.hist_note(&h, local, Some(value), hlc, false);
+        }
         if ok {
             // 並びの索引の置き直しは印の前 (印を受けた poll が索引を読む時には、 もう置き直してある)
             self.order_note(hid as u16, local);
@@ -26534,19 +26791,53 @@ impl Engine {
 
     /// `live_set` の外す版。 `himos[..].remove` を直に呼ばないこと (同上)。
     #[inline]
-    fn live_remove(&self, hid: usize, local: u32) {
+    ///
+    /// 履歴を宣言した列なら `hlc` で 「値が無くなった」 を足す (`deleting` = 行の削除で外した)。
+    fn live_remove(&self, hid: usize, local: u32, hlc: enchudb_oplog::Hlc, deleting: bool) {
         let old = if self.vocab_tracks(hid) {
             self.himos[hid].get_value32(local)
         } else {
             None
         };
-        self.himos[hid].remove(local);
+        // 履歴の道は宣言のある DB だけ (外に出す: 宣言の無い DB の消しは atomic の読み 2 回だけを足す)
+        if self.hist.any() {
+            self.live_remove_hist(hid, local, hlc, deleting);
+        } else {
+            self.himos[hid].remove(local);
+            // 宣言が書き手を止めている間に 「宣言なし」 を見た WAL の無い書き手: cell の後に見直す (`live_set` と同じ)
+            if self.oplog.is_none() && let Some(h) = self.hist.pin(hid) {
+                self.hist_note(&h, local, None, hlc, deleting);
+            }
+        }
         self.order_note(hid as u16, local);
         self.live.touch(hid as u16, local);
         if let Some(o) = old {
             self.vocab.release(o);
             // #708: `live_set` と同じ
             self.settle_retired_words_after_apply();
+        }
+    }
+
+    /// [`Self::live_remove`] の宣言のある DB の道: 履歴の entry を cell より先に足して cell を外す。
+    #[inline(never)]
+    fn live_remove_hist(&self, hid: usize, local: u32, hlc: enchudb_oplog::Hlc, deleting: bool) {
+        // 履歴: entry を cell より先に足す (`live_set` と同じ)
+        let count_here = self.oplog.is_none();
+        let pin = if count_here { self.hist.pin(hid) } else { None };
+        let hist = if count_here { pin.as_deref() } else { self.hist.get(hid) };
+        if let Some(h) = hist {
+            if count_here {
+                h.begin_write();
+            }
+            self.hist_note(h, local, None, hlc, deleting);
+        }
+        self.himos[hid].remove(local);
+        if let Some(h) = hist {
+            if count_here {
+                h.end_write();
+            }
+        } else if count_here && let Some(h) = self.hist.pin(hid) {
+            self.hist_note(&h, local, None, hlc, deleting);
         }
     }
 
@@ -26698,7 +26989,7 @@ impl Engine {
         let renamed_from = self.pk_rename_from(local, himo_id, value).map(|old| (old, self.version_of(local, himo_id)));
         // #316: 列を伸ばせず書けなかったら版数も記録しない (記録すると、 値の無い cell が
         // 「適用済み」 に見え、 同じ record の再配送も LWW で負ける)
-        if !self.live_set(himo_id as usize, local, value) {
+        if !self.live_set(himo_id as usize, local, value, hlc) {
             self.record_fault(FaultKind::DiskSpace, "列を伸ばすディスクの空きが無い — cell も版数も書かない");
             return false;
         }
@@ -27017,7 +27308,7 @@ impl Engine {
         if !self.accepts_write(local, himo_id, hlc, || self.himos[himo_id as usize].get_value(local).is_some()) {
             return false;
         }
-        self.live_remove(himo_id as usize, local);
+        self.live_remove(himo_id as usize, local, hlc, false);
         self.store_cell_hlc(local, himo_id, hlc);
         true
     }
@@ -27039,7 +27330,7 @@ impl Engine {
         if !self.accepts_write(local, himo_id, hlc, || self.himos[himo_id as usize].get_value(local).is_some()) {
             return false;
         }
-        self.remove_cell_freeing_leaf(local, himo_id as usize);
+        self.remove_cell_freeing_leaf(local, himo_id as usize, hlc, false);
         self.store_cell_hlc(local, himo_id, hlc);
         true
     }
@@ -28414,7 +28705,8 @@ impl Engine {
         // 削除優先 (ユーザの決め、 2026-10-21): 削除より新しい cell も消し、 行を死なせる (消した行の eid 宛ての書き込みは、 削除より
         // 新しくても捨てる。 受け取った書き込みは `slot_is_dead` で弾く)。 前は削除より新しい cell を残し (#514)、 名前の無い塊が
         // 生きた (#547)
-        self.remove_entity_body_of(local, enchudb_oplog::Hlc::ZERO, valued, gate);
+        // 履歴には削除の時刻 `hlc` を運ぶ (cell を落とす判定は削除優先で `ZERO`)
+        self.remove_entity_body_at(local, enchudb_oplog::Hlc::ZERO, hlc, valued, gate);
         // #720: 消えた行のカードは落とす (束ねた identity ごとの値は、 生きた行を切り離す時にだけ使う。 持ち続けると `pkformer` が
         // 消した行の Leaf の中身ごと残る)。 前の名前・束ねた identity・名前の年表は残す (消えた行にも束ねる / 削除の時刻を上げる)
         self.drop_cards_of_dead_slot(local);
@@ -28747,7 +29039,7 @@ impl Engine {
     /// 行を握って消す (#349): 他の cell の書き手と同じく、 `read_row` に消している途中の行を見せない。
     /// `apply_delete_local` から来た時は入れ子で素通り。
     fn remove_entity_body(&self, local: u32, hlc: enchudb_oplog::Hlc) {
-        self.remove_entity_body_of(local, hlc, None, true);
+        self.remove_entity_body_at(local, hlc, hlc, None, true);
     }
 
     /// [`Self::remove_entity_body`] の、 値のある紐の並び (`valued`、 行の lock の下で数えた物) を渡せる版。 None なら紐を全部なめる。
@@ -28760,7 +29052,16 @@ impl Engine {
     /// `gate` = false は門を通らない (engine の内部の表 `_sync_ops` の purge、 読み直し [3]: その行は WAL に載らないので再生で生き返らず、
     /// #451 も内部の表を見ない。 落とした cell だけ届いても、 ack の walk が行を消し直す。 purge は `_sync_ops` の空きの一覧の lock を
     /// 握ったまま消すので、 門で待つと bridge の行の払い出しまで止まる)。
-    fn remove_entity_body_of(&self, local: u32, hlc: enchudb_oplog::Hlc, valued: Option<&[u16]>, gate: bool) {
+    ///
+    /// `at` は履歴 (`declare_history`) に渡す削除の時刻 (`hlc` は残す cell の判定。 削除優先の道は `ZERO` を渡すので分ける)。
+    fn remove_entity_body_at(
+        &self,
+        local: u32,
+        hlc: enchudb_oplog::Hlc,
+        at: enchudb_oplog::Hlc,
+        valued: Option<&[u16]>,
+        gate: bool,
+    ) {
         let _row = self.row_locks.write(local);
         let gated = gate && self.tomb_col.is_some();
         let _settles = gated.then(|| LocalApply::deferring_settles(self));
@@ -28774,7 +29075,7 @@ impl Engine {
                 survivor = true;
                 return;
             }
-            self.remove_cell_freeing_leaf(local, hid);
+            self.remove_cell_freeing_leaf(local, hid, at, true);
         };
         match valued {
             Some(v) => v.iter().for_each(|&h| each(h as usize)),
@@ -30116,7 +30417,7 @@ impl Engine {
         for hid in hids {
             let hid = hid as usize;
             if hid < self.himos.len() && self.himos[hid].get_value(slot).is_some() {
-                self.remove_cell_freeing_leaf(slot, hid);
+                self.remove_cell_freeing_leaf(slot, hid, HIST_NO_TIME, true);
             }
         }
     }
@@ -30319,10 +30620,7 @@ impl Engine {
             let mut layout = self.layout.write().unwrap();
             let buf = self.backing.header_mut(layout.header_size);
             buf[H_SLOT_BITS..H_SLOT_BITS + 4].copy_from_slice(&bits.to_le_bytes());
-            let cur = u32::from_le_bytes(buf[H_VERSION..H_VERSION + 4].try_into().unwrap());
-            if cur < FILE_VERSION_GEN {
-                buf[H_VERSION..H_VERSION + 4].copy_from_slice(&FILE_VERSION_GEN.to_le_bytes());
-            }
+            raise_file_version(buf, FILE_VERSION_GEN);
             write_header_crc(buf);
             self.backing.flush_header(layout.header_size)?;
             layout.gen_bits = bits as u8;
@@ -31048,9 +31346,11 @@ impl Engine {
     /// #343: **列を消してから**返す。 返してから消すと、 その間に別の行の書き込みが同じ長さの slot を
     /// best-fit で再利用し、 lock 無しの読み手が 「旧 offset → 別の行の値で gen が揃った slot → 列はまだ旧
     /// offset」 と確定して、 別の行の値を返した (#119 の書き換えと同じ順)。
-    fn remove_cell_freeing_leaf(&self, local: u32, hid: usize) {
+    ///
+    /// `hlc` / `deleting` は履歴に渡す (`live_remove`)。 時刻を運べない道 (開く時の後始末・sync の畳み) は `ZERO`。
+    fn remove_cell_freeing_leaf(&self, local: u32, hid: usize, hlc: enchudb_oplog::Hlc, deleting: bool) {
         let old = self.take_leaf_cell(local, hid);
-        self.live_remove(hid, local);
+        self.live_remove(hid, local, hlc, deleting);
         self.free_leaf_offset(hid, old);
     }
 
@@ -31765,7 +32065,7 @@ impl Engine {
                 if want.is_none() && !has_value && self.version_of(local, h) == enchudb_oplog::Hlc::ZERO {
                     continue;
                 }
-                self.remove_cell_freeing_leaf(local, hid);
+                self.remove_cell_freeing_leaf(local, hid, HIST_NO_TIME, true);
                 self.reset_cell_version(local, h);
             }
         }
@@ -31950,7 +32250,7 @@ impl Engine {
                         continue;
                     }
                     if has {
-                        self.remove_cell_freeing_leaf(local, hid);
+                        self.remove_cell_freeing_leaf(local, hid, HIST_NO_TIME, true);
                     }
                     if dead || want.is_some() {
                         self.reset_cell_version(local, h);
@@ -32598,7 +32898,7 @@ impl Engine {
                 );
                 return;
             }
-            self.live_set(hid, eid, off);
+            self.live_set(hid, eid, off, enchudb_oplog::Hlc::ZERO);
             if let Some(old) = old { self.retire_leaf_slot(leaf, old); }
             return;
         }
@@ -32623,7 +32923,7 @@ impl Engine {
                 return;
             }
         };
-        self.live_set(hid, eid, vid);
+        self.live_set(hid, eid, vid, enchudb_oplog::Hlc::ZERO);
         self.vocab_unpin(hid, vid);
     }
 
@@ -32668,7 +32968,7 @@ impl Engine {
         self.validate_eid_for_himo(hid, eid);
         // β-light step 5: Ref himo は target_table の eid range を validate (Ref の列は u32)
         self.validate_ref_tie(hid, value as u32);
-        self.live_set(hid, eid, value);
+        self.live_set(hid, eid, value, enchudb_oplog::Hlc::ZERO);
     }
 
     pub fn tie_ref(&mut self, eid: enchudb_oplog::EntityId, himo: &str, target_eid: enchudb_oplog::EntityId) {
@@ -32718,7 +33018,7 @@ impl Engine {
         self.validate_eid_for_himo(hid, eid);
         // β-light step 5: target_eid が target_table の eid range 内か
         self.validate_ref_tie(hid, target_eid);
-        self.live_set(hid, eid, target_eid);
+        self.live_set(hid, eid, target_eid, enchudb_oplog::Hlc::ZERO);
     }
 
     /// #59: sentinel (`u32::MAX`) は cell に入らない。 panic せず write を拒否 + 計上して
@@ -37503,12 +37803,11 @@ impl Engine {
         if wide {
             // v11: 64 bit 列を持つ DB は旧 binary に開かせない (型 byte 4 を u32 の Number と誤読する)
             // v12 (#381) は v11 の上位なので下げない
-            let cur = u32::from_le_bytes(buf[H_VERSION..H_VERSION + 4].try_into().unwrap());
             #[cfg(test)]
             if let Some(wal) = self.oplog.as_ref() {
                 wide_version_hook::call(wal);
             }
-            buf[H_VERSION..H_VERSION + 4].copy_from_slice(&FILE_VERSION_WIDE.max(cur).to_le_bytes());
+            raise_file_version(buf, FILE_VERSION_WIDE);
         }
         // header CRC を再計算(himo_count が変わったため)
         write_header_crc(buf);
@@ -37681,6 +37980,8 @@ impl Engine {
                 // 読み直し 2 [B1] / [B2] / [R2]: 再生が生かした場所の使い回しが外した別名を外し、 版数の索引を捨て、 `prev.seg` の周期を
                 // 進め始める
                 eng.finish_open_restores();
+                // 列の履歴: 再生の後に履歴の集まりを cell と揃える (この後の書き出しが届かせる)
+                eng.settle_history_at_open();
                 // #451: 本体にあって oplog / `_sync_ops` に無い自分の write を作り直して載せる (下の書き出しが届かせる)
                 let relogged = eng.relog_unlogged_writes(&w);
                 eng.generations().forget_relog_gens();
@@ -37720,6 +38021,8 @@ impl Engine {
                 eng.finish_reconcile(Some(&w));
                 eng.finish_prev_restores();
                 eng.finish_open_restores();
+                // 列の履歴: 再生の後に履歴の集まりを cell と揃える (この後の書き出しが届かせる)
+                eng.settle_history_at_open();
                 let relogged = eng.relog_unlogged_writes(&w);
                 eng.generations().forget_relog_gens();
                 // #992: 仕上げた場所があれば書き出して後始末待ちを落とす
@@ -38434,16 +38737,23 @@ impl Engine {
                 let Some(local) = self.replay_slot(*eid, true) else { return };
                 if hid < self.himos.len() {
                     // #431: 辞書の番号を持つ列は、 再生で入れ直した語の番号に引き直す
-                    let value = match replay.vids.get(&(*value as u32)) {
-                        Some(&v) if self.uses_vocab(hid) => u64::from(v),
-                        _ => *value,
+                    let (value, renamed_from) = match replay.vids.get(&(*value as u32)) {
+                        Some(&v) if self.uses_vocab(hid) => (u64::from(v), Some(*value)),
+                        _ => (*value, None),
                     };
+                    // 語を入れ直せなかった (辞書が満杯: 番号は u32::MAX): 履歴は前の番号の entry を外さず、 偽の値の entry を足さない
+                    // (レビュー 2 回目 D11)
+                    let word_lost = renamed_from.is_some() && value == u64::from(u32::MAX);
                     // request17 step 4: replay も版数付きで書く。 不採用 (= cell に
                     // より新しい版数が載っている、 または同じ版数で値も同じ) なら
                     // 値を戻さない — 戻すと新しい write を古い record で潰す。
                     // #705: 版数が同じでも値が違えば当てる。 「版数が載っている = 値も本体に届いている」 は成り立たない
                     // (版数の列だけ先にディスクに届く像がある、 `accepts_write`)
                     self.set_cell_local(local, *himo_id, value, hlc);
+                    // 履歴: cell が LWW で弾いても (cell の版数だけ先に届いた像) 書き込みは在った。 同じ時刻は重複で落ちる
+                    if !word_lost {
+                        self.hist_replayed_renamed(local, enchudb_oplog::eid_local(*eid), hid, Some(value), renamed_from, hlc, false);
+                    }
                 }
                 // eid 空間の整合 (live bitmap / next_local) は適用可否に依らず進める。
                 self.ensure_live_slot(local);
@@ -38454,6 +38764,7 @@ impl Engine {
                 let Some(local) = self.replay_slot(*eid, false) else { return };
                 if hid < self.himos.len() {
                     self.clear_cell_local(local, *himo_id, hlc);
+                    self.hist_replayed(local, enchudb_oplog::eid_local(*eid), hid, None, hlc, false);
                 }
             }
             DecodedOp::Delete { eid } => {
@@ -38462,6 +38773,10 @@ impl Engine {
                 // `set_tombstone_local` で弾いて本体を残していた。
                 let Some(local) = self.replay_slot(*eid, false) else { return };
                 self.apply_delete_local(local, hlc);
+                // 履歴: 本体の cell が先に落ちていた像でも削除は在った (宣言した列ごとに、 値が残っていれば 「消えた」 を足す)
+                for h in self.hist.declared() {
+                    self.hist_replayed(local, enchudb_oplog::eid_local(*eid), h as usize, None, hlc, true);
+                }
                 // #731: 消えた行の世代の次へ (v15)、 「死んでいる」 印も。 消す道の `live_free` は再生の間は上げない (本体の世代が先に
                 // 届いていると、 今の世代 + 1 では行き過ぎる。 購読には消えた行の世代を渡すので、 上げるのは消した後)。 再生の途中で
                 // 落ちた像は、 次に開く時に同じ record をもう一度再生する (checkpoint は再生を書き出した後に進む)
@@ -38886,6 +39201,8 @@ impl Engine {
                 eng.finish_reconcile(Some(&w));
                 eng.finish_prev_restores();
                 eng.finish_open_restores();
+                // 列の履歴: 再生の後に履歴の集まりを cell と揃える (この後の書き出しが届かせる)
+                eng.settle_history_at_open();
                 let relogged = eng.relog_unlogged_writes(&w);
                 eng.generations().forget_relog_gens();
                 let wal_untouched = Self::wal_untouched_by_open(records.is_empty(), dropped, relogged);
@@ -38908,6 +39225,8 @@ impl Engine {
                 eng.finish_reconcile(Some(&w));
                 eng.finish_prev_restores();
                 eng.finish_open_restores();
+                // 列の履歴: 再生の後に履歴の集まりを cell と揃える (この後の書き出しが届かせる)
+                eng.settle_history_at_open();
                 let relogged = eng.relog_unlogged_writes(&w);
                 eng.generations().forget_relog_gens();
                 // #992: 仕上げた場所があれば書き出して後始末待ちを落とす
@@ -39328,6 +39647,13 @@ impl Engine {
 
         // #833: 裏の thread を持つ engine を値で受けた = `Arc` から取り出されている (thread は前の住所を指したまま)
         assert!(!eng.moved_out_of_arc(), "{MOVED_OUT_OF_ARC}");
+
+        // 列の履歴: WAL の時計を履歴の時計より先へ (WAL の無い session が engine の時計で付けた時刻は壁時計より先に出うる。
+        // 後の WAL の書き込みの時刻が、 同じ行の前の entry より戻らないように)
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(wal) = oplog.as_ref() {
+            eng.observe_history_clock(wal);
+        }
 
         // 書き手の lock (`.db.lock`、 書き手の process は 1 つ) を持つ engine は、 WAL の flock を開いている間 1 回だけ取る
         // (record ごとの flock の lock / unlock = system call 2 回を省く)。 取れなければ今までどおり record ごとに取る
@@ -40388,6 +40714,10 @@ impl Engine {
         }
         // tomb.seg (列の段の後に置いた tombstone と、 使い回しが 0 にした所)
         self.write_out_tombs(set, all, true)?;
+        // 履歴の置き場 。 列の後 (電源断の後の食い違いは開く時の突き合わせが揃える)
+        #[cfg(feature = "crashsim")]
+        write_out_hook::call(write_out_hook::Phase::BeforeHistory);
+        self.write_out_history(all || catch_up)?;
         if all {
             self.columns_settled.store(true, Ordering::Release);
         }
@@ -40743,7 +41073,10 @@ impl Engine {
         // (durability は copy と同じ page-cache level、 backup の fsync は呼び出し側責務)。
         // 0.7.0: .tables には reserved table `_sync_ops` / `_sync_peers` も含む。
         if !self.tables.is_empty() {
-            std::fs::write(tables_path_for(target), serialize_tables(&self.tables, &self.order_decls_raw(), &self.marks_decls_raw(), &self.answer_decls_raw()))?;
+            let mut bytes = serialize_tables(&self.tables, &self.order_decls_raw(), &self.marks_decls_raw(), &self.answer_decls_raw());
+            // 履歴の宣言 (`HIS1`) も (無いと写し先は宣言なし: `hist/` を写しても読めない)
+            serialize_history_decls(&self.hist_decls_raw(), &mut bytes);
+            std::fs::write(tables_path_for(target), bytes)?;
         }
         let eidmap_entries = self.eidmap_entries_with_tombstones();
         if !eidmap_entries.is_empty() {
@@ -40877,6 +41210,23 @@ impl Engine {
         if self.is_readonly() {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "enable_vocab_reclaim: readonly open"));
         }
+        // 列の履歴: 履歴を宣言した Tag の列があれば断る (語の番号が使い回されると、 履歴の値が別の語を指す。 宣言の時と同じ)。
+        // 宣言と並ばないように宣言の lock の下で見て、 印を書く (レビュー B1 / B5)
+        #[cfg(not(target_arch = "wasm32"))]
+        let _decl = self.hist.decl_lock.lock().unwrap_or_else(|p| p.into_inner());
+        #[cfg(not(target_arch = "wasm32"))]
+        if self
+            .hist
+            .declared()
+            .into_iter()
+            .chain(self.hist.held().into_iter().map(|(h, _)| h))
+            .any(|h| self.value_types.get(h as usize) == Some(&ValueType::Tag))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "enable_vocab_reclaim: a Tag column has history (declare_history); word ids must not be reused",
+            ));
+        }
         let header_size = self.layout.read().unwrap().header_size;
         {
             let buf = self.backing.header_mut(header_size);
@@ -40884,8 +41234,7 @@ impl Engine {
                 return Ok(());
             }
             buf[H_VOCAB_RECLAIM..H_VOCAB_RECLAIM + 4].copy_from_slice(&1u32.to_le_bytes());
-            let cur = u32::from_le_bytes(buf[H_VERSION..H_VERSION + 4].try_into().unwrap());
-            buf[H_VERSION..H_VERSION + 4].copy_from_slice(&FILE_VERSION_RECLAIM.max(cur).to_le_bytes());
+            raise_file_version(buf, FILE_VERSION_RECLAIM);
             write_header_crc(buf);
         }
         self.backing.flush_header(header_size)
@@ -41269,7 +41618,9 @@ impl Engine {
         if pending_relog || wal_unsynced {
         } else if closing && self.persist_leaf_free_list().unwrap_or(false) {
             self.himo_reg.mark_index_clean_leaf();
-        } else if closing || self.oplog.is_none() {
+        } else if closing || (self.oplog.is_none() && !self.history_declared()) {
+            // 列の履歴を宣言した WAL の無い session の途中の flush は立てない: その後の書き込みは印を倒さないので、 書いた後に電源が
+            // 落ちると 「きれい」 に見え、 開く時の cell と履歴の突き合わせが走らない (レビュー B4)
             self.himo_reg.mark_index_clean(true);
         }
         // #709: oplog 付きの engine の途中の flush (`flush_clean` / `flush`) では、 紐名の辞書の印を立てない (倒れたまま)。
@@ -41282,6 +41633,10 @@ impl Engine {
         self.write_out_body(true)?;
         if let Backing::Segments(set) = &self.backing {
             set.write_manifest()?;
+        }
+        // 列の履歴: 閉じる時に履歴の場所ごとの最新を置く (開く時に貼る)
+        if closing {
+            self.persist_history_heads();
         }
         Ok(())
     }
@@ -41297,7 +41652,9 @@ impl Engine {
     /// #709: **「きれいに閉じた」 ことにはならない。** oplog 付きの engine では紐名の辞書の印 (= 「きれいに閉じた」 の印)
     /// を立てない。 この後 Drop を通らずに終わった process の次の open は、 紐名の索引を作り直し (紐の数だけ、 安い)、
     /// 落ちた後と同じく本体にあって oplog に無い write の照合 (#451) をする。 oplog の無い engine (standalone) は今まで
-    /// どおり両方の印を立てる。
+    /// どおり両方の印を立てる。 ただし列の履歴を宣言した oplog の無い engine は紐名の印を立てない (宣言の後の書き込みは印を倒さない
+    /// ので、 その後に落ちると履歴と cell の突き合わせが走らない): `flush_clean` で終えて Drop を通らない process の次の open は、
+    /// 紐名の索引の作り直しと履歴の突き合わせ (表の行 × 宣言した列) を払う。 きれいに閉じるには engine を落とす (Drop)。
     #[cfg(not(target_arch = "wasm32"))]
     pub fn flush_clean(&self) -> io::Result<()> {
         if self.is_readonly.load(std::sync::atomic::Ordering::Acquire) {
@@ -41785,7 +42142,7 @@ mod persisted_next_local_tests {
         // sidecar を読み直しても同じ値
         ring.next_local.store(1, std::sync::atomic::Ordering::Release);
         t.next_local.store(42, std::sync::atomic::Ordering::Release);
-        let (tables, _, _, _) = deserialize_tables(&serialize_tables(&eng.tables, &[], &[], &[])).unwrap();
+        let (tables, _, _, _, _) = deserialize_tables(&serialize_tables(&eng.tables, &[], &[], &[])).unwrap();
         let read = |name: &str| tables.iter().find(|t| t.name == name).unwrap().next_local.load(std::sync::atomic::Ordering::Acquire);
         assert_eq!(read("_sync_ops"), capacity);
         assert_eq!(read("t"), 42);
@@ -45346,6 +45703,68 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 列の履歴 (レビュー B7): 落ちる前に履歴の entry だけが前の語の番号 (1000) で届き、 再生が語を別の番号に入れ直した時、 前の番号の
+    /// entry を外す (残すと、 後からその番号に入った別の語として読める)。 落ちる前の書き手の entry は、 書き手の道と同じく
+    /// `hist_replayed` で置く (辞書に語の無い像は、 試験で撮れる電源断の像から作れないので、 ここだけ再生の入力を手で並べる)。
+    #[test]
+    fn replay_renumbering_a_word_voids_the_history_under_the_old_number() {
+        use enchudb_oplog::oplog::DecodedOp;
+        let dir = tmp("b7_replay_vocab_history");
+        let mut eng = Engine::create_growable(&dir).unwrap();
+        eng.define_table("t", 64).unwrap();
+        eng.define_himo_in("t", "g", ValueType::Tag, 0).unwrap();
+        eng.persist_tables().unwrap();
+        let hid = eng.himo_id("t.g").unwrap();
+        assert_eq!(eng.declare_history("t.g"), Ok(true));
+        let e = eng.entity_in("t").unwrap();
+        let slot = eng.slot_unchecked(e);
+        // 落ちる前の書き込みの WAL の時刻 (宣言より後)
+        let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        let hlc = enchudb_oplog::Hlc { wall: ms + 10, logical: 0, peer: 0 };
+        // 落ちる前: 履歴だけが番号 1000 で届いた
+        eng.hist_replayed(slot, enchudb_oplog::eid_local(e), hid, Some(1000), hlc, false);
+        let before: Vec<Option<u64>> = eng.history(e, "t.g").unwrap().iter().map(|c| c.value).collect();
+        assert_eq!(before, vec![Some(1000)], "前提: 前の番号の entry が在る");
+        let mut vids = ReplayVocab::default();
+        eng.apply_oplog_op(&DecodedOp::Vocab { vid: 1000, bytes: b"replayed".to_vec() }, hlc, 0, &mut vids);
+        assert!(!vids.vids.is_empty(), "前提: 再生が語を別の番号に入れ直した");
+        eng.apply_oplog_op(&DecodedOp::Tie { eid: e, himo_id: hid as u16, value: 1000 }, hlc, 0, &mut vids);
+        eng.settle_history_at_open();
+        let now = u64::from(vids.vids[&1000]);
+        let h: Vec<Option<u64>> = eng.history(e, "t.g").unwrap().iter().map(|c| c.value).collect();
+        assert_eq!(h, vec![Some(now)], "前の番号の entry が残った");
+        drop(eng);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 再生で語を入れ直せない (辞書が満杯: 番号は u32::MAX) 時、 履歴は前の番号の entry を外さず、 値 0xFFFFFFFF の偽の版を足さない
+    /// (レビュー 2 回目 D11)。 **前提を作る所だけ手で**: 辞書を満杯にする代わりに、 再生の写像に入れ直せなかった番号を置く。
+    #[test]
+    fn replay_that_cannot_reinsert_a_word_adds_no_false_version() {
+        use enchudb_oplog::oplog::DecodedOp;
+        let dir = tmp("d11_replay_vocab_full");
+        let mut eng = Engine::create_growable(&dir).unwrap();
+        eng.define_table("t", 64).unwrap();
+        eng.define_himo_in("t", "g", ValueType::Tag, 0).unwrap();
+        eng.persist_tables().unwrap();
+        let hid = eng.himo_id("t.g").unwrap();
+        assert_eq!(eng.declare_history("t.g"), Ok(true));
+        let e = eng.entity_in("t").unwrap();
+        let slot = eng.slot_unchecked(e);
+        let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        let hlc = enchudb_oplog::Hlc { wall: ms + 10, logical: 0, peer: 0 };
+        eng.hist_replayed(slot, enchudb_oplog::eid_local(e), hid, Some(1000), hlc, false);
+        let mut vids = ReplayVocab::default();
+        vids.vids.insert(1000, u32::MAX);
+        eng.apply_oplog_op(&DecodedOp::Tie { eid: e, himo_id: hid as u16, value: 1000 }, hlc, 0, &mut vids);
+        eng.settle_history_at_open();
+        let h: Vec<Option<u64>> = eng.history(e, "t.g").unwrap().iter().map(|c| c.value).collect();
+        assert!(!h.contains(&Some(u64::from(u32::MAX))), "偽の版を足した: {h:?}");
+        assert_eq!(h.first(), Some(&Some(1000)), "前の番号の entry を外した: {h:?}");
+        drop(eng);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// #806: 回収する辞書 (#381) の再生: 自分の Vocab の record が指す語は、 後ろの Tie が当たるまで使い回されないこと。
     ///
     /// 落ちた後に開くと参照数を列から数え直し、 参照 0 の場所は全部すぐ使える待ち行列に入る。 語 b の中身は disk に届き、
@@ -48526,8 +48945,8 @@ mod order_decl_sidecar_tests {
         assert_eq!(decls.len(), 1);
         let with = serialize_tables(&eng.tables, &decls, &[], &[]);
         assert!(with.starts_with(&without) && &with[without.len()..without.len() + 4] == b"DIA1", "DIA1 は一番後ろに足す");
-        let (t0, o0, _, _) = deserialize_tables(&without).unwrap();
-        let (t1, o1, _, _) = deserialize_tables(&with).unwrap();
+        let (t0, o0, _, _, _) = deserialize_tables(&without).unwrap();
+        let (t1, o1, _, _, _) = deserialize_tables(&with).unwrap();
         assert!(o0.is_empty());
         assert_eq!(o1, decls);
         assert_eq!(shape(&t0), shape(&eng.tables), "前提: 読み戻した形が元と同じ");
@@ -48535,12 +48954,12 @@ mod order_decl_sidecar_tests {
         // 古い binary の読み方 = DIA1 を知らない = 知らない magic で止まる。 今の読み手で magic だけ変えて写す
         let mut old = with.clone();
         old[without.len()..without.len() + 4].copy_from_slice(b"ZZZ9");
-        let (t2, o2, _, _) = deserialize_tables(&old).unwrap();
+        let (t2, o2, _, _, _) = deserialize_tables(&old).unwrap();
         assert!(o2.is_empty());
         assert_eq!(shape(&t2), shape(&t0), "古い binary に見える table / PK / extent が変わった");
         // 途中で切れた DIA1 は宣言なし (table は有効)
         for cut in [1, 4, 9, 12] {
-            let (t3, o3, _, _) = deserialize_tables(&with[..with.len() - cut]).unwrap();
+            let (t3, o3, _, _, _) = deserialize_tables(&with[..with.len() - cut]).unwrap();
             assert!(o3.is_empty(), "cut {cut}");
             assert_eq!(shape(&t3), shape(&t0), "cut {cut}");
         }
@@ -48620,16 +49039,16 @@ mod marks_decl_sidecar_tests {
         assert!(!without.windows(4).any(|w| w == b"MRK1"), "宣言が無ければ MRK1 を書かない");
         let with = serialize_tables(&eng.tables, &orders, &[age], &[]);
         assert!(with.starts_with(&without) && &with[without.len()..without.len() + 4] == b"MRK1", "MRK1 は DIA1 の後ろに足す");
-        let (t, o, m, _) = deserialize_tables(&with).unwrap();
+        let (t, o, m, _, _) = deserialize_tables(&with).unwrap();
         assert_eq!((t.len(), o, m), (eng.tables.len(), orders.clone(), vec![age]));
         // 古い binary の読み方 = MRK1 を知らない = 知らない magic で止まる。 今の読み手で magic だけ変えて写す
         let mut old = with.clone();
         let at = without.len();
         old[at..at + 4].copy_from_slice(b"ZZZ9");
-        let (t2, o2, m2, _) = deserialize_tables(&old).unwrap();
+        let (t2, o2, m2, _, _) = deserialize_tables(&old).unwrap();
         assert_eq!((t2.len(), o2, m2), (eng.tables.len(), orders.clone(), vec![]));
         // 途中で切れた MRK1 は宣言なし (table と並びは有効)
-        let (t3, o3, m3, _) = deserialize_tables(&with[..with.len() - 2]).unwrap();
+        let (t3, o3, m3, _, _) = deserialize_tables(&with[..with.len() - 2]).unwrap();
         assert_eq!((t3.len(), o3, m3), (eng.tables.len(), orders, vec![]));
         drop(eng);
         let _ = crate::db_files::remove_db(&path);
@@ -48656,12 +49075,12 @@ mod marks_decl_sidecar_tests {
         assert!(!eng.declare_marks("u.age").unwrap(), "組む前の宣言は次に組む時から (今は効いていない)");
         assert!(!eng.declare_marks("u.age").unwrap(), "2 度目は何もしない");
         eng.persist_tables().unwrap();
-        let (_, _, m, _) = load_tables_from_sidecar(&path).unwrap().unwrap();
+        let (_, _, m, _, _) = load_tables_from_sidecar(&path).unwrap().unwrap();
         assert_eq!(m, vec![eng.himo_id("u.age").unwrap() as u16], "宣言は sidecar に書く");
         assert!(eng.drop_marks("u.age").unwrap());
         assert!(!eng.drop_marks("u.age").unwrap());
         eng.persist_tables().unwrap();
-        let (_, _, m, _) = load_tables_from_sidecar(&path).unwrap().unwrap();
+        let (_, _, m, _, _) = load_tables_from_sidecar(&path).unwrap().unwrap();
         assert!(m.is_empty(), "外すと sidecar からも消える");
         drop(eng);
         let _ = crate::db_files::remove_db(&path);
@@ -48737,17 +49156,17 @@ mod answer_decl_sidecar_tests {
         assert!(!without.windows(4).any(|w| w == b"ANS1"), "宣言が無ければ ANS1 を書かない");
         let with = serialize_tables(&eng.tables, &orders, &[age], &answers);
         assert!(with.starts_with(&without) && &with[without.len()..without.len() + 4] == b"ANS1", "ANS1 は MRK1 の後ろに足す");
-        let (t, o, m, a) = deserialize_tables(&with).unwrap();
+        let (t, o, m, a, _) = deserialize_tables(&with).unwrap();
         assert_eq!((t.len(), o, m, a), (eng.tables.len(), orders.clone(), vec![age], answers.clone()));
         // 古い binary の読み方 = ANS1 を知らない = 知らない magic で止まる。 今の読み手で magic だけ変えて写す
         let mut old = with.clone();
         let at = without.len();
         old[at..at + 4].copy_from_slice(b"ZZZ9");
-        let (t2, o2, m2, a2) = deserialize_tables(&old).unwrap();
+        let (t2, o2, m2, a2, _) = deserialize_tables(&old).unwrap();
         assert_eq!((t2.len(), o2, m2, a2), (eng.tables.len(), orders.clone(), vec![age], vec![]));
         // 途中で切れた ANS1 は宣言なし (table / 並び / 印は有効)
         for cut in [1usize, 7, 20, with.len() - at - 5] {
-            let (t3, o3, m3, a3) = deserialize_tables(&with[..with.len() - cut]).unwrap();
+            let (t3, o3, m3, a3, _) = deserialize_tables(&with[..with.len() - cut]).unwrap();
             assert_eq!((t3.len(), o3, m3, a3), (eng.tables.len(), orders.clone(), vec![age], vec![]), "cut {cut}");
         }
         drop(eng);
@@ -48789,20 +49208,20 @@ mod answer_decl_sidecar_tests {
         assert_eq!(a.id(), b.id(), "同じ形は同じ購読");
         assert_eq!(eng.answer("adults").map(|x| x.id()), Some(a.id()));
         eng.persist_tables().unwrap();
-        let (_, _, _, stored) = load_tables_from_sidecar(&path).unwrap().unwrap();
+        let (_, _, _, stored, _) = load_tables_from_sidecar(&path).unwrap().unwrap();
         assert_eq!(stored, vec![("adults".to_string(), first)], "宣言は sidecar に書く");
         let second = AnswerSpec::Set { preds: vec![LivePred::Range { himo_id: age, lo: 65, hi: u64::MAX }] };
         let c = eng.declare_answer("adults", second.clone()).unwrap();
         assert_ne!(c.id(), a.id(), "違う形は置き換え");
         assert_eq!(eng.answer_spec("adults"), Some(second.clone()));
         eng.persist_tables().unwrap();
-        let (_, _, _, stored) = load_tables_from_sidecar(&path).unwrap().unwrap();
+        let (_, _, _, stored, _) = load_tables_from_sidecar(&path).unwrap().unwrap();
         assert_eq!(stored, vec![("adults".to_string(), second)]);
         assert!(eng.drop_answer("adults"));
         assert!(!eng.drop_answer("adults"));
         assert!(eng.answer("adults").is_none());
         eng.persist_tables().unwrap();
-        let (_, _, _, stored) = load_tables_from_sidecar(&path).unwrap().unwrap();
+        let (_, _, _, stored, _) = load_tables_from_sidecar(&path).unwrap().unwrap();
         assert!(stored.is_empty(), "外すと sidecar からも消える");
         drop(eng);
         let _ = crate::db_files::remove_db(&path);

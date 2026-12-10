@@ -71,7 +71,7 @@ pub use enchudb_engine::TouchedDelta;
 /// 差分の位置: 名前付きの位置 ([`Database::cursor_get`] / [`Database::cursor_set`]) と、 組めない位置の印
 /// ([`LiveQuery::poll_since`])。
 pub use enchudb_engine::{Cursor, Truncated, CURSOR_ANSWER, CURSOR_CHANGEFEED};
-use enchudb_oplog::EntityId;
+pub use enchudb_oplog::EntityId;
 use std::sync::Arc;
 
 // 0.8.7: schema sidecar 拡張子。 `{db_path}.schema` で永続化。
@@ -853,6 +853,7 @@ impl Database {
             local_only: false,
             orders: Vec::new(),
             marks: Vec::new(),
+            history: Vec::new(),
         }
     }
 
@@ -1600,6 +1601,8 @@ pub struct TableBuilder<'a> {
     orders: Vec<(String, String, Vec<i64>)>,
     /// 位置の印の宣言 (列)。 build でまとめて検査する。
     marks: Vec<String>,
+    /// 履歴の宣言 (列)。 build でまとめて検査する。
+    history: Vec<String>,
 }
 
 impl<'a> TableBuilder<'a> {
@@ -1720,8 +1723,31 @@ impl<'a> TableBuilder<'a> {
         self
     }
 
+    /// 列に履歴を持たせる (SQL:2011 の system-versioned の列): 書き込み・外す・行の削除を、 行ごとに (時刻, 値) で残す。 読みは
+    /// [`Table::for_system_time_as_of`] / [`Table::for_system_time_between`] / [`Table::for_system_time_from_to`] /
+    /// [`Table::for_system_time_all`] (SQL:2011 の `FOR SYSTEM_TIME`)。 時刻は UNIX epoch からの ms。
+    ///
+    /// ```ignore
+    /// db.table("t").number("id").number("score").primary_key("id").history("id").history("score").build()?;
+    /// ```
+    ///
+    /// - 履歴の始まりは `build()` で宣言した時。 その時に値のある行は、 その時の値から残る。 それより前の時点を問うと
+    ///   [`TemporalError::BeforeHistoryStart`]
+    /// - WAL は要らない (WAL 付き / 無しどちらでも時刻は壁時計の ms、 開き直しても残る)。 WAL の無い書き込みの時刻は 壁時計の ms と
+    ///   列の時計 + 1 の大きい方 (同じ ms に 2 回書くと、 時計が壁時計より少し先に出る)
+    /// - 消した行を過去の答え (`where_eq`) から主キーで引き直すなら、 主キーの列にも `.history()` を付ける (消した行の今の値は無い)
+    /// - 足すだけ (書かない build は宣言を外さない。 外すのは engine の `drop_history` = 履歴を捨てる)
+    /// - 付けられない列 (`build()` が `SchemaError::BadValue` を返す): Leaf の列、 sync する DB (`enable_sync`)、 語を回収する DB の
+    ///   Tag の列、 packed / memory の DB、 readonly で開いた DB、 wasm
+    /// - 宣言のある DB は format v16 になり、 0.38 以前の binary は開かない (書き込みを履歴に足さないため)。 宣言を全部外して
+    ///   (engine の `drop_history`) 閉じると元の format に戻る
+    pub fn history(mut self, col: &str) -> Self {
+        self.history.push(col.to_string());
+        self
+    }
+
     pub fn build(self) -> Result<Table<'a>, SchemaError> {
-        let TableBuilder { db, name, cols: col_specs, pk, relations, capacity: capacity_hint, local_only, orders, marks } = self;
+        let TableBuilder { db, name, cols: col_specs, pk, relations, capacity: capacity_hint, local_only, orders, marks, history } = self;
         let declared: Vec<(String, ColumnType)> = col_specs.iter().map(|(n, t, _)| (n.clone(), *t)).collect();
 
         // 既存 table と同名の場合 (#73 G1):
@@ -1743,16 +1769,23 @@ impl<'a> TableBuilder<'a> {
                     let marks = check_marks(&cols, &marks)?;
                     sync_marks(&db.eng, &existing, &marks)?;
                 }
+                if !history.is_empty() {
+                    let cols: Vec<(String, ColumnType)> = existing.cols.iter().map(|c| (c.name.clone(), c.ty)).collect();
+                    let history = check_history(&cols, &history)?;
+                    add_history(&db.eng, &existing, &history)?;
+                }
                 drop(existing);
                 return built_handle(db, &name);
             }
             let orders = check_orders(&declared, &orders)?;
             let marks = check_marks(&declared, &marks)?;
+            let history = check_history(&declared, &history)?;
             let inner = db.migrate_existing_table(
                 existing, &col_specs, pk.as_deref(), &relations,
             )?;
             sync_orders(&db.eng, &inner, &orders)?;
             sync_marks(&db.eng, &inner, &marks)?;
+            add_history(&db.eng, &inner, &history)?;
             drop(inner);
             return built_handle(db, &name);
         }
@@ -1790,6 +1823,7 @@ impl<'a> TableBuilder<'a> {
         // 並びの索引の検査 (engine に何か作る前に)
         let orders = check_orders(&declared, &orders)?;
         let marks = check_marks(&declared, &marks)?;
+        let history = check_history(&declared, &history)?;
 
         // 0.8.7: schema_meta_entity の eager 予約は撤去 (= `.schema` sidecar に
         // 移行したので anonymous entity を確保する必要が無くなった)。
@@ -1896,6 +1930,7 @@ impl<'a> TableBuilder<'a> {
         // engine に table が残っていた (schema の blob だけ古い) 時は、 engine が戻した並びもここで宣言に合わせる
         sync_orders(&db.eng, &inner, &orders)?;
         sync_marks(&db.eng, &inner, &marks)?;
+        add_history(&db.eng, &inner, &history)?;
         db.tables.push(inner.clone());
         // 0.8.2: build phase 中の persist_schema は finish_* に coalesce
         // (= 1 build = 1 fsync ≒ 47ms の linear scaling を解消、 issue #19)。
@@ -2011,6 +2046,47 @@ fn sync_marks(eng: &Engine, t: &TableInner, marks: &[String]) -> Result<(), Sche
             eng.declare_marks(&c.himo_name).map_err(SchemaError::BadValue)?;
         } else if !wanted && has {
             eng.drop_marks(&c.himo_name).map_err(SchemaError::Internal)?;
+        }
+    }
+    Ok(())
+}
+
+/// `history` (列の名前) を検査する: 列があること、 Leaf でないこと、 同じ列を 2 度書かないこと。
+fn check_history(cols: &[(String, ColumnType)], history: &[String]) -> Result<Vec<String>, SchemaError> {
+    let mut out: Vec<String> = Vec::with_capacity(history.len());
+    for m in history {
+        let Some((name, ty)) = cols.iter().find(|(n, _)| n.eq_ignore_ascii_case(m)) else {
+            return Err(SchemaError::BadValue(format!("history on {m:?}: no such column")));
+        };
+        if *ty == ColumnType::Leaf {
+            return Err(SchemaError::BadValue(format!("history on {m:?}: a Leaf column does not take history")));
+        }
+        if out.iter().any(|o| o == name) {
+            return Err(SchemaError::BadValue(format!("history: column {m:?} written twice")));
+        }
+        out.push(name.clone());
+    }
+    Ok(out)
+}
+
+/// 表 `t` の、 検査済みの宣言 `history` の列に履歴を足す (足すだけ。 外すのは engine の `drop_history`)。 途中の列で断られたら、
+/// この呼び出しで足した宣言を外してから Err (前は前の列の宣言が残った: レビュー B12)。
+fn add_history(eng: &Engine, t: &TableInner, history: &[String]) -> Result<(), SchemaError> {
+    let mut added: Vec<&str> = Vec::new();
+    for c in &t.cols {
+        if history.iter().any(|m| m.eq_ignore_ascii_case(&c.name)) {
+            match eng.declare_history(&c.himo_name) {
+                Ok(true) => added.push(&c.himo_name),
+                Ok(false) => {}
+                Err(e) => {
+                    for h in added {
+                        if let Err(d) = eng.drop_history(h) {
+                            eprintln!("warning: history on {h:?}: could not undo the declaration after a refused one: {d}");
+                        }
+                    }
+                    return Err(SchemaError::BadValue(e));
+                }
+            }
         }
     }
     Ok(())
@@ -7286,6 +7362,268 @@ impl<'a> Query<'a> {
         let db = self.db;
         let eids = self.find()?;
         Ok(db.eng.histogram_eids_par(&himo, &eids, vmin, vmax, n_buckets))
+    }
+}
+
+// ─────────────────────────── 時点の読み (SQL:2011 の FOR SYSTEM_TIME) ───────────────────────────
+//
+// 列の履歴: `.history(col)` を宣言した列の、 過去の時点の値と変更の一覧。 時刻はアプリの壁時計の ms (UNIX epoch)。
+// 名前は SQL:2011 の system-versioned table の問い (`FOR SYSTEM_TIME AS OF` / `BETWEEN … AND …` / `FROM … TO …` / `ALL`) に揃える。
+
+/// 時点の読みが答えられない理由。
+#[derive(Debug)]
+pub enum TemporalError {
+    /// 列はあるが履歴が無い (`.history(col)` を宣言していない)。 列そのものが無ければ `Schema(SchemaError::UnknownColumn)`
+    NoHistory(String),
+    /// 時点が残した履歴の始まり (宣言の時刻 / `delete_history_before` で捨てた所) より前。 `starts_at_ms` 以後なら答えられる
+    BeforeHistoryStart { starts_at_ms: u64 },
+    Schema(SchemaError),
+}
+
+impl std::fmt::Display for TemporalError {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            TemporalError::NoHistory(c) => write!(f, "column {c:?} keeps no history (declare it with .history({c:?}))"),
+            TemporalError::BeforeHistoryStart { starts_at_ms } => {
+                write!(f, "the time is before the kept history (history starts at {starts_at_ms} ms)")
+            }
+            TemporalError::Schema(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for TemporalError {}
+
+impl From<SchemaError> for TemporalError {
+    fn from(e: SchemaError) -> Self {
+        TemporalError::Schema(e)
+    }
+}
+
+/// 1 行 1 列の 1 版 (SQL:2011 の履歴の行: 値と、 その値だった期間 [`sys_start_ms`, `sys_end_ms`))。
+#[derive(Debug, Clone, PartialEq)]
+pub struct RowVersion {
+    /// 値 (`None` = 値が無い: 外した / 行を消した)
+    pub value: Option<Value>,
+    /// この値になった時刻 (ms)
+    pub sys_start_ms: u64,
+    /// 次の版の時刻 (ms)。 今の版は `None`
+    pub sys_end_ms: Option<u64>,
+    /// 行を消した版
+    pub deleted: bool,
+    /// この版より前の版は無い / 捨てた: 宣言した時に既に値のあった行の最初の版 (`sys_start_ms` は宣言の時: 本当にこの値になったのは
+    /// それより前、 表示は 「X 以前から」)、 または [`Table::delete_history_before`] で古い版を捨てた後の最初の版 (`sys_start_ms` は
+    /// この値になった本当の時刻)
+    pub from_history_start: bool,
+    /// 始まりの時刻が 「遅くとも」: 電源断の後に開き直した時、 WAL に載らなかった書き込みを今の値に揃えた版。 本当の変更はそれより前
+    /// (表示は 「遅くとも X」)。 普段の書き込みでは立たない
+    pub uncertain: bool,
+}
+
+/// 履歴の時刻が表せる ms の上限 (時刻は wall << 20 | logical)。
+const HIST_MS_MAX: u64 = (1 << 44) - 1;
+
+/// ms → 履歴の時刻 (その ms の終わり: その ms の中の変更を全部含む)。 表せない先の ms は時刻の最大 (今の値) に飽和させる (前は
+/// wall << 20 があふれて小さい時刻になった: レビュー B11)。
+fn hist_time_of_ms(ms: u64) -> u64 {
+    if ms >= HIST_MS_MAX {
+        return u64::MAX;
+    }
+    enchudb_engine::history::pack(enchudb_oplog::Hlc { wall: ms + 1, logical: 0, peer: 0 }).saturating_sub(1)
+}
+
+fn ms_of_hist_time(t: u64) -> u64 {
+    enchudb_engine::history::unpack(t).wall
+}
+
+impl<'a> Table<'a> {
+    /// SQL:2011 `FOR SYSTEM_TIME AS OF ms`: 時点 `ms` (UNIX epoch からの ms = `std::time::SystemTime::now()` と同じ時計) の値を読む。
+    ///
+    /// - その ms の中の変更を含む: 時刻を取ってすぐ書くと、 書き込みは同じ ms に入って `as_of(その ms)` に見える。 「この書き込みの前」
+    ///   を残すなら、 時刻を取った後に次の ms まで待つか、 `ms - 1` を問う
+    /// - 今 (確定の線) より先を問うと今の値。 書いている途中の書き込みは、 [`Table::history_now_ms`] 以下の時点なら後から変わらない
+    ///
+    /// ```ignore
+    /// let then = t.for_system_time_as_of(ms);
+    /// let score = then.get(eid, "score")?;            // 1 行の値
+    /// let rows = then.where_eq("status", "open")?;    // その時に open だった行
+    /// ```
+    pub fn for_system_time_as_of(&self, ms: u64) -> AsOf<'a> {
+        AsOf { db: self.db, table: self.inner, t: hist_time_of_ms(ms) }
+    }
+
+    /// SQL:2011 `FOR SYSTEM_TIME BETWEEN from_ms AND to_ms`: 期間が [from_ms, to_ms] (両端を含む) に重なる版。
+    pub fn for_system_time_between(&self, from_ms: u64, to_ms: u64) -> SystemTimeRange<'a> {
+        SystemTimeRange { db: self.db, table: self.inner, from_ms, to_ms: Some(to_ms), to_inclusive: true }
+    }
+
+    /// SQL:2011 `FOR SYSTEM_TIME FROM from_ms TO to_ms`: 期間が [from_ms, to_ms) (終わりを含まない) に重なる版。
+    pub fn for_system_time_from_to(&self, from_ms: u64, to_ms: u64) -> SystemTimeRange<'a> {
+        SystemTimeRange { db: self.db, table: self.inner, from_ms, to_ms: Some(to_ms), to_inclusive: false }
+    }
+
+    /// SQL:2011 `FOR SYSTEM_TIME ALL`: 残した版を全部。
+    pub fn for_system_time_all(&self) -> SystemTimeRange<'a> {
+        SystemTimeRange { db: self.db, table: self.inner, from_ms: 0, to_ms: None, to_inclusive: true }
+    }
+
+    /// SQL (MariaDB) の `DELETE HISTORY FROM t BEFORE SYSTEM_TIME ms`: 表の履歴を持つ列の、 時点 `ms` より古い版を捨てる。 いつ・どれだけ
+    /// 捨てるか (何日分を残すか) はアプリが決めて定期に呼ぶ。 履歴は区間 (既定 entry 100 万件ほど) ごとに捨てるので、 `ms` より少し古い
+    /// 版は残りうる: 捨てた後の履歴の始まりは [`Table::history_starts_at`]。 捨てた後も、 始まり以後の時点の答えは変わらない (始まりの
+    /// 時点の値は残す: 各行の最初の版は `from_history_start`)。 書き込みは止めない。 捨てた列の数。
+    pub fn delete_history_before(&self, ms: u64) -> Result<usize, TemporalError> {
+        let mut n = 0;
+        for c in &self.inner.cols {
+            if !self.db.eng.history_declarations().contains(&c.himo_name) {
+                continue;
+            }
+            match self.db.eng.delete_history_before(&c.himo_name, hist_time_of_ms(ms)) {
+                Ok(Some(_)) => n += 1,
+                Ok(None) => {}
+                Err(e) => return Err(TemporalError::Schema(SchemaError::Io(e))),
+            }
+        }
+        Ok(n)
+    }
+
+    /// 列 `col` の履歴の今 (ms): この時点以下の `as_of` の答えは後から変わらない (書いている途中の書き込みは入らない)。 アプリが
+    /// 「今」 を控えて後で問う時はこれを使う (壁時計は同じ ms に書いた分だけ遅れうる)。
+    ///
+    /// 書き手の process では、 時計 (宣言した列の時計と WAL の時計) を次の ms の始まりへ進める: その後に同じ ms に書いた変更は
+    /// 次の ms の時刻で刻まれる (壁時計より最大 1 ms 先)。 自分の書き込みを `SystemTime::now()` の ms で問うと見えないことがある:
+    /// 書いた後の時点は、 もう一度 `history_now_ms` で取る。
+    pub fn history_now_ms(&self, col: &str) -> Result<u64, TemporalError> {
+        let cd = hist_col(self.inner, col)?;
+        let t = self.db.eng.history_settle_now(&cd.himo_name).map_err(|e| hist_err(col, e))?;
+        // 確定の線 t までに終わった最後の ms (`as_of(ms)` は ms の終わりまでを含む: t が ms の途中なら、 その ms の t より後の書き込みが
+        // 後から入る。 レビュー B2)
+        Ok(ms_of_hist_time(t.saturating_add(1)).saturating_sub(1))
+    }
+
+    /// 列 `col` の履歴の始まり (ms): これより前の時点は [`TemporalError::BeforeHistoryStart`]。
+    pub fn history_starts_at(&self, col: &str) -> Result<u64, TemporalError> {
+        let cd = hist_col(self.inner, col)?;
+        let h = self.db.eng.history_starts_at(&cd.himo_name).map_err(|e| hist_err(col, e))?;
+        Ok(ms_of_hist_time(h))
+    }
+}
+
+fn hist_col<'t>(t: &'t TableInner, col: &str) -> Result<&'t ColumnInner, TemporalError> {
+    t.col(col).ok_or_else(|| TemporalError::Schema(SchemaError::UnknownColumn(col.to_string())))
+}
+
+fn hist_err(col: &str, e: enchudb_engine::history::HistError) -> TemporalError {
+    use enchudb_engine::history::HistError;
+    match e {
+        HistError::NotDeclared => TemporalError::NoHistory(col.to_string()),
+        HistError::TooOld { starts_at } => TemporalError::BeforeHistoryStart { starts_at_ms: ms_of_hist_time(starts_at) },
+        HistError::Unavailable => TemporalError::Schema(SchemaError::Io(
+            "history is not readable in this process (a readonly process while the writer did not close cleanly, a declaration kept \
+             without its files or for a column that no longer allows history, or a relink that failed; drop_history removes a kept \
+             declaration)"
+                .into(),
+        )),
+    }
+}
+
+/// 履歴の値 (列の型の生の数) → `Value`。
+fn hist_value(eng: &Engine, cd: &ColumnInner, raw: u64) -> Value {
+    match cd.ty {
+        ColumnType::Number => Value::Number(raw as i64),
+        ColumnType::BigInt => Value::Number(big_val(raw)),
+        ColumnType::Ref => Value::Ref(eng.ref_eid(raw)),
+        ColumnType::Tag | ColumnType::Leaf => Value::Text(String::from_utf8_lossy(eng.vocab_text(raw as u32)).into_owned()),
+    }
+}
+
+/// [`Table::for_system_time_as_of`] の時点。
+pub struct AsOf<'a> {
+    db: &'a Database,
+    table: &'a TableInner,
+    t: u64,
+}
+
+impl<'a> AsOf<'a> {
+    /// 行 `eid` の列 `col` のその時点の値 (`None` = 値が無い / まだ居ない / 消えていた)。 消えた行も、 前に得た eid で読める。
+    pub fn get(&self, eid: EntityId, col: &str) -> Result<Option<Value>, TemporalError> {
+        let cd = hist_col(self.table, col)?;
+        let eng = self.db.engine();
+        let at = eng.value_at(eid, &cd.himo_name, self.t).map_err(|e| hist_err(col, e))?;
+        Ok(at.value.map(|v| hist_value(eng, cd, v)))
+    }
+
+    /// いくつもの列 (どれも履歴を宣言した列)。
+    pub fn get_many(&self, eid: EntityId, cols: &[&str]) -> Result<Vec<Option<Value>>, TemporalError> {
+        cols.iter().map(|c| self.get(eid, c)).collect()
+    }
+
+    /// その時点に列 `col` が `val` だった行 (順不同)。 消した行も入る: 主キーで引き直すなら主キーの列にも `.history()` を付けて
+    /// `get(eid, "id")` で読む。
+    pub fn where_eq<V: Into<Value>>(&self, col: &str, val: V) -> Result<Vec<EntityId>, TemporalError> {
+        let cd = hist_col(self.table, col)?;
+        let eng = self.db.engine();
+        let raw = value_to_raw_for_query(eng, cd, &val.into())?;
+        if raw == u64::MAX {
+            // 辞書に無い語 (どの時点にも無い)。 時点が始まりより前かは見る
+            let h = eng.history_starts_at(&cd.himo_name).map_err(|e| hist_err(col, e))?;
+            if self.t < h {
+                return Err(TemporalError::BeforeHistoryStart { starts_at_ms: ms_of_hist_time(h) });
+            }
+            return Ok(Vec::new());
+        }
+        eng.pull_at(&cd.himo_name, raw, self.t).map_err(|e| hist_err(col, e))
+    }
+
+    /// その時点に列 `col` が `val` だった行の数。
+    pub fn count_eq<V: Into<Value>>(&self, col: &str, val: V) -> Result<usize, TemporalError> {
+        Ok(self.where_eq(col, val)?.len())
+    }
+}
+
+/// [`Table::for_system_time_between`] / `from_to` / `all` の期間。
+pub struct SystemTimeRange<'a> {
+    db: &'a Database,
+    table: &'a TableInner,
+    from_ms: u64,
+    to_ms: Option<u64>,
+    to_inclusive: bool,
+}
+
+impl<'a> SystemTimeRange<'a> {
+    /// 行 `eid` の列 `col` の版のうち、 期間に重なる物 (古い順): 「いつ何に変わったか」。 **誰が** 変えたかは残さない (変えた人を
+    /// 残すなら、 `changed_by` のような列を作って `.history()` を付け、 同じ commit で書く)。 同じ ms に 2 回変わると、 前の版は長さ 0
+    /// (`sys_start_ms == sys_end_ms`) になる。
+    pub fn versions(&self, eid: EntityId, col: &str) -> Result<Vec<RowVersion>, TemporalError> {
+        let cd = hist_col(self.table, col)?;
+        let eng = self.db.engine();
+        let h = eng.history(eid, &cd.himo_name).map_err(|e| hist_err(col, e))?;
+        // 端が逆 (BETWEEN は to < from、 FROM-TO は to <= from) の期間は空 (SQL:2011 の ASYMMETRIC。 レビュー B10)
+        if self.to_ms.is_some_and(|to| if self.to_inclusive { to < self.from_ms } else { to <= self.from_ms }) {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(h.len());
+        for (i, c) in h.iter().enumerate() {
+            let start = ms_of_hist_time(c.time);
+            let end = h.get(i + 1).map(|n| ms_of_hist_time(n.time));
+            // 期間 [start, end) が [from, to] / [from, to) に重なる
+            let after_from = end.is_none_or(|e| e > self.from_ms);
+            let before_to = match self.to_ms {
+                None => true,
+                Some(to) if self.to_inclusive => start <= to,
+                Some(to) => start < to,
+            };
+            if after_from && before_to {
+                out.push(RowVersion {
+                    value: c.value.map(|v| hist_value(eng, cd, v)),
+                    sys_start_ms: start,
+                    sys_end_ms: end,
+                    deleted: c.deleted,
+                    from_history_start: c.base,
+                    uncertain: c.observed,
+                });
+            }
+        }
+        Ok(out)
     }
 }
 
