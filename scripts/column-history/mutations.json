@@ -842,8 +842,8 @@
  {
   "name": "sync: 繋ぎ直しの並びに peer を入れない",
   "file": "crates/enchudb-engine/src/history.rs",
-  "find": "        items.sort_by_cached_key(|&(eid, t, idx)| (first_time[&eid], eid, t, peer_of(idx), idx));",
-  "replace": "        items.sort_by_cached_key(|&(eid, t, idx)| (first_time[&eid], eid, t, idx, peer_of(idx)));"
+  "find": "        items.sort_by_cached_key(|&(eid, t, idx)| (keep_last == Some(eid), first_time[&eid], eid, t, peer_of(idx), idx));",
+  "replace": "        items.sort_by_cached_key(|&(eid, t, idx)| (keep_last == Some(eid), first_time[&eid], eid, t, idx, peer_of(idx)));"
  },
  {
   "name": "sync: 同じ (時刻, peer, 値) を落とさない",
@@ -1022,7 +1022,7 @@
  {
   "name": "sync 2: 使い回した行への 2 人目の削除を足さない",
   "file": "crates/enchudb-engine/src/engine.rs",
-  "find": "            self.hist_note_gone_delete(foreign_eid, hlc);\n",
+  "find": "            if !hist_noted {\n                self.hist_note_gone_delete(foreign_eid, hlc);\n            }\n",
   "replace": ""
  },
  {
@@ -1040,7 +1040,7 @@
  {
   "name": "sync 2: 当たらなかった Tie を履歴に渡さない",
   "file": "crates/enchudb-sync/src/sync.rs",
-  "find": "                if r == ApplyResult::SkippedOlder {\n                    self.engine.hist_note_unapplied(*eid, *himo_id, Some(value), rec.hlc);",
+  "find": "                if r == ApplyResult::SkippedOlder && self.engine.hist_wants(*himo_id) && !self.engine.is_live_unchecked(local_eid) {\n                    self.engine.hist_note_unapplied(*eid, *himo_id, Some(value), rec.hlc);",
   "replace": "                if false {\n                    self.engine.hist_note_unapplied(*eid, *himo_id, Some(value), rec.hlc);"
  },
  {

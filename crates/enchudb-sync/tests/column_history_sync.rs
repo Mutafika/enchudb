@@ -660,8 +660,8 @@ fn a_second_delete_after_a_late_write_reaches_the_reused_rows_history() {
     assert_same_everywhere(&b, &r, world, &times, &[2], "使い回しの後の 2 人目の削除");
 }
 
-/// 自分の行 (B が作って消し、 場所を使い回した) に、 他の peer が削除より前に書いた書き込みが後から届く。 削除の前に届いた形と
-/// 同じ答え。
+/// 自分の行 (B が作って消し、 場所を使い回した) に、 他の peer が削除より前に書いた書き込みと、 その peer の別の削除が後から届く。
+/// 使い回す前に届いた形と同じ答え。
 #[test]
 fn a_late_write_to_an_own_row_that_was_deleted_and_reused() {
     let run = |late: bool| -> (Peer, EntityId, u64, u64) {
@@ -679,10 +679,15 @@ fn a_late_write_to_an_own_row_that_was_deleted_and_reused() {
         }
         b.eng.delete(r);
         b.eng.oplog_commit();
+        // 書き手 3 も別に消す (B の削除より後の時刻)
+        let d3 = delete(Hlc { wall: made.wall + 10_000, logical: 0, peer: 3 }, 3, r);
+        if !late {
+            b.receive(3, std::slice::from_ref(&d3));
+        }
         fill(&b);
         assert!(b.eng.is_gone_own_eid(r), "前提: 消えた行の場所を使い回した");
         if late {
-            b.receive(3, std::slice::from_ref(&x));
+            b.receive(3, &[x.clone(), d3]);
         }
         (b, r, pack(made), pack(x.hlc))
     };
@@ -696,7 +701,7 @@ fn a_late_write_to_an_own_row_that_was_deleted_and_reused() {
         shapes.push(v(&b, r));
     }
     assert_eq!(shapes[0], shapes[1]);
-    assert_eq!(shapes[1], vec![(Some(1), false), (Some(2), false), (None, true)]);
+    assert_eq!(shapes[1], vec![(Some(1), false), (Some(2), false), (None, true), (None, true)]);
 }
 
 /// 削除の後に届いた削除より前の書き込みが、 きれいに閉じた後・落ちた後 (子の process) の開き直しでも同じ答え。 場所を使い回した

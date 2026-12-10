@@ -2516,7 +2516,7 @@ impl Syncer {
                     return self.apply_one(store, rec, None, dying);
                 }
                 // 列の履歴 (sync する DB): 当たらなかった書き込みが消えた行宛てで削除より前なら、 その行の鎖へ
-                if r == ApplyResult::SkippedOlder {
+                if r == ApplyResult::SkippedOlder && self.engine.hist_wants(*himo_id) && !self.engine.is_live_unchecked(local_eid) {
                     self.engine.hist_note_unapplied(*eid, *himo_id, Some(value), rec.hlc);
                 }
                 // 当てた後に (LWW で負けても) 束ねた identity のカードと名前の年表に積む (最初の改名は、 当てる前のカードから
@@ -2604,7 +2604,7 @@ impl Syncer {
                 if self.gone_after_resolve(r, local_eid, row) {
                     return self.apply_one(store, rec, None, dying);
                 }
-                if r == ApplyResult::SkippedOlder {
+                if r == ApplyResult::SkippedOlder && self.engine.hist_wants(*himo_id) && !self.engine.is_live_unchecked(local_eid) {
                     self.engine.hist_note_unapplied(*eid, *himo_id, Some(u64::from(value)), rec.hlc);
                 }
                 // #928 の読み直し [5]: 束ねた identity のカードは当てた後に積む (Tie と同じ)
@@ -2632,7 +2632,7 @@ impl Syncer {
                 if self.gone_after_resolve(r, local_eid, row) {
                     return self.apply_one(store, rec, None, dying);
                 }
-                if r == ApplyResult::SkippedOlder {
+                if r == ApplyResult::SkippedOlder && self.engine.hist_wants(*himo_id) && !self.engine.is_live_unchecked(local_eid) {
                     self.engine.hist_note_unapplied(*eid, *himo_id, None, rec.hlc);
                 }
                 // #928 の読み直し [5]: カードは当てた後に (TieRef と同じ)
@@ -2686,7 +2686,7 @@ impl Syncer {
                 if self.gone_after_resolve(r, local_eid, row) {
                     return self.apply_one(store, rec, None, dying);
                 }
-                if r == ApplyResult::SkippedOlder {
+                if r == ApplyResult::SkippedOlder && self.engine.hist_wants(local_hid) && !self.engine.is_live_unchecked(local_eid) {
                     self.engine.hist_note_unapplied(*eid, local_hid, Some(value), rec.hlc);
                 }
                 // #928 の読み直し [5]: カードは当てた後に (TieRef と同じ)
