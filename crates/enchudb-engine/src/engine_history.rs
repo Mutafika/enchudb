@@ -46,6 +46,17 @@ impl Engine {
         if deleting {
             extra |= flag::DELETE;
         }
+        if h.is_sync() {
+            // sync する DB の列: 順は (時刻, 書き手の peer)。 cell に当てる書き込み (LWW の勝ち) が確定済みの線 (始まり / 全 peer が
+            // 受け取り済みの線) 以下の時刻なら、 確定した区間は変えずに線の直後に 「遅くとも」 で置く (cell = 履歴の最新を保つ)
+            let peer = if hlc == Hlc::ZERO || hlc == HIST_NO_TIME { 0 } else { hlc.peer };
+            let f = h.fixed();
+            let (time, extra) = if time <= f { (f + 1, extra | flag::OBSERVED) } else { (time, extra) };
+            if h.note_raw_by(slot, eid, value, time, extra, peer).is_err() {
+                self.record_fault(FaultKind::DiskSpace, "history: cannot grow the history segment — the change is not in the history");
+            }
+            return;
+        }
         // 詰め直した列の始まり以前の時刻の書き込み (WAL の再生): 土台に入っている (詰め直しは確定の線以下で切る: 生きた書き手の時刻は
         // 始まりより後)
         if h.trimmed() && extra & flag::OBSERVED == 0 && time <= h.horizon() {
@@ -55,6 +66,58 @@ impl Engine {
         let (time, extra) = if time <= h.horizon() { (h.horizon(), extra | flag::OBSERVED) } else { (time, extra) };
         if h.note_raw(slot, eid, value, time, extra).is_err() {
             self.record_fault(FaultKind::DiskSpace, "history: cannot grow the history segment — the change is not in the history");
+        }
+    }
+
+    /// sync する DB の受信から (行の lock の下): LWW で負けた書き込み (cell は変えない) を履歴にだけ足す。 履歴は書き込みの集まりで、
+    /// 時点 t の値は t 以前で一番新しい書き込み (どの peer で聞いても同じ答え: 届いた順によらない)。 足さないのは、 削除優先で捨てた
+    /// 書き込み (消した行・削除より前の版数)、 同じ record の当て直し、 確定済みの線以下の時刻 (確定した区間は変えない)。
+    pub(super) fn hist_note_lost(&self, local: u32, himo_id: u16, value: Option<u64>, hlc: Hlc) {
+        let hid = himo_id as usize;
+        if hlc == Hlc::ZERO || self.hist.get(hid).is_none_or(|h| !h.is_sync()) {
+            return;
+        }
+        // 削除優先: 消した行 / 削除より古い書き込み
+        if self.slot_is_dead(local) {
+            return;
+        }
+        let tomb = self.tombstone_version_of(local);
+        if tomb != Hlc::ZERO && hlc < tomb {
+            return;
+        }
+        // 同じ record の当て直し (cell の版数と同じ): 履歴にはもう在る
+        if self.version_of(local, himo_id) == hlc {
+            return;
+        }
+        // 古い区間を捨てる側が入れ替える列を掴んでから足す (`live_set` の WAL の無い書き手と同じ)
+        let Some(h) = self.hist.pin(hid) else { return };
+        let t = history::pack(hlc);
+        if t <= h.fixed() {
+            return;
+        }
+        let eid = self.generations().local(local);
+        if h.note_raw_by(local, eid, value, t, 0, hlc.peer).is_err() {
+            self.record_fault(FaultKind::DiskSpace, "history: cannot grow the history segment — the change is not in the history");
+        }
+    }
+
+    /// sync する DB の受信から (行の lock の下): もう消えている行 `local` (最後の行) への、 別の peer の削除 (2 人が別々に消した)。
+    /// 本体には何もしないが、 履歴は削除の集まりにも順によらない答えを返す: 値の履歴がある列に、 その時刻の 「消えた」 を足す (先に
+    /// 届いた削除より前の時刻なら鎖の途中に入る)。
+    pub(super) fn hist_note_dead_delete(&self, local: u32, hlc: Hlc) {
+        if hlc == Hlc::ZERO || !self.hist.any() {
+            return;
+        }
+        let eid = self.last_local_of_slot(local);
+        let t = history::pack(hlc);
+        for hid in self.hist.declared() {
+            let Some(h) = self.hist.pin(hid as usize) else { continue };
+            if !h.is_sync() || t <= h.fixed() || h.latest_value(local, eid).is_none() {
+                continue;
+            }
+            if h.note_raw_by(local, eid, None, t, flag::DELETE, hlc.peer).is_err() {
+                self.record_fault(FaultKind::DiskSpace, "history: cannot grow the history segment — the change is not in the history");
+            }
         }
     }
 
@@ -81,15 +144,17 @@ impl Engine {
         if hlc == Hlc::ZERO {
             return;
         }
-        // 始まり (宣言 / 詰め直しの時刻) 以下の書き込みは土台に入っている (詰め直しは確定の線以下で切り、 その前に file を書き出した)
-        if history::pack(hlc) <= h.horizon() {
+        // 始まり (宣言 / 詰め直しの時刻) 以下の書き込みは土台に入っている (詰め直しは確定の線以下で切り、 その前に file を書き出した)。
+        // sync する DB の列は確定済みの線 (全 peer が受け取り済みの線) 以下も足さない (当てた時に足していれば線の直後の 「遅くとも」、
+        // 負けていれば入れない: 再生で真の時刻に足すと確定した区間が変わる)
+        if history::pack(hlc) <= h.fixed() {
             return;
         }
         let _row = self.row_locks.write(slot);
         if let Some(old) = renamed_from {
             h.void_at(slot, eid, history::pack(hlc), old);
         }
-        if h.note_raw(slot, eid, value, history::pack(hlc), if deleting { flag::DELETE } else { 0 }).is_err() {
+        if h.note_raw_by(slot, eid, value, history::pack(hlc), if deleting { flag::DELETE } else { 0 }, hlc.peer).is_err() {
             self.record_fault(FaultKind::DiskSpace, "history: cannot grow the history segment — the change is not in the history");
         }
     }
@@ -147,11 +212,14 @@ impl Engine {
         self.declare_history_in(id, set.dir(), shift)
     }
 
+    /// sync する DB か (宣言した列を sync の形にする: 順は (時刻, 書き手の peer)、 LWW で負けた書き込みも足す、 確定の線は全 peer が
+    /// 受け取り済みの線まで)。 sync の表は宣言より前に作る (`enable_sync_tables` は宣言のある DB を断る)。
+    pub(super) fn hist_sync(&self) -> bool {
+        self.sync_tables_on() || self.sync_tables_enabled()
+    }
+
     /// 列 `id` に履歴を持たせられない理由 (宣言の時と開く時に見る)。
     fn hist_refusal(&self, id: usize) -> Option<String> {
-        if self.sync_tables_on() || self.sync_tables_enabled() {
-            return Some("is in a DB that syncs tables between peers (enable_sync), and history does not sync yet".into());
-        }
         match self.value_types.get(id)? {
             ValueType::Leaf => return Some("is a Leaf column; Leaf values are not kept per row, so they cannot keep history".into()),
             // 語の回収は次に開いた時から効く: 同じ session で回収を入れた後も断る (header を見る。 レビュー B1)
@@ -216,6 +284,7 @@ impl Engine {
         }
         let horizon = history::pack(next) - 1;
         let col = HistCol::create_with(dir, id as u16, horizon, self.max_entities(), shift).map_err(|e| format!("declare_history: {e}"))?;
+        col.set_sync(self.hist_sync());
         let g;
         {
             // 列の書き手を止める (レビュー 1 回目の 5: 前は書き手と並んで走り、 走査の後・登録の前の書き込みを落とした)。 止めている間に
@@ -308,8 +377,8 @@ impl Engine {
         Ok(true)
     }
 
-    /// header の version を履歴の宣言に合わせる: `on` なら v16 (上げる前の version を控える)、 でなければ控えた version に戻す。
-    /// 既に合っていれば何もしない。 header の他の書き手 (紐の定義・枠の伸ばし・世代への移り) と並べる。
+    /// header の version を履歴の宣言に合わせる: `on` なら v16 (sync する DB は v17、 上げる前の version を控える)、 でなければ控えた
+    /// version に戻す。 既に合っていれば何もしない。 header の他の書き手 (紐の定義・枠の伸ばし・世代への移り) と並べる。
     pub(super) fn stamp_history_version(&self, on: bool) -> io::Result<()> {
         #[cfg(not(target_arch = "wasm32"))]
         if matches!(self.backing, Backing::Segments(_)) {
@@ -319,7 +388,8 @@ impl Engine {
             let layout = self.layout.write().unwrap();
             let buf = self.backing.header_mut(layout.header_size);
             let cur = u32::from_le_bytes(buf[H_VERSION..H_VERSION + 4].try_into().unwrap());
-            if on == (cur == FILE_VERSION_HISTORY) {
+            let target = if self.hist_sync() { FILE_VERSION_HISTORY_SYNC } else { FILE_VERSION_HISTORY };
+            if (on && cur == target) || (!on && !is_history_version(cur)) {
                 return Ok(());
             }
             #[cfg(feature = "crashsim")]
@@ -327,8 +397,11 @@ impl Engine {
                 return Err(io::Error::other("test: version not set back"));
             }
             if on {
-                buf[H_HISTORY_BELOW..H_HISTORY_BELOW + 4].copy_from_slice(&cur.to_le_bytes());
-                buf[H_VERSION..H_VERSION + 4].copy_from_slice(&FILE_VERSION_HISTORY.to_le_bytes());
+                // もう履歴の version (v16 ↔ v17 の付け替え) なら控えはそのまま
+                if !is_history_version(cur) {
+                    buf[H_HISTORY_BELOW..H_HISTORY_BELOW + 4].copy_from_slice(&cur.to_le_bytes());
+                }
+                buf[H_VERSION..H_VERSION + 4].copy_from_slice(&target.to_le_bytes());
             } else {
                 let below = u32::from_le_bytes(buf[H_HISTORY_BELOW..H_HISTORY_BELOW + 4].try_into().unwrap());
                 buf[H_VERSION..H_VERSION + 4].copy_from_slice(&below.clamp(FILE_VERSION, FILE_VERSION_GEN).to_le_bytes());
@@ -424,6 +497,8 @@ impl Engine {
             }
             match HistCol::open(set.dir(), h, self.max_entities(), readonly) {
                 Ok(c) => {
+                    // sync する DB の列 (順は (時刻, peer)): 繋ぎ直しより前に決める
+                    c.set_sync(self.hist_sync());
                     if c.declared_horizon() != horizon {
                         eprintln!("warning: history of himo {h}: the start in the file differs from the declaration");
                     }
@@ -821,7 +896,8 @@ impl Engine {
     }
 
     /// 列 `himo` の確定の線: この時刻以下の時点の読み (`value_at` / `pull_at`) は後から変わらない。 書きかけが無ければ見た最大の時刻
-    /// (= 今)。 書き手が並んで書き続ける間は遅れうる。
+    /// (= 今)。 書き手が並んで書き続ける間は遅れうる。 sync する DB は、 さらに全 peer が受け取り済みの線
+    /// ([`Self::set_history_received_line`]、 まだ無ければ始まり) を越えない (他の peer の書き込みは後から古い時刻で届く)。
     pub fn history_clock(&self, himo: &str) -> Result<u64, HistError> {
         Ok(self.hist_col(himo)?.settled())
     }
@@ -867,6 +943,10 @@ impl Engine {
     /// いつ・どれだけ捨てるか (何日分・1 行あたり何回) はアプリが決めて呼ぶ。 entry の時刻が全部 min(t, 確定の線) 以下の区間だけを
     /// 捨てる (区間は既定 2^20 件)。 新しい始まりは捨てた entry の時刻の最大 (≤ t): それより前の時点は `TooOld`。 捨てる区間が無ければ
     /// None。 書き手は止めない。
+    ///
+    /// sync する DB: 求め `t` を列に置き、 min(t, 全 peer が受け取り済みの線) まで捨てる (線が後で進めばそこでまた捨てる)。 ホストで
+    /// 呼ぶと、 ホストは求めを client に配る (`enchudb-transport` の `HttpHost`、 client は受けた求めを同じく min(t, 線) で当てる)。
+    /// client で呼んだ求めは配らない (その client だけ)。
     pub fn delete_history_before(&self, himo: &str, t: u64) -> Result<Option<history::DropReport>, String> {
         let id = self.himo_id(himo).ok_or_else(|| format!("delete_history_before: unknown column '{himo}'"))?;
         if self.is_readonly() {
@@ -878,10 +958,123 @@ impl Engine {
         if h.heads_stale() {
             return Err("delete_history_before: heads are not rebuilt".into());
         }
+        if h.is_sync() {
+            // sync する DB: 求めを置いて (ホストは client に配る、 `history_trim_requests`)、 min(t, 確定済みの線) まで捨てる。 線が後で
+            // 進めば、 そこでまた捨てる (`set_history_received_line`)
+            h.request_trim(t);
+            let at = t.min(h.fixed());
+            let r = h.drop_before(at, || self.hist.quiesce(id)).map_err(|e| format!("delete_history_before: {e}"))?;
+            h.note_trim_done(at);
+            return Ok(r);
+        }
         h.drop_before(t, || self.hist.quiesce(id)).map_err(|e| format!("delete_history_before: {e}"))
     }
 }
 #[allow(dead_code)]
 fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+// ─── sync する DB の線 (確定の線・古い履歴を捨てる求め・取り直し) ───
+
+impl Engine {
+    /// sync する DB: 全 peer が受け取り済みの線 `line` (HLC がこれ以下の record は、 数える全部の peer が受け取った) を宣言した列に
+    /// 置く。 ホストは自分の忘れてよい線 (`forget_deletes_before` に渡す線)、 client はホストから受けた線で呼ぶ (`enchudb-transport`
+    /// の `HttpHost` と `Syncer::pull_once` が呼ぶ。 自分で組んだ形の sync はアプリが呼ぶ)。 下げない。
+    ///
+    /// 宣言した列の確定の線 ([`Self::history_clock`]) は min(列の確定の線, この線)、 この線以下の時刻の書き込みはもう履歴に足さない
+    /// (線を配った後に戻ってきた peer の古い書き込み: LWW で勝てば今の値には当て、 履歴は線の直後に 「遅くとも」 で置く。 負ければ
+    /// 入れない)。 線が進んで、 古い履歴を捨てる求め ([`Self::delete_history_before`]) が残っていれば、 min(求め, 線) まで捨てる。
+    pub fn set_history_received_line(&self, line: Hlc) {
+        if !self.hist.any() || line == Hlc::ZERO || self.is_readonly() {
+            return;
+        }
+        // 線と同じ ms・logical で peer の大きい record はまだ届きうる: 詰めた時刻の 1 つ手前まで
+        let t = history::pack(line).saturating_sub(1);
+        if let Some(w) = self.oplog.as_ref() {
+            w.observe_hlc(line);
+        }
+        for h in self.hist.declared() {
+            let Some(c) = self.hist.get(h as usize) else { continue };
+            if c.is_sync() {
+                c.advance_line(t);
+            }
+        }
+        self.apply_history_trims();
+    }
+
+    /// 列 `himo` の、 全 peer が受け取り済みの線 (`history::pack` した時刻、 sync しない列は 0)。
+    pub fn history_received_line(&self, himo: &str) -> Result<u64, HistError> {
+        Ok(self.hist_col(himo)?.line())
+    }
+
+    /// 古い履歴を捨てる求めのうち、 当てられる所 (min(求め, 確定済みの線)) が前に当てた所より先の列を捨て直す。
+    fn apply_history_trims(&self) {
+        for h in self.hist.declared() {
+            let id = h as usize;
+            let Some(c) = self.hist.get(id) else { continue };
+            let Some(t) = c.trim_due() else { continue };
+            let _one = self.hist.trim_lock.lock().unwrap_or_else(|p| p.into_inner());
+            if c.heads_stale() {
+                continue;
+            }
+            match c.drop_before(t, || self.hist.quiesce(id)) {
+                Ok(_) => c.note_trim_done(t),
+                Err(e) => eprintln!("warning: history of himo {h}: cannot drop old history before {t}: {e}"),
+            }
+        }
+    }
+
+    /// sync する DB の、 古い履歴を捨てる求め (列の名前, `history::pack` した時刻)。 ホストはこれを client に配る (`HttpHost` の pull の
+    /// 返事、 求めた client だけ)。 求めは [`Self::delete_history_before`] がホストで置く。
+    pub fn history_trim_requests(&self) -> Vec<(String, u64)> {
+        if !self.hist.any() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for h in self.hist.declared() {
+            let Some(c) = self.hist.get(h as usize) else { continue };
+            let t = c.trim_request();
+            if c.is_sync() && t > 0 {
+                out.push((self.himo_name_at(h as usize).unwrap_or_default().to_string(), t));
+            }
+        }
+        out
+    }
+
+    /// ホストから受けた、 古い履歴を捨てる求め (列の名前, 時刻) を当てる: 宣言した sync の列は求めを置いて min(求め, 確定済みの線) まで
+    /// 捨てる (線が後で進めば、 そこでまた捨てる)。 宣言していない列・知らない列は何もしない。
+    pub fn apply_history_trim_requests(&self, reqs: &[(String, u64)]) {
+        if !self.hist.any() || self.is_readonly() {
+            return;
+        }
+        let mut any = false;
+        for (name, t) in reqs {
+            let Some(id) = self.himo_id(name) else { continue };
+            let Some(c) = self.hist.get(id) else { continue };
+            if c.is_sync() {
+                any |= c.request_trim(*t);
+            }
+        }
+        if any {
+            self.apply_history_trims();
+        }
+    }
+
+    /// sync する DB: 取り直し (truncation → state) を受けた。 `as_of` より前の書き込みは届いていないことがある (履歴に穴が空く) ので、
+    /// 宣言した列の始まりを `as_of` へ進める (それより前の時点は `TooOld`、 `Syncer` の state の取り直しが呼ぶ)。
+    pub fn history_restart_at(&self, as_of: Hlc) {
+        if !self.hist.any() || as_of == Hlc::ZERO || self.is_readonly() {
+            return;
+        }
+        let t = history::pack(as_of);
+        for h in self.hist.declared() {
+            let Some(c) = self.hist.get(h as usize) else { continue };
+            if c.is_sync() {
+                // 始まりまでの今の書き込みを繋いでから (始まりの値は始まり以前の最新の entry)
+                c.catch_up();
+                c.restart_at(t);
+            }
+        }
+    }
 }

@@ -1,0 +1,302 @@
+//! 列の履歴を sync する DB で (system-versioned の列、 sync の版)。
+//!
+//! 履歴は 「書き手の HLC の順の書き込みの集まり」: 時点 t の値は t 以前で一番新しい書き込み。 同じ書き込みの集まりを違う順で
+//! 受けた peer が、 どの時点を聞いても同じ答え (`value_at` / 版の並び / `pull_at`) を返すこと。 LWW で負けた書き込みも履歴に
+//! 入り、 削除優先で捨てた書き込みは入らない。 全 peer が受け取り済みの線 (確定の線) と、 古い履歴を捨てる求めの当て方も。
+//!
+//! 書き手は作った record (`WireRecord::unsigned`) で表す (書き手の HLC と peer を自由に決める)。 受け手は本物の engine + `Syncer`
+//! で、 `InMemoryTransport` から書き手ごとに pull する順を変える。
+
+use enchudb_engine::engine::Engine;
+use enchudb_engine::history::{pack, At};
+use enchudb_engine::transport::{InMemoryTransport, Transport, WireRecord};
+use enchudb_engine::ValueType;
+use enchudb_oplog::oplog::DecodedOp;
+use enchudb_oplog::{EntityId, Hlc, PeerId};
+use enchudb_sync::Syncer;
+use std::sync::Arc;
+
+const CAP: usize = 16 * 1024 * 1024;
+const COL: &str = "notes.note";
+
+fn tmp_path(tag: &str) -> String {
+    format!(
+        "/tmp/enchudb-colhist-sync-{}-{}-{}",
+        tag,
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    )
+}
+
+fn cleanup(path: &str) {
+    let _ = std::fs::remove_dir_all(path);
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64
+}
+
+/// 受け手の peer: sync の表 → WAL 付き → 履歴の宣言。
+struct Peer {
+    eng: Arc<Engine>,
+    path: String,
+    transport: Arc<dyn Transport>,
+    syncer: Syncer,
+    /// 最後に落とす (engine を閉じてから directory を消す)
+    _dir: Dir,
+}
+
+struct Dir(String);
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        cleanup(&self.0);
+    }
+}
+
+impl Peer {
+    fn new(tag: &str, id: PeerId) -> Peer {
+        let path = tmp_path(tag);
+        cleanup(&path);
+        let mut e = Engine::create_with_cell_version(&path, 65_536).unwrap();
+        e.define_table("notes", 1000).unwrap();
+        e.define_himo_in("notes", "note", ValueType::Number, 0).unwrap();
+        e.enable_sync_tables().unwrap();
+        let eng = Engine::concurrentize_with_oplog(e, CAP).unwrap();
+        eng.set_peer_id(id);
+        assert_eq!(eng.declare_history(COL), Ok(true), "sync する DB で履歴を宣言できない");
+        let transport: Arc<dyn Transport> = Arc::new(InMemoryTransport::new());
+        let syncer = Syncer::new(eng.clone(), transport.clone());
+        Peer { eng, path: path.clone(), transport, syncer, _dir: Dir(path) }
+    }
+
+    fn hid(&self) -> u16 {
+        self.eng.himo_id(COL).unwrap() as u16
+    }
+
+    /// 書き手 `author` の record を受ける (書き手ごとに HLC の順)。
+    fn receive(&self, author: PeerId, recs: &[WireRecord]) {
+        self.transport.publish(author, recs.to_vec());
+        let out = self.syncer.pull_once(author);
+        assert!(!out.history_truncated, "前提: 取り直しにならない");
+    }
+
+    /// 書き手の行 `world` のこの peer での eid。
+    fn row(&self, world: EntityId) -> EntityId {
+        let l = self.eng.resolve_remote_eid_existing(world).expect("行が届いていない");
+        l
+    }
+
+    fn at(&self, world: EntityId, t: u64) -> At {
+        self.eng.value_at(self.row(world), COL, t).unwrap()
+    }
+
+    fn versions(&self, world: EntityId) -> Vec<(u64, Option<u64>, bool)> {
+        self.eng.history(self.row(world), COL).unwrap().into_iter().map(|c| (c.time, c.value, c.deleted)).collect()
+    }
+}
+
+
+fn h(wall: u64, logical: u32, peer: PeerId) -> Hlc {
+    Hlc { wall, logical, peer }
+}
+
+fn tie(at: Hlc, author: PeerId, world: EntityId, hid: u16, value: u64) -> WireRecord {
+    WireRecord::unsigned(at, author, DecodedOp::Tie { eid: world, himo_id: hid, value })
+}
+
+fn untie(at: Hlc, author: PeerId, world: EntityId, hid: u16) -> WireRecord {
+    WireRecord::unsigned(at, author, DecodedOp::Untie { eid: world, himo_id: hid })
+}
+
+fn delete(at: Hlc, author: PeerId, world: EntityId) -> WireRecord {
+    WireRecord::unsigned(at, author, DecodedOp::Delete { eid: world })
+}
+
+/// 時点の全部 (書き込みの時刻の前後と間) で 2 つの peer の答えが同じ。 版の並びも同じ。
+fn assert_same_answers(a: &Peer, b: &Peer, world: EntityId, times: &[u64]) {
+    let mut ts: Vec<u64> = times.iter().flat_map(|&t| [t - 1, t, t + 1]).collect();
+    ts.sort_unstable();
+    ts.dedup();
+    for &t in &ts {
+        let (x, y) = (a.at(world, t), b.at(world, t));
+        assert_eq!(x.value, y.value, "時点 {t} の値が peer で割れた ({x:?} vs {y:?})");
+        assert_eq!(x.seq, y.seq, "時点 {t} の回の数が peer で割れた");
+    }
+    assert_eq!(a.versions(world), b.versions(world), "版の並びが peer で割れた");
+}
+
+/// 2 人の書き手 (1 と 3) が同じ行に、 時刻の交ざった書き込みをする。 受け手 B は 1 → 3、 C は 3 → 1 の順に受ける (C では 1 の
+/// 書き込みの多くが LWW で負けて、 時刻の戻る entry として届く)。 同じ (wall, logical) の別の peer の書き込みは peer の順。
+#[test]
+fn peers_that_receive_the_writes_in_a_different_order_answer_the_same() {
+    let b = Peer::new("order-b", 2);
+    let c = Peer::new("order-c", 4);
+    let hid = b.hid();
+    assert_eq!(hid, c.hid());
+    let world = enchudb_oplog::make_eid(1, 0);
+    let base = now_ms() + 5_000;
+    let a_recs = vec![
+        tie(h(base, 0, 1), 1, world, hid, 10),
+        tie(h(base + 20, 0, 1), 1, world, hid, 20),
+        tie(h(base + 30, 0, 1), 1, world, hid, 20), // 値の変わらない書き込み: 間に届く書き込みで変更になる
+    ];
+    let c_recs = vec![
+        tie(h(base + 10, 0, 3), 3, world, hid, 30),
+        tie(h(base + 20, 0, 3), 3, world, hid, 40), // 書き手 1 と同じ (wall, logical): 順は peer
+        tie(h(base + 25, 0, 3), 3, world, hid, 50),
+    ];
+    b.receive(1, &a_recs);
+    // 値の行集合を見てから残りを受ける (時刻の戻る entry の差分の直しを通す)
+    let p = |t: u64| pack(h(t, 0, 0));
+    assert_eq!(b.eng.pull_at(COL, 20, p(base + 25)).unwrap().len(), 1);
+    b.receive(3, &c_recs);
+    c.receive(3, &c_recs);
+    assert_eq!(c.eng.pull_at(COL, 50, p(base + 26)).unwrap().len(), 1);
+    c.receive(1, &a_recs);
+
+    let times: Vec<u64> = (0..=30).step_by(5).map(|d| p(base + d)).collect();
+    assert_same_answers(&b, &c, world, &times);
+    // 書き込みの集まり (時刻の順): 10, 30, 20 (peer 1), 40 (peer 3), 50, 20
+    let want = [10, 30, 40, 50, 20];
+    let at = |d: u64| b.at(world, p(base + d)).value;
+    assert_eq!([at(0), at(10), at(20), at(25), at(30)], want.map(Some), "書き込みの集まりの順の答えでない");
+    assert_eq!(b.versions(world).len(), 6, "値の変わらない書き込みも版に入る: {:?}", b.versions(world));
+    // 今の値 (cell) = 履歴の最新
+    for peer in [&b, &c] {
+        assert_eq!(peer.eng.get(peer.row(world), COL), Some(20));
+    }
+    // 時点 t の値の行集合: 先に作った並びを差分で直した答え = 作り直した答え
+    for peer in [&b, &c] {
+        for d in [0, 10, 15, 20, 22, 25, 30] {
+            for v in [10, 20, 30, 40, 50] {
+                let got = peer.eng.pull_at(COL, v, p(base + d)).unwrap().len();
+                let want = usize::from(peer.at(world, p(base + d)).value == Some(v));
+                assert_eq!(got, want, "pull_at({v}, +{d}) が値の答えと合わない");
+            }
+        }
+        let before: Vec<Vec<usize>> = [10u64, 20, 30, 40, 50]
+            .iter()
+            .map(|&v| (0..=30).map(|d| peer.eng.pull_at(COL, v, p(base + d)).unwrap().len()).collect())
+            .collect();
+        peer.eng.history_forget_value_index(COL).unwrap();
+        let after: Vec<Vec<usize>> = [10u64, 20, 30, 40, 50]
+            .iter()
+            .map(|&v| (0..=30).map(|d| peer.eng.pull_at(COL, v, p(base + d)).unwrap().len()).collect())
+            .collect();
+        assert_eq!(before, after, "差分で直した値の行集合が作り直した物と違う");
+    }
+}
+
+/// LWW で負けた書き込みは cell を変えずに履歴に入る。 同じ record の再配送は重複で落ちる。
+#[test]
+fn a_write_that_loses_lww_enters_the_history_without_changing_the_cell() {
+    let b = Peer::new("lose", 2);
+    let hid = b.hid();
+    let world = enchudb_oplog::make_eid(1, 0);
+    let base = now_ms() + 5_000;
+    let p = |t: u64| pack(h(t, 0, 0));
+    b.receive(1, &[tie(h(base, 0, 1), 1, world, hid, 1), tie(h(base + 30, 0, 1), 1, world, hid, 3)]);
+    // 書き手 3 の、 1 の最新より古い書き込み
+    b.receive(3, &[tie(h(base + 10, 0, 3), 3, world, hid, 2)]);
+    assert_eq!(b.eng.get(b.row(world), COL), Some(3), "負けた書き込みが cell を変えた");
+    assert_eq!(b.at(world, p(base + 15)).value, Some(2), "負けた書き込みが履歴に無い");
+    assert_eq!(b.at(world, p(base + 30)).value, Some(3));
+    let n = b.versions(world).len();
+    // 同じ record をもう一度 (別の transport から: cursor を通らない再配送)
+    let t2: Arc<dyn Transport> = Arc::new(InMemoryTransport::new());
+    let s2 = Syncer::new(b.eng.clone(), t2.clone());
+    t2.publish(3, vec![tie(h(base + 10, 0, 3), 3, world, hid, 2)]);
+    s2.pull_once(3);
+    assert_eq!(b.versions(world).len(), n, "同じ record の再配送が版を足した");
+}
+
+/// 削除優先: 消した行への書き込み (削除の後に届いた) は履歴に入らない。 削除より後の時刻の書き込みが削除より先に届いた peer
+/// でも、 削除が届いたらその書き込みを履歴から外す (cell も削除で落ちる)。 2 人が別々に消した行も届いた順によらない。
+#[test]
+fn deletes_win_and_the_answer_does_not_depend_on_the_order() {
+    let b = Peer::new("del-b", 2);
+    let c = Peer::new("del-c", 4);
+    let hid = b.hid();
+    let world = enchudb_oplog::make_eid(1, 0);
+    let base = now_ms() + 5_000;
+    let p = |t: u64| pack(h(t, 0, 0));
+    let a_recs = vec![tie(h(base, 0, 1), 1, world, hid, 1), delete(h(base + 20, 0, 1), 1, world)];
+    // 書き手 3 は削除を知らずに書き (削除より後の時刻)、 さらに別に消す
+    let c_recs = vec![tie(h(base + 10, 0, 3), 3, world, hid, 2), tie(h(base + 30, 0, 3), 3, world, hid, 4), delete(h(base + 40, 0, 3), 3, world)];
+    b.receive(1, &a_recs);
+    b.receive(3, &c_recs);
+    c.receive(1, &a_recs[..1]);
+    c.receive(3, &c_recs);
+    c.receive(1, &a_recs);
+    for peer in [&b, &c] {
+        assert_eq!(peer.at(world, p(base + 35)).value, None, "削除の後の書き込みが履歴に残った: {:?}", peer.versions(world));
+        assert_eq!(peer.at(world, p(base + 5)).value, Some(1));
+    }
+    // B は 1 の削除を先に受けたので 3 の base+10 の書き込みを捨てた (削除優先)。 C は先に受けた。 削除優先で捨てた書き込みは入れない
+    // (決めたこと) ので、 その間だけは答えが違う。 削除の後は同じ
+    assert_eq!(b.at(world, p(base + 15)).value, Some(1));
+    assert_eq!(c.at(world, p(base + 15)).value, Some(2));
+    for t in [20u64, 25, 30, 35, 40, 45] {
+        assert_eq!(b.at(world, p(base + t)).value, c.at(world, p(base + t)).value, "削除の後の時点 +{t} の答えが割れた");
+    }
+    // 削除の後の版 (2 つの削除) も同じ
+    let after = |x: &Peer| x.versions(world).into_iter().filter(|v| v.0 >= p(base + 20)).collect::<Vec<_>>();
+    assert_eq!(after(&b), after(&c));
+    assert_eq!(after(&b).len(), 2, "2 人の削除が両方とも版に無い: {:?}", b.versions(world));
+}
+
+/// 全 peer が受け取り済みの線: 確定の線はそれを越えず、 線以下の時刻の書き込みは確定した区間を変えない (勝てば線の直後に
+/// 「遅くとも」、 負ければ入れない)。 古い履歴を捨てる求めは min(求め, 線) まで。
+#[test]
+fn the_received_line_caps_the_settled_line_and_freezes_the_past() {
+    let b = Peer::new("line", 2);
+    let hid = b.hid();
+    let w1 = enchudb_oplog::make_eid(1, 0);
+    let w2 = enchudb_oplog::make_eid(1, 1);
+    let base = now_ms() + 5_000;
+    let p = |t: u64| pack(h(t, 0, 0));
+    let start = b.eng.history_starts_at(COL).unwrap();
+    assert_eq!(b.eng.history_clock(COL).unwrap(), start, "線を受けるまで確定の線は始まり");
+    b.receive(1, &[tie(h(base, 0, 1), 1, w1, hid, 1), tie(h(base + 10, 0, 1), 1, w1, hid, 2), tie(h(base + 10, 0, 1), 1, w2, hid, 7)]);
+    b.eng.set_history_received_line(h(base + 20, 0, 1));
+    let clock = b.eng.history_clock(COL).unwrap();
+    assert!(clock < p(base + 20) && clock >= p(base + 19), "確定の線が受け取り済みの線に揃わない ({clock})");
+    // 列の時計 (書き込みの最大 = base+10) より先でも、 線以下の時刻の答えは確定
+    assert!(clock > p(base + 10));
+    let before = b.versions(w1);
+    // 線より古い時刻の書き込み (線を配った後に戻ってきた peer): 負ける物 (w1 は base+10 に書かれている) は入れない
+    b.receive(3, &[tie(h(base + 5, 0, 3), 3, w1, hid, 9)]);
+    assert_eq!(b.versions(w1), before, "確定した区間に負けた書き込みが入った");
+    // 勝つ物 (w2 は base+10 より後に書かれていない): cell には当て、 履歴は線の直後に 「遅くとも」
+    b.receive(3, &[tie(h(base + 15, 0, 3), 3, w2, hid, 8)]);
+    assert_eq!(b.eng.get(b.row(w2), COL), Some(8));
+    assert_eq!(b.at(w2, p(base + 15)).value, Some(7), "確定した区間の答えが変わった");
+    let last = *b.versions(w2).last().unwrap();
+    assert_eq!(last.1, Some(8));
+    assert!(last.0 > clock, "勝った古い書き込みが線より前に入った");
+    assert!(b.eng.history(b.row(w2), COL).unwrap().last().unwrap().observed, "線の直後の書き込みに 「遅くとも」 が無い");
+    // 線の後の書き込みは普通に入る
+    b.receive(1, &[tie(h(base + 30, 0, 1), 1, w1, hid, 3)]);
+    assert_eq!(b.at(w1, p(base + 30)).value, Some(3));
+}
+
+/// 取り直し (state) を受けた後は、 宣言した列の始まりが取り直しの `as_of` へ進む (それより前は穴があるかもしれない)。
+#[test]
+fn a_restart_moves_the_start() {
+    let b = Peer::new("restart", 2);
+    let hid = b.hid();
+    let world = enchudb_oplog::make_eid(1, 0);
+    let base = now_ms() + 5_000;
+    b.receive(1, &[tie(h(base, 0, 1), 1, world, hid, 1)]);
+    b.eng.history_restart_at(h(base + 100, 0, 1));
+    let start = b.eng.history_starts_at(COL).unwrap();
+    assert_eq!(start, pack(h(base + 100, 0, 1)));
+    assert!(matches!(b.eng.value_at(b.row(world), COL, pack(h(base + 50, 0, 0))), Err(enchudb_engine::history::HistError::TooOld { .. })));
+    assert_eq!(b.at(world, pack(h(base + 150, 0, 0))).value, Some(1), "始まりの値は始まり以前の最新");
+    // 始まりより前の時刻の書き込みは入れない (勝てば始まりの直後に 「遅くとも」)
+    b.receive(3, &[tie(h(base + 50, 0, 3), 3, world, hid, 2)]);
+    assert_eq!(b.at(world, start).value, Some(1));
+    assert_eq!(b.eng.get(b.row(world), COL), Some(2));
+    let _ = untie;
+}

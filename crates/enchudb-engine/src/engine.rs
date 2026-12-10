@@ -14668,6 +14668,17 @@ const FILE_VERSION_GEN: u32 = 15;
 /// version を `H_HISTORY_BELOW` に控え、 宣言を全部外したら戻す (宣言の無い DB は 1 byte も変わらない)。 宣言のある間に他の印
 /// (v11〜v15) が上がる時は控えの方を上げる ([`raise_file_version`])。
 const FILE_VERSION_HISTORY: u32 = 16;
+/// v17: 列の履歴を宣言した、 sync する DB (`enable_sync_tables` の後に `declare_history`)。 履歴の file の形は v16 と同じ (entry の
+/// 空きに書き手の peer を置く) だが、 0.40.0 の binary は sync する DB の宣言を持ち越すだけ (読みは `Unavailable`) で、 開いている間の
+/// 書き込みを履歴に足さずに残す (次にこの版で開くと、 その間の書き込みの抜けた履歴を気づかずに答える) ので開かせない。 控え
+/// (`H_HISTORY_BELOW`) と戻し方は v16 と同じ。
+const FILE_VERSION_HISTORY_SYNC: u32 = 17;
+
+/// 履歴の宣言で上げた version (v16 / v17) か。
+#[inline]
+fn is_history_version(v: u32) -> bool {
+    v == FILE_VERSION_HISTORY || v == FILE_VERSION_HISTORY_SYNC
+}
 /// v8 (0.15.0〜0.18.x)。 v9 binary で writer open すると version stamp は 9 に上がる
 /// (layout は変わらない — v9 領域は `H_CELL_VERSION` flag で管理)。
 const FILE_VERSION_LEGACY_V8: u32 = 8;
@@ -14893,7 +14904,7 @@ const H_HISTORY_BELOW: usize = 108; // u32
 /// 戻す version が、 その間に刻んだ印を下回らないように)。 CRC は呼び手が書く。
 fn raise_file_version(buf: &mut [u8], v: u32) {
     let cur = u32::from_le_bytes(buf[H_VERSION..H_VERSION + 4].try_into().unwrap());
-    if cur == FILE_VERSION_HISTORY {
+    if is_history_version(cur) {
         let below = u32::from_le_bytes(buf[H_HISTORY_BELOW..H_HISTORY_BELOW + 4].try_into().unwrap());
         buf[H_HISTORY_BELOW..H_HISTORY_BELOW + 4].copy_from_slice(&below.max(v).to_le_bytes());
     } else if cur < v {
@@ -18065,7 +18076,7 @@ impl Engine {
         let version = u32::from_le_bytes(buf[H_VERSION..H_VERSION + 4].try_into().unwrap());
         let legacy_packed = allow_legacy_packed
             && (FILE_VERSION_LEGACY_V8..=FILE_VERSION_LEGACY_V9).contains(&version);
-        if !(FILE_VERSION..=FILE_VERSION_HISTORY).contains(&version) && !legacy_packed {
+        if !(FILE_VERSION..=FILE_VERSION_HISTORY_SYNC).contains(&version) && !legacy_packed {
             return Err(format!(
                 "unsupported EnchuDB file version {} (this build reads v{}; v8 / v9 single-file \
                  databases must be migrated with Engine::migrate_v9_to_v10, older ones are not supported)",
@@ -18920,7 +18931,7 @@ impl Engine {
         // 列の履歴: 履歴を宣言した DB は sync しない (次の切れ)
         #[cfg(not(target_arch = "wasm32"))]
         if self.hist.any_declared() {
-            return Err("enable_sync_tables: the DB has history columns (declare_history), which do not sync yet".into());
+            return Err("enable_sync_tables: the DB has history columns (declare_history); enable sync first, then declare history".into());
         }
         self.check_writable();
 
@@ -22453,7 +22464,7 @@ impl Engine {
             let buf = self.backing.header_mut(header_size);
             let cur = u32::from_le_bytes(buf[H_VERSION..H_VERSION + 4].try_into().unwrap());
             let below = u32::from_le_bytes(buf[H_HISTORY_BELOW..H_HISTORY_BELOW + 4].try_into().unwrap());
-            if (cur != FILE_VERSION_HISTORY && cur >= FILE_VERSION_SYNC_RING) || (cur == FILE_VERSION_HISTORY && below >= FILE_VERSION_SYNC_RING) {
+            if (!is_history_version(cur) && cur >= FILE_VERSION_SYNC_RING) || (is_history_version(cur) && below >= FILE_VERSION_SYNC_RING) {
                 return Ok(());
             }
             raise_file_version(buf, FILE_VERSION_SYNC_RING);
@@ -26984,6 +26995,10 @@ impl Engine {
         // #705: 同じ record の当て直しは、 cell の値が record の値と違う時だけ採用する (Leaf の値は書くたびに新しい slot なので
         // 必ず違う — 中身の比べは slot を取る前に `remote_tieleaf_apply` が済ませている)
         if !self.accepts_write(local, himo_id, hlc, || self.himos[himo_id as usize].get_value(local) != Some(value)) {
+            // 履歴 (sync する DB): LWW で負けた書き込みも書き込みの集まりに入れる (cell は変えない)
+            if self.hist.any() {
+                self.hist_note_lost(local, himo_id, Some(value), hlc);
+            }
             return false;
         }
         let renamed_from = self.pk_rename_from(local, himo_id, value).map(|old| (old, self.version_of(local, himo_id)));
@@ -27328,6 +27343,10 @@ impl Engine {
         debug_assert!(self.row_locks.held_by_me(local), "行 {local} の lock を握っていない");
         // #705: 同じ record (untie) の当て直しは、 cell にまだ値が残っている時だけ採用する
         if !self.accepts_write(local, himo_id, hlc, || self.himos[himo_id as usize].get_value(local).is_some()) {
+            // 履歴 (sync する DB): LWW で負けた外しも入れる (`set_cell_in` と同じ)
+            if self.hist.any() {
+                self.hist_note_lost(local, himo_id, None, hlc);
+            }
             return false;
         }
         self.remove_cell_freeing_leaf(local, himo_id as usize, hlc, false);
@@ -31769,7 +31788,12 @@ impl Engine {
             if let Some(wal) = self.oplog.as_ref() {
                 delete_locked_hook::call(wal);
             }
-            let raised = self.slot_is_dead(local) && hlc > self.tombstone_version_of(local);
+            let was_dead = self.slot_is_dead(local);
+            let raised = was_dead && hlc > self.tombstone_version_of(local);
+            // 履歴 (sync する DB): もう消えている行への別の peer の削除も、 その時刻の 「消えた」 を足す (届いた順によらない答え)
+            if was_dead && self.hist.any() {
+                self.hist_note_dead_delete(local, hlc);
+            }
             if !self.apply_delete_in(Some(&guard), local, hlc, None) {
                 return RemoteApply::Stale;
             }
