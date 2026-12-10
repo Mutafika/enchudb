@@ -196,16 +196,18 @@ impl Engine {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn declare_history_in(&self, id: usize, dir: &std::path::Path, shift: u32) -> Result<bool, String> {
-        let horizon = match self.oplog.as_ref() {
-            Some(w) => history::pack(w.mint_hlc()),
-            None => {
-                let ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0);
-                history::pack(Hlc { wall: ms, logical: 0, peer: 0 })
-            }
+        // 始まりは宣言した ms の終わり: 後の書き込みは次の ms 以後 (WAL の時計も進める)。 宣言の直後に書き込みの無い列の確定の線は
+        // その ms の終わりなので、 `history_now_ms` (readonly も) が始まりより前の ms を返さない (前は ms の途中を始まりにし、 確定の線の
+        // 前の ms を返して `as_of` が始まりより前になった: レビュー 2 回目 D10)
+        let ms = match self.oplog.as_ref() {
+            Some(w) => w.mint_hlc().wall.max(now_ms()),
+            None => now_ms(),
         };
+        let next = Hlc { wall: ms.saturating_add(1), logical: 0, peer: 0 };
+        if let Some(w) = self.oplog.as_ref() {
+            w.observe_hlc(next);
+        }
+        let horizon = history::pack(next) - 1;
         let col = HistCol::create_with(dir, id as u16, horizon, self.max_entities(), shift).map_err(|e| format!("declare_history: {e}"))?;
         {
             // 列の書き手を止める (レビュー 1 回目の 5: 前は書き手と並んで走り、 走査の後・登録の前の書き込みを落とした)。 止めている間に
@@ -807,11 +809,15 @@ impl Engine {
             let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
             let next = Hlc { wall: ms.saturating_add(1), logical: 0, peer: 0 };
             let t = history::pack(next);
-            if t > h.clock() {
-                h.advance_clock(t);
-                if let Some(w) = self.oplog.as_ref() {
-                    w.observe_hlc(next);
+            // 宣言した列の時計を全部進める (WAL の無い DB は列ごとの時計で刻む: 名を挙げた列だけを進めると、 別の列へ同じ ms に書いた
+            // 分が返した時刻以下に入った: レビュー 2 回目 D4)
+            for c in self.hist.cols() {
+                if t > c.clock() {
+                    c.advance_clock(t);
                 }
+            }
+            if let Some(w) = self.oplog.as_ref() {
+                w.observe_hlc(next);
             }
         }
         Ok(h.settled())

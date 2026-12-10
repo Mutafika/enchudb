@@ -217,3 +217,27 @@ fn a_refused_history_column_undoes_the_earlier_ones() {
     assert!(r.is_err(), "語を回収する DB の Tag 列に履歴を付けた");
     assert_eq!(db.engine().history_declarations(), Vec::<String>::new(), "断った build の前の列の宣言が残った");
 }
+
+/// 宣言の直後で書き込みの無い列の `history_now_ms` (readonly の process も) は始まりより前にならず、 その時点を問える (前は始まりの
+/// ms の前を返し、 `as_of` が `BeforeHistoryStart` になった: レビュー 2 回目 D10)。
+#[test]
+fn history_now_ms_right_after_declaring() {
+    for round in 0..20 {
+        let path = tmp(&format!("d10_{round}"));
+        let mut db = Database::create(&path).unwrap();
+        db.table("c").number("id").number("n").primary_key("id").history("n").build().unwrap();
+        let ro = Database::open_readonly(&path).unwrap();
+        let rt = ro.get_table("c").unwrap();
+        let now = rt.history_now_ms("n").unwrap();
+        assert!(now >= rt.history_starts_at("n").unwrap(), "round {round}: 今 {now} が始まりより前");
+        assert!(rt.for_system_time_as_of(now).where_eq("n", 0).is_ok(), "round {round}: 今 {now} を問えない");
+        let t = db.get_table("c").unwrap();
+        let wnow = t.history_now_ms("n").unwrap();
+        assert!(t.for_system_time_as_of(wnow).where_eq("n", 0).is_ok(), "round {round}: 書き手の今 {wnow} を問えない");
+        drop(rt);
+        drop(ro);
+        drop(t);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+}

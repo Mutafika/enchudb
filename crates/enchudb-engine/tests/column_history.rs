@@ -2333,6 +2333,32 @@ fn missing_or_damaged_history_files_are_kept_as_a_declaration() {
     }
 }
 
+/// WAL の無い DB の `history_settle_now` は宣言した列の時計を全部進める: 返した時刻の後に別の宣言列へ書いた分は、 返した時刻より
+/// 後に並ぶ (前は名を挙げた列だけを進め、 同じ ms に別の列へ書いた分が返した時刻以下に入った: レビュー 2 回目 D4)。
+#[test]
+fn settle_now_without_a_wal_moves_every_declared_column() {
+    let s = Scratch::new("d4");
+    let p = s.db();
+    {
+        let mut eng = Engine::create_with_capacity(p.to_str().unwrap(), 4096).unwrap();
+        eng.define_table("t", ROWS).unwrap();
+        eng.define_himo_in("t", "v", ValueType::Number, 0).unwrap();
+        eng.define_himo_in("t", "w", ValueType::Number, 0).unwrap();
+        eng.flush().unwrap();
+        eng.persist_tables().unwrap();
+    }
+    let eng = Engine::open_standalone(p.to_str().unwrap()).unwrap();
+    assert_eq!(eng.declare_history(V), Ok(true));
+    assert_eq!(eng.declare_history("t.w"), Ok(true));
+    let e = eng.entity_in("t").unwrap();
+    for k in 0..200u32 {
+        let t = eng.history_settle_now(V).unwrap();
+        eng.tie_to(e, "t.w", k + 1);
+        let last = eng.history(e, "t.w").unwrap().last().unwrap().time;
+        assert!(last > t, "({k}) 返した時刻 {t} の後の書き込みが {last} に並んだ");
+    }
+}
+
 /// replica は列の履歴を持たない: replica で宣言を断り、 宣言のある DB を replica にするのも断る (レビュー B6)。
 #[test]
 fn replica_mode_and_history_refuse_each_other() {

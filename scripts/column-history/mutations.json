@@ -766,5 +766,17 @@
   "file": "crates/enchudb-engine/src/engine_history.rs",
   "find": "None => (h.tick().max(wall), flag::OBSERVED),",
   "replace": "None => (h.tick(), flag::OBSERVED),"
+ },
+ {
+  "name": "D4 settle_now が名を挙げた列の時計だけを進める",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "            for c in self.hist.cols() {\n                if t > c.clock() {\n                    c.advance_clock(t);\n                }\n            }",
+  "replace": "            if t > h.clock() {\n                h.advance_clock(t);\n            }"
+ },
+ {
+  "name": "D10 始まりを宣言した ms の途中にする",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "        let horizon = history::pack(next) - 1;",
+  "replace": "        let horizon = history::pack(Hlc { wall: ms, logical: 0, peer: 0 });"
  }
 ]
