@@ -670,5 +670,29 @@
   "file": "crates/enchudb-engine/src/history.rs",
   "find": "            // 鎖の entry を全部捨てた identity: 最新は土台\n            None => self.base_of(eid)",
   "replace": "            None => None::<BaseRec>"
+ },
+ {
+  "name": "C1 戻した印が境より前でも印の heads から続ける",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "if rm != u64::MAX && rm >= self.boundary() {",
+  "replace": "if rm != u64::MAX {"
+ },
+ {
+  "name": "C6 開く時に糸なしの entry の jump を場所として読む",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "            let slot = slot_of(e.eid);\n            by_slot",
+  "replace": "            let slot = if e.flags & flag::LAZY != 0 { e.jump as u32 } else { slot_of(e.eid) };\n            by_slot"
+ },
+ {
+  "name": "C6 開く時に糸なしの entry の jump を場所に戻さない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "if e.flags & flag::LAZY != 0 && e.jump == u64::from(slot_of(e.eid)) {",
+  "replace": "if e.flags & flag::LAZY != 0 {"
+ },
+ {
+  "name": "C6 lock の下の書き直しで汚れの印を flags より前に付ける",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "            #[cfg(test)]\n            if let Some(f) = self.test_rewrite_mid.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {\n                f(self);\n            }\n            AtomicU64::from_ptr(p as *mut u64).store(fd_of(e.flags, e.depth), Ordering::Release);\n            m.mark_dirty(off, ENTRY);",
+  "replace": "            m.mark_dirty(off, ENTRY);\n            #[cfg(test)]\n            if let Some(f) = self.test_rewrite_mid.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {\n                f(self);\n            }\n            AtomicU64::from_ptr(p as *mut u64).store(fd_of(e.flags, e.depth), Ordering::Release);"
  }
 ]

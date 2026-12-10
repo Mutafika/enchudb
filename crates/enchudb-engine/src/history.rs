@@ -706,6 +706,9 @@ pub struct HistCol {
     /// 試験用: 場所の鎖をその場で繋ぎ直す途中 (entry を 1 つ書くたび) に呼ぶ
     #[cfg(test)]
     test_relink_mid: TestHook,
+    /// 試験用: lock の下の書き直しで、 欄を書いた後・flags の前に呼ぶ
+    #[cfg(test)]
+    test_rewrite_mid: TestHook,
     /// 試験用 (crashsim の build だけ): engine の時計 (`now`) を壁時計より先に出す ms (列の時計が WAL の時計より先に出た所を作る)
     #[cfg(feature = "crashsim")]
     test_skew_ms: AtomicU64,
@@ -1390,6 +1393,8 @@ impl HistCol {
             test_read_mid: Mutex::new(None),
             #[cfg(test)]
             test_relink_mid: Mutex::new(None),
+            #[cfg(test)]
+            test_rewrite_mid: Mutex::new(None),
             #[cfg(feature = "crashsim")]
             test_skew_ms: AtomicU64::new(0),
             #[cfg(feature = "crashsim")]
@@ -1655,7 +1660,28 @@ impl HistCol {
         if e.time > self.top.load(Ordering::Relaxed) {
             self.top.store(e.time, Ordering::Release);
         }
-        self.write_body(idx, e);
+        self.rewrite(idx, e);
+    }
+
+    /// 繋ぐ lock の下で entry を書き直す (区間は捨てられない)。 汚れの印は flags の後に付ける: 前に付けると、 並んだ書き出しが印を
+    /// 使った後の flags が次の書き出しで disk に行かない (レビュー C6)。
+    fn rewrite(&self, idx: u64, e: &Entry) {
+        let m = self.sec(idx >> self.shift).expect("hist: section");
+        let off = self.off_in(idx);
+        unsafe {
+            let p = m.base().add(off);
+            std::ptr::write(p.add(E_EID) as *mut u32, e.eid);
+            std::ptr::write(p.add(E_PREV) as *mut u64, e.prev);
+            std::ptr::write(p.add(E_JUMP) as *mut u64, e.jump);
+            std::ptr::write(p.add(E_TIME) as *mut u64, e.time);
+            std::ptr::write(p.add(E_VALUE) as *mut u64, e.value);
+            #[cfg(test)]
+            if let Some(f) = self.test_rewrite_mid.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+                f(self);
+            }
+            AtomicU64::from_ptr(p as *mut u64).store(fd_of(e.flags, e.depth), Ordering::Release);
+            m.mark_dirty(off, ENTRY);
+        }
     }
 
     /// `top` を見ずに書く (繋ぐ係: 時刻は書き手が足した時に `top` に入れた)。 区間を引くのは 1 回、 汚れの印は flags より前に付ける:
@@ -2233,7 +2259,7 @@ impl HistCol {
         e.depth = pl.depth;
         e.prev = pl.prev;
         e.jump = pl.jump;
-        self.write_body(idx, &e);
+        self.rewrite(idx, &e);
         if pl.disordered {
             self.relink_slot(slot, idx)?;
         } else if pl.to_head {
@@ -2805,7 +2831,9 @@ impl HistCol {
             return Ok((0, false));
         }
         let rm = self.restored_mark.load(Ordering::Acquire);
-        if rm != u64::MAX {
+        // 戻した印が境より前 (古い区間を捨てる途中で落ちた: 土台を付け替えた後・置き直す前) なら、 [印, 境) の差分を当て直せない
+        // (境より前は読めない) ので、 印の heads は捨てた区間を指したまま古い: 全部を繋ぎ直す (レビュー C1)
+        if rm != u64::MAX && rm >= self.boundary() {
             match self.finish_open_after(rm, &slot_of) {
                 Ok(x) => return Ok(x),
                 // 印より後を繋げなかった (途中まで繋いだ): 全部を繋ぎ直す
@@ -2835,7 +2863,9 @@ impl HistCol {
             if e.flags & flag::VOID != 0 {
                 continue;
             }
-            let slot = if e.flags & flag::LAZY != 0 { e.jump as u32 } else { slot_of(e.eid) };
+            // 糸なしの entry も場所は eid から出す: 繋ぐ係は jump を場所から糸へ書き換えて flags を最後に書くので、 電源断で欄だけ
+            // 届いて flags が糸なしのままの像では jump は糸 (レビュー C6)
+            let slot = slot_of(e.eid);
             by_slot.entry(slot).or_default().push(idx);
         }
         self.len.fetch_max(top, Ordering::AcqRel);
@@ -2861,7 +2891,7 @@ impl HistCol {
         for idx in fast {
             let Some(e) = self.valid(idx) else { continue };
             clock = clock.max(e.time);
-            let raw = if e.flags & flag::LAZY != 0 {
+            let raw = if e.flags & flag::LAZY != 0 && e.jump == u64::from(slot_of(e.eid)) {
                 e
             } else {
                 // 繋いでいた物は糸なしに戻す (印の heads から繋ぎ直す)
@@ -2874,7 +2904,7 @@ impl HistCol {
                     time: e.time,
                     value: e.value,
                 };
-                self.write_body(idx, &r);
+                self.rewrite(idx, &r);
                 r
             };
             self.apply_e(idx, raw)?;
@@ -4544,6 +4574,59 @@ mod tests {
         c.finish_open(|e| e).unwrap();
         let h = c.history(0, 0);
         assert_eq!(h.iter().map(|x| x.value.unwrap()).collect::<Vec<_>>(), (1..=10).collect::<Vec<u64>>(), "{h:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 電源断で、 繋いだ entry の欄 (jump = 糸) は届き flags は糸なし (LAZY) のままの像: 開く時に jump を場所として読まない (前は
+    /// 糸の番号の場所の鎖へ繋いだ: レビュー 2 回目 C6)。
+    #[test]
+    fn a_lazy_flag_with_a_linked_jump_after_power_loss() {
+        let (d, c) = filled("lazy_jump", 10);
+        c.write_out(false).unwrap();
+        let idx = c.len();
+        // 場所 0 の最新 (時刻 109) より前の時刻: 場所を取り違えると場所 0 の鎖ごと繋ぎ直す道に入る
+        c.note_raw(1000, 1000, Some(7), 50, 0).unwrap();
+        c.note_raw(1000, 1000, Some(8), 51, 0).unwrap();
+        c.catch_up();
+        for i in [idx, idx + 1] {
+            let e = c.valid(i).unwrap();
+            assert_ne!(e.jump, 1000, "前提: 繋いだ entry の jump は場所でない");
+            // flags だけ届かなかった (糸なしのまま)
+            c.flags_cell(i).store(fd_of(flag::VALID | flag::LAZY, 0), Ordering::Release);
+        }
+        c.flush_sections(true).unwrap();
+        drop(c);
+        let c = HistCol::open(&d, 1, 64, false).unwrap();
+        c.finish_open(|e| e).unwrap();
+        let h0 = c.history(0, 0);
+        assert_eq!(h0.iter().map(|x| x.value.unwrap()).collect::<Vec<_>>(), (1..=10).collect::<Vec<u64>>(), "{h0:?}");
+        let h = c.history(1000, 1000);
+        assert_eq!(h.iter().map(|x| x.value.unwrap()).collect::<Vec<_>>(), vec![7, 8], "{h:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// lock の下の書き直しは、 汚れの印を flags の後に付ける: 欄を書いた後・flags の前に並んだ書き出しが印を使っても、 flags の
+    /// page は次の書き出しで disk に行く (レビュー 2 回目 C6)。
+    #[test]
+    fn a_rewrite_marks_its_page_after_the_flags() {
+        let (d, c) = filled("rewrite_dirty", 4);
+        c.flush_sections(false).unwrap();
+        let k = 0;
+        assert!(!c.sec(k).unwrap().flush_pending(), "前提: 汚れの印が無い");
+        let calls = Arc::new(AtomicU64::new(0));
+        let n = calls.clone();
+        *c.test_rewrite_mid.lock().unwrap() = Some(Box::new(move |c: &HistCol| {
+            n.fetch_add(1, Ordering::Relaxed);
+            c.flush_sections(false).unwrap();
+        }));
+        {
+            let _one = c.apply_lock.lock().unwrap();
+            let e = c.valid(3).unwrap();
+            c.rewrite(3, &Entry { flags: e.flags | flag::OBSERVED, ..e });
+        }
+        *c.test_rewrite_mid.lock().unwrap() = None;
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "前提: 書き直しの途中で書き出した");
+        assert!(c.sec(k).unwrap().flush_pending(), "書き直した entry の page に汚れの印が無い (flags が次の書き出しで disk に行かない)");
         let _ = std::fs::remove_dir_all(&d);
     }
 

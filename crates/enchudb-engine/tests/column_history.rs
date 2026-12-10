@@ -1588,6 +1588,76 @@ fn crash_in_the_middle_of_dropping() {
     }
 }
 
+/// 古い区間を捨てる途中 (土台の付け替えの後・heads の置き直しの前) で落ち、 きれいに閉じた時の heads の印が新しい境より前: 開く
+/// 時に印の heads (捨てた区間の entry を最新と見る) から続けて繋がない (前は残した最初の entry を 「値の変わらない」 として外し、
+/// 値が違っても回の数が前と重なった: レビュー 2 回目 C1)。
+#[test]
+#[cfg(feature = "crashsim")]
+fn crash_in_a_drop_past_the_clean_mark() {
+    if let Ok(dir) = std::env::var("COLHIST_DROPMARK_CHILD") {
+        let dir = Path::new(&dir);
+        let mut eng = reopen(dir);
+        let rows: Vec<EntityId> = (0..ROWS).map(|_| eng.entity_in("t").unwrap()).collect();
+        let mut times = Vec::new();
+        for k in 0..24u32 {
+            if k == 6 {
+                // きれいに閉じる: heads をこの印で置く
+                drop(eng);
+                eng = reopen(dir);
+            }
+            for &e in &rows {
+                eng.tie_to(e, V, (k * 7 + e as u32) % VALUES as u32);
+            }
+            times.push(eng.history_clock(V).unwrap());
+        }
+        let mut lines = Vec::new();
+        for &e in &rows {
+            let h = eng.history(e, V).unwrap();
+            lines.push(format!("{e} {}", h.iter().map(|c| format!("{}:{}", c.time, c.value.map_or(-1, |v| v as i64))).collect::<Vec<_>>().join(",")));
+        }
+        std::fs::write(dir.join("cards.txt"), lines.join("\n")).unwrap();
+        // WAL を畳む (開く時の再生が外された entry を足し直さない像)
+        eng.oplog_sync().unwrap();
+        eng.history_test_abort_drop_at(V, 2).unwrap();
+        let _ = eng.delete_history_before(V, times[19]);
+        unreachable!("落ちなかった");
+    }
+    let s = Scratch::new("dropmark");
+    let p = s.db();
+    drop(create_sections(&p, false, Some(4)));
+    let st = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "crash_in_a_drop_past_the_clean_mark", "--nocapture", "--test-threads", "1"])
+        .env("COLHIST_DROPMARK_CHILD", p.to_str().unwrap())
+        .status()
+        .unwrap();
+    assert!(!st.success(), "前提: 子が落ちた");
+    let eng = reopen(&p);
+    let (_, boundary) = eng.history_sections(V).unwrap();
+    assert!(boundary > 0, "前提: 付け替えの後に落ちた");
+    let hz = eng.history_starts_at(V).unwrap();
+    let cards = std::fs::read_to_string(p.join("cards.txt")).unwrap();
+    for line in cards.lines() {
+        let (e, rest) = line.split_once(' ').unwrap();
+        let e: EntityId = e.parse().unwrap();
+        // 始まりより後の変更は落ちる前と同じ並び (外された entry が無い)
+        let want: Vec<(u64, i64)> = rest
+            .split(',')
+            .map(|x| {
+                let (t, v) = x.split_once(':').unwrap();
+                (t.parse().unwrap(), v.parse().unwrap())
+            })
+            .filter(|&(t, _)| t > hz)
+            .collect();
+        let h = eng.history(e, V).unwrap();
+        let got: Vec<(u64, i64)> = h.iter().filter(|c| c.time > hz).map(|c| (c.time, c.value.map_or(-1, |v| v as i64))).collect();
+        assert_eq!(got, want, "row {e:#x}: 始まり {hz} より後の変更 ({h:?})");
+        for x in h.windows(2) {
+            assert!(x[0].seq + 1 == x[1].seq, "row {e:#x}: 回の数が重なる {h:?}");
+        }
+        assert_eq!(h.last().and_then(|c| c.value), eng.get(e, V));
+    }
+}
+
 /// 捨てる始まりは確定の線より先に出ない: 先の時刻を渡しても、 確定の線より後の entry を含む区間は捨てない。 今の時点の読みは答え、 後の
 /// 書き込みは始まりより後に並ぶ。
 #[test]
