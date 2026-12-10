@@ -39,7 +39,6 @@ fn now_ms() -> u64 {
 /// 受け手の peer: sync の表 → WAL 付き → 履歴の宣言。
 struct Peer {
     eng: Arc<Engine>,
-    path: String,
     transport: Arc<dyn Transport>,
     syncer: Syncer,
     /// 最後に落とす (engine を閉じてから directory を消す)
@@ -57,6 +56,10 @@ impl Drop for Dir {
 impl Peer {
     fn new(tag: &str, id: PeerId) -> Peer {
         let path = tmp_path(tag);
+        Peer::create(path, id)
+    }
+
+    fn create(path: String, id: PeerId) -> Peer {
         cleanup(&path);
         let mut e = Engine::create_with_cell_version(&path, 65_536).unwrap();
         e.define_table("notes", 1000).unwrap();
@@ -67,7 +70,16 @@ impl Peer {
         assert_eq!(eng.declare_history(COL), Ok(true), "sync する DB で履歴を宣言できない");
         let transport: Arc<dyn Transport> = Arc::new(InMemoryTransport::new());
         let syncer = Syncer::new(eng.clone(), transport.clone());
-        Peer { eng, path: path.clone(), transport, syncer, _dir: Dir(path) }
+        Peer { eng, transport, syncer, _dir: Dir(path) }
+    }
+
+    /// 開き直す (宣言は `tables` から戻る)。
+    fn open(path: String, id: PeerId) -> Peer {
+        let eng = Engine::open_concurrent_with_oplog(&path, CAP).unwrap();
+        eng.set_peer_id(id);
+        let transport: Arc<dyn Transport> = Arc::new(InMemoryTransport::new());
+        let syncer = Syncer::new(eng.clone(), transport.clone());
+        Peer { eng, transport, syncer, _dir: Dir(path) }
     }
 
     fn hid(&self) -> u16 {
@@ -299,4 +311,113 @@ fn a_restart_moves_the_start() {
     assert_eq!(b.at(world, start).value, Some(1));
     assert_eq!(b.eng.get(b.row(world), COL), Some(2));
     let _ = untie;
+}
+
+/// 書き込みの交ざった列 (書き手 1 と 3、 同じ行)。 `peers_that_receive_..` と同じ形を長くした物。
+fn interleaved(world: EntityId, hid: u16, base: u64) -> (Vec<WireRecord>, Vec<WireRecord>) {
+    let mut a = Vec::new();
+    let mut c = Vec::new();
+    for i in 0..24u64 {
+        let v = i % 4;
+        if i % 3 == 0 {
+            c.push(tie(h(base + 10 * i + 5, 0, 3), 3, world, hid, v + 100));
+        }
+        a.push(tie(h(base + 10 * i, 0, 1), 1, world, hid, v));
+        if i % 5 == 4 {
+            c.push(tie(h(base + 10 * i, 0, 3), 3, world, hid, v + 200)); // 書き手 1 と同じ (wall, logical)
+        }
+    }
+    (a, c)
+}
+
+/// 落ちた後に開いても (時刻の戻る entry を書き出しの印の前後に持つ)、 順に受けた peer と同じ答え。 子の process が受けて落ちる。
+#[test]
+fn the_answers_survive_a_crash_after_receiving_out_of_order() {
+    if let Ok(path) = std::env::var("COLHIST_SYNC_CHILD") {
+        let base: u64 = std::env::var("COLHIST_SYNC_BASE").unwrap().parse().unwrap();
+        let b = Peer::create(path, 2);
+        let hid = b.hid();
+        let world = enchudb_oplog::make_eid(1, 0);
+        let (a, c) = interleaved(world, hid, base);
+        // 値の行集合を作ってから受ける (差分の直しを log に書く道)
+        b.receive(3, &c[..c.len() / 2]);
+        let _ = b.eng.pull_at(COL, 101, pack(h(base + 100, 0, 0)));
+        b.receive(1, &a[..a.len() / 2]);
+        b.eng.history_checkpoint(COL).unwrap();
+        b.receive(3, &c[c.len() / 2..]);
+        b.receive(1, &a[a.len() / 2..]);
+        b.eng.oplog_sync().unwrap();
+        std::process::abort();
+    }
+    let path = tmp_path("crash");
+    let base = now_ms() + 5_000;
+    let st = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "the_answers_survive_a_crash_after_receiving_out_of_order", "--nocapture", "--test-threads", "1"])
+        .env("COLHIST_SYNC_CHILD", &path)
+        .env("COLHIST_SYNC_BASE", base.to_string())
+        .status()
+        .unwrap();
+    assert!(!st.success(), "前提: 子が落ちた");
+    let b = Peer::open(path, 2);
+    let r = Peer::new("crash-ref", 4);
+    let hid = r.hid();
+    let world = enchudb_oplog::make_eid(1, 0);
+    let (a, c) = interleaved(world, hid, base);
+    r.receive(1, &a);
+    r.receive(3, &c);
+    let times: Vec<u64> = (0..=240).step_by(5).map(|d| pack(h(base + d, 0, 0))).collect();
+    assert_same_answers(&b, &r, world, &times);
+    assert_eq!(b.eng.get(b.row(world), COL), r.eng.get(r.row(world), COL));
+    for v in [0u64, 1, 2, 3, 100, 101, 102, 103, 200, 201, 202, 203] {
+        for &t in times.iter().step_by(4) {
+            assert_eq!(b.eng.pull_at(COL, v, t).unwrap().len(), r.eng.pull_at(COL, v, t).unwrap().len(), "落ちた後の値 {v} の時点 {t} の行集合が違う");
+        }
+    }
+}
+
+/// きれいに閉じて開き直しても同じ答え (heads・値の行集合の log を貼る道)。
+#[test]
+fn the_answers_survive_a_reopen() {
+    let path = tmp_path("reopen");
+    let base = now_ms() + 5_000;
+    let world = enchudb_oplog::make_eid(1, 0);
+    let times: Vec<u64> = (0..=240).step_by(5).map(|d| pack(h(base + d, 0, 0))).collect();
+    let before: Vec<At> = {
+        let b = Peer::create(path.clone(), 2);
+        let (a, c) = interleaved(world, b.hid(), base);
+        b.receive(3, &c);
+        let _ = b.eng.pull_at(COL, 1, times[30]);
+        b.receive(1, &a);
+        let r: Vec<At> = times.iter().map(|&t| b.at(world, t)).collect();
+        std::mem::forget(b._dir); // 閉じても消さない
+        r
+    };
+    let b = Peer::open(path, 2);
+    let after: Vec<At> = times.iter().map(|&t| b.at(world, t)).collect();
+    assert_eq!(before, after);
+    let r = Peer::new("reopen-ref", 4);
+    let (a, c) = interleaved(world, r.hid(), base);
+    r.receive(1, &a);
+    r.receive(3, &c);
+    assert_same_answers(&b, &r, world, &times);
+}
+
+/// `Syncer` の取り直し (書き手の state) を受けた peer は、 宣言した列の始まりを state の `as_of` へ進める。
+#[test]
+fn a_bootstrap_restarts_the_history_at_its_as_of() {
+    let a = Peer::new("boot-a", 1);
+    let b = Peer::new("boot-b", 2);
+    a.syncer.serve_state();
+    let e = a.eng.entity_in("notes").unwrap();
+    a.eng.tie_to(e, COL, 5u32);
+    a.eng.oplog_commit();
+    a.eng.oplog_sync().unwrap();
+    let before = b.eng.history_starts_at(COL).unwrap();
+    let sb = Syncer::new(b.eng.clone(), a.transport.clone());
+    let out = sb.bootstrap_pull(1).expect("前提: state が届く");
+    let start = b.eng.history_starts_at(COL).unwrap();
+    assert!(start > before, "取り直しで始まりが進まない");
+    assert_eq!(start, pack(out.as_of));
+    let row = b.row(e);
+    assert_eq!(b.eng.value_at(row, COL, start).unwrap().value, Some(5), "始まりの値は state の値");
 }

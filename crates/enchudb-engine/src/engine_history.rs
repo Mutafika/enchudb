@@ -7,8 +7,19 @@
 //!   印は付けない (その書き込みの時刻として正しい)。 WAL が無いので電源断の後の足し直しは無く、 履歴は本体と同じく書き出した所まで
 //!   (開く時の cell との突き合わせは効く)。 後で WAL 付きで開いた時は WAL の時計を履歴の時計より先へ進める (`observe_history_clock`)
 //! - **engine の中の時刻の分からない道は 「遅くとも」 の印** (`OBSERVED`、 呼び手は [`HIST_NO_TIME`] を渡す): 開く時の後始末
-//!   (gen.seg の突き合わせで完了させた死・前の住人の残りの cell)、 sync の畳み・改名の分け (sync する DB は宣言を断るので今は通らない)、
+//!   (gen.seg の突き合わせで完了させた死・前の住人の残りの cell)、 sync の畳み・改名の分け (名前で束ねた行の値の付け替え)、
 //!   開く時の cell との突き合わせ。 時刻は列の時計で、 本当の変更はそれ以前
+//!
+//! ## sync する DB (`enable_sync_tables` の後に宣言した列)
+//! - 受けた書き込みは record の書き手の HLC で刻む (受けた時刻ではない)。 LWW で勝った物は cell を書く道 (`live_set`) で、 負けた物は
+//!   `hist_note_lost` で履歴にだけ足す。 削除優先で捨てた書き込み (消した行宛て・削除より古い版数) は足さない
+//! - もう消えた行への別の peer の削除も、 値の履歴のある列にその時刻の 「消えた」 を足す (2 人が別々に消した行: 届いた順によらない)
+//! - 確定の線は全 peer が受け取り済みの線 (ホストの忘れてよい線、 `set_history_received_line`)。 線以下の時刻の書き込みは確定した区間を
+//!   変えない: 勝てば線の直後に 「遅くとも」、 負ければ入れない
+//! - 古い履歴を捨てる求めはホストで置いて client に配る (`history_trim_requests` / `apply_history_trim_requests`)。 各 peer は
+//!   min(求め, 線) まで捨てる。 取り直し (state) を受けたら始まりを `as_of` へ (`history_restart_at`)
+//! - 名前で束ねた行 (`pkformer` / `Alias`) と改名の分けの値の付け替えは、 今まで通り 「遅くとも」 の entry (書き込みの集まりの形で
+//!   運ばない: 届いた順で答えが割れうる)
 use super::*;
 use crate::history::{self, flag, At, Change, HistCol, HistError};
 use enchudb_oplog::Hlc;
@@ -169,9 +180,11 @@ impl Engine {
     ///
     /// - 書き手の居ない時に呼ぶ (宣言の時の値をなめる間の書き込みは、 順序が前後しうる)
     /// - 時刻は書き込みの WAL の record の HLC。 WAL の無い session の書き込みは engine の時計 (壁時計の ms と列の時計の大きい方)
-    /// - 断る: sync する DB (`enable_sync_tables`)・Leaf の列・語を回収する DB の Tag の列・表に属さない紐 / 予約の表の紐・
-    ///   packed / memory の DB・readonly
-    /// - 宣言のある DB は format v16 (0.38 以前の binary は開かない)。 宣言を全部外すと ([`Self::drop_history`]) 元の format に戻る
+    /// - 断る: Leaf の列・語を回収する DB の Tag の列・表に属さない紐 / 予約の表の紐・packed / memory の DB・readonly・replica
+    /// - sync する DB (`enable_sync_tables` を宣言より先に呼ぶ) は、 受けた書き込みを書き手の HLC で刻み、 LWW で負けた書き込みも
+    ///   入れる (届いた順によらない答え)。 確定の線は全 peer が受け取り済みの線まで (module doc の 「sync する DB」)
+    /// - 宣言のある DB は format v16 (sync する DB は v17、 0.39 以前の binary は v16 を、 0.40 以前は v17 を開かない)。 宣言を全部外すと
+    ///   ([`Self::drop_history`]) 元の format に戻る
     /// - 宣言は `{db}/tables` (`HIS1`、 ANS1 の後ろ) に保存する。 置き場は `{db}/hist/NNNN.seg` と `NNNN.head.seg`
     pub fn declare_history(&self, himo: &str) -> Result<bool, String> {
         self.declare_history_with_sections(himo, history::DEFAULT_SECTION_SHIFT)

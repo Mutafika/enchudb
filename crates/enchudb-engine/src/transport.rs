@@ -746,6 +746,13 @@ pub trait Transport: Send + Sync {
         None
     }
 
+    /// ホストの形: `from` (ホスト) が配った、 古い履歴を捨てる求め (列の名前, `history::pack` した時刻)。 ホストで
+    /// `delete_history_before` を呼んだ列の分。 `Syncer::pull_once` が受けて `Engine::apply_history_trim_requests` に渡す (受け手は
+    /// min(求め, 全 peer が受け取り済みの線) で捨てる)。 default は空 (配らない)
+    fn history_trims(&self, _from: PeerId) -> Vec<(String, u64)> {
+        Vec::new()
+    }
+
     /// #140: `author` の live state を取得する。 None = この transport は
     /// state 配布を運べない、 または author が provider 未登録。
     ///

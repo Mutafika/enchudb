@@ -15,6 +15,20 @@
 //! - 時点の等値の読み (時点 t に 「列 = v」 だった行の集まり) は、 値ごとの差分の並び (時刻, eid, 入った / 出た) を **最初に
 //!   見た時に** entry を全部なめて作り、 後は書き手が足す ([`HistCol::pull_at`])。 見ていない値は並べない
 //!
+//! ## sync する DB の列 ([`HistCol::set_sync`])
+//! 履歴は書き手の HLC の順の書き込みの集まり。 時点 t の値は t 以前で一番新しい書き込みで、 同じ書き込みの集まりを受けた peer は
+//! 届いた順によらず同じ答えを返す。
+//!
+//! - 順は (時刻, 書き手の peer) (entry の空き 48..52 に peer。 heads の写しは eid の後ろの空き)。 同じ (時刻, peer, 値) の entry
+//!   だけを重複として落とし、 値の変わらない書き込みも足す (後から間に届く書き込みがあると変更になる: 落とすと届いた順で答えが割れる)
+//! - 最新より前の (時刻, peer) の entry (他の peer の書き込みが遅れて届いた・LWW で負けた) は場所を繋ぎ直して鎖の途中に入れ、 値の
+//!   行集合は入れた entry の前後の差分だけを直す (log には外す件 `DECK_UNDIFFS`)。 並びは捨てない
+//! - 遅れて届いた削除より後の時刻の、 同じ identity の削除でない entry は外す (削除優先: 削除が先に届いた peer では捨てた書き込み)
+//! - 確定済みの線 [`HistCol::fixed`] = max(始まり, 全 peer が受け取り済みの線)。 これ以下の時刻の entry は足さない (勝った書き込みは
+//!   線の直後に 「遅くとも」 で寄せる)。 確定の線 ([`HistCol::settled`]) はこの線そのもの
+//! - 古い履歴を捨てる求め (`H_TRIM_REQ`) は min(求め, 確定済みの線) まで当て、 線が進むたびに当て直す。 取り直しを受けた列は始まりを
+//!   進める (`H_RESTART`)
+//!
 //! ## 時刻の分からない entry (`OBSERVED`)
 //! 時刻を運べない道 (開く時の突き合わせ・gen.seg の死の完了・WAL の無い内部の書き込み) の entry は 「遅くともこの時刻には
 //! こうなっていた」 の印を付け、 時刻は今の時計 (それまでに見た最大 + 1)。 本当の変更はそれ以前のどこか。 読みはこの entry の
@@ -2629,7 +2643,11 @@ impl HistCol {
                 self.void_after_delete(slot, idx, &e)?;
                 return Ok(());
             }
-            self.relink_slot(slot, idx)?;
+            // sync する DB の列: 今の住人の鎖の途中に入る entry は、 入れた所から後ろだけを繋ぎ直す (場所の entry を全部書き直さない)。
+            // 住人の最初より前 / 前の住人に入る形は場所ごと繋ぎ直す
+            if !(self.is_sync() && self.insert_in_chain(slot, idx, &e)?) {
+                self.relink_slot(slot, idx)?;
+            }
             if self.is_sync() {
                 // sync する DB の列: 値の行集合は捨てずに、 入れた entry の前後の差分だけを直す (他の peer の書き込みは時刻の戻る
                 // entry として普通に届く: そのたびに並びを捨てると、 次の読みが履歴の全部をなめ直す)
@@ -3993,6 +4011,73 @@ impl HistCol {
             self.forget_decks();
         }
         Ok(())
+    }
+
+    /// entry `q` (位置 `qi`) の次に繋ぐ entry の飛び糸 (`plan` の足す道と同じ形: 幅が揃う時だけ `q` の飛び先の飛び先)。
+    fn jump_after(&self, qi: u64, q: &Entry) -> u64 {
+        if q.depth == 0 {
+            return qi + 1;
+        }
+        let dj = q.depth - skip_gap(q.depth);
+        let djj = if dj > 0 { dj - skip_gap(dj) } else { 0 };
+        match self.at(q.jump) {
+            Some((_, je)) if dj > 0 && q.depth - dj == dj - djj => je.jump,
+            _ => qi + 1,
+        }
+    }
+
+    /// sync する DB の列 (繋ぐ lock の下): 糸なしの entry `x` (位置 `idx`) を、 場所 `slot` の今の住人 (鎖の頭の identity) の鎖の途中に
+    /// 入れる。 入れた所 (前 P と後ろ N) から後ろの entry だけの糸と深さを書き直す (前は場所の entry を全部書き直した: 書き換えの多い行で
+    /// 遅れて届く書き込み 1 件ごとに行の履歴の全部)。 入れられない形 (住人の最初の entry より前・前の住人) は false (呼び手が場所ごと
+    /// 繋ぎ直す)。
+    fn insert_in_chain(&self, slot: u32, idx: u64, x: &Entry) -> io::Result<bool> {
+        let Some((hi, he)) = self.head_copy(slot) else { return Ok(false) };
+        if he.eid != x.eid {
+            return Ok(false);
+        }
+        let xk = (x.time, x.peer);
+        // 頭から後ろへ: X より後の entry (後で順に書き直す) と、 X の前 P
+        let mut later: Vec<(u64, Entry)> = Vec::new();
+        let mut cur = self.at(hi + 1);
+        let p = loop {
+            let Some((ci, ce)) = cur else { return Ok(false) };
+            if (ce.time, ce.peer) <= xk {
+                break (ci, ce);
+            }
+            if ce.depth == 0 {
+                return Ok(false); // 住人の最初より前に入る (最初の entry の飛び糸 = 前の住人を付け替える): 場所ごと
+            }
+            later.push((ci, ce));
+            cur = self.at(ce.prev).filter(|(_, q)| q.depth < ce.depth && q.eid == x.eid);
+        };
+        if later.is_empty() {
+            return Ok(false); // 最新より後 (呼ばれない形)
+        }
+        // 書き出した印より前の entry を書き換える前に 「繋ぎ直した」 を置く (`relink_slot` と同じ)。 lock なしの読み手は読み直す
+        self.note_relink(idx)?;
+        let _w = self.relink_begin();
+        let mut q = (p.0, p.1);
+        let mut nx = *x;
+        nx.flags &= !(flag::LAZY | flag::FIRST | flag::PEND);
+        nx.depth = q.1.depth + 1;
+        nx.prev = q.0 + 1;
+        nx.jump = self.jump_after(q.0, &q.1);
+        self.rewrite(idx, &nx);
+        q = (idx, nx);
+        for (ci, mut ce) in later.into_iter().rev() {
+            ce.depth = q.1.depth + 1;
+            ce.prev = q.0 + 1;
+            ce.jump = self.jump_after(q.0, &q.1);
+            if let Some(full) = self.valid(ci) {
+                // 写しは prev を持たない (heads から読んだ頭): 値などは entry から
+                ce = Entry { depth: ce.depth, prev: ce.prev, jump: ce.jump, ..full };
+            }
+            self.rewrite(ci, &ce);
+            q = (ci, ce);
+        }
+        // 頭 (位置は同じ、 深さが変わった) の写しを置き直す
+        self.set_head(slot, q.0 + 1, Some(&q.1))?;
+        Ok(true)
     }
 
     /// sync する DB の列: 鎖の途中に入れた削除 `x` (位置 `idx`、 繋ぐ lock の下) より後の時刻の、 同じ identity の削除でない entry を

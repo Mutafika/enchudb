@@ -1090,6 +1090,9 @@ impl Syncer {
             // #227: relay なら下流の消化で丸めてから ack する。
             let cursors = self.cap_ack_by_downstream(cursors);
             self.transport.record_pull_ack_multi(link, self_peer, &cursors);
+            // 列の履歴: 取り直しの前の cursor から `as_of` までの author の書き込みは届いていないことがある (state は今の値だけ)。
+            // 宣言した列の始まりを `as_of` へ進める (それより前の時点は答えない)
+            self.engine.history_restart_at(batch.as_of);
         }
         // #783 (ホストだけ): 取り直した state が、 自分の `cursor[author]` 以下の版数の record を載せた (書き手が WAL に載せられずに
         // 落として、 その後の record を先に配っていた、 など)。 下の受け手は書き手ごとの cursor より後しか受けないので、 その
@@ -1324,6 +1327,14 @@ impl Syncer {
             if self.engine.forget_deletes_before(line) > 0 {
                 let _ = self.engine.persist_sync_state();
             }
+            // 列の履歴: 同じ線が全 peer の受け取り済みの線 (確定の線)。 返事を当てる前に置く (返事の中の線より前の record は、 ホストでも
+            // 線を置いた後に当てた遅い書き込み: 同じく確定した区間を変えない)
+            self.engine.set_history_received_line(line);
+        }
+        // 列の履歴: ホストが配った、 古い履歴を捨てる求め (min(求め, 線) で捨てる)
+        let trims = self.transport.history_trims(from);
+        if !trims.is_empty() {
+            self.engine.apply_history_trim_requests(&trims);
         }
         // #216: default 実装 transport (全量 fetch fallback) 向けの受信側 filter。
         // per-author filter 済み transport (InMemory) では素通り。
