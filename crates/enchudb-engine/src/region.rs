@@ -224,6 +224,25 @@ impl Region {
         self.len
     }
 
+    /// #1075: 印を page ごとに持たせる (`SegmentMap::track_dirty_pages`)。 grower が無ければ何もしない。
+    pub fn track_dirty_pages(&self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(g) = &self.grower {
+            g.track_dirty_pages();
+        }
+    }
+
+    /// #1075: region 内 [off_in_region, off_in_region+len) をその場で書き出す (page 境界に広げて msync、 返った時には disk にある)。
+    /// grower が無ければ何もしない (`Memory` backing は書き出す先が無い)。
+    pub fn flush(&self, off_in_region: usize, len: usize) -> std::io::Result<()> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(g) = &self.grower {
+            return g.flush_aligned(self.file_offset + off_in_region, len);
+        }
+        let _ = (off_in_region, len);
+        Ok(())
+    }
+
     /// region 内 [off_in_region, off_in_region+len) に書き込んだ事を grower に
     /// 通知 (= dirty range 記録)。 grower が無い場合は no-op。
     ///

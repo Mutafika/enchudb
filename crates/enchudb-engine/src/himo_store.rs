@@ -1083,7 +1083,7 @@ impl HimoStore {
         let count = col.count();
         // dense の窓の始まりは組む前に (読み手はまだこの索引を読まない)
         self.cyl.set_low_base(self.dense_base_hint.load(Ordering::Relaxed));
-        // 宣言された列だけ、 位置の表 (entity ごとの bucket の中の位置) を列の大きさで取る (匿名 mmap。 触った所だけが実際のメモリ)
+        // 宣言された列だけ、 位置の表 (entity ごとの bucket の中の位置) を列の大きさで取る (16 KiB の page を位置を書いた所だけ作る、 #1080)
         if self.marks.load(Ordering::Relaxed) {
             self.cyl.init_slots(col.max_entities);
         }
@@ -2328,6 +2328,67 @@ mod tests {
     /// heap buffer 上に static backing の store を作る。 leaf_store の `make_store` と同じ idiom。
     fn make_store(max_entities: u32) -> HimoStore {
         HimoStore::init(heap_region(64 * 1024), ValueType::Number, 0, max_entities, false)
+    }
+
+    /// #1080: 位置の印のある列を組む時の確保が、 列の大きさ (`max_entities`) ではなく書いた行の数に比例する。 前は位置の表を列の
+    /// 大きさ × 4 B の匿名 mmap で 1 回で取った (2 億で 800 MB)。 Linux の既定 (overcommit 0) はメモリ + swap を明らかに超える 1 回の
+    /// 確保を断り、 取れなければ黙って印なしに落ちた。
+    ///
+    /// 小さい machine を、 子 process の address space の上限 (今の大きさ + 512 MiB) で作る (印の表の確保は heap を通らない mmap
+    /// だったので、 heap を数えるだけでは前の形を落とせない)。 その中で 2 億の列に印を宣言して 1 万行を書き、 組んで、 書き換える。
+    /// 印が効いていて、 数えた thread の確保の最大 1 回と生きている量の最大が小さい。
+    ///
+    /// Linux だけ (review [4]): 今の大きさを `/proc/self/status` の VmSize で読み、 `RLIMIT_AS` で絞る。 macOS は `/proc` が無く、
+    /// `RLIMIT_AS` は `RLIMIT_RSS` と同じ番号で address space の上限として効かない (XNU) ので、 前の形 (heap を通らない匿名 mmap)
+    /// を落とす測りを置けない。 Windows の libc には `setrlimit` が無い。
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_marked_column_of_a_large_reservation_is_built_in_a_small_address_space() {
+        const CHILD: &str = "ENCHUDB_TEST_1080_CHILD";
+        const NAME: &str = "himo_store::tests::a_marked_column_of_a_large_reservation_is_built_in_a_small_address_space";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && text.contains("1 passed"), "子 process の試験が通らない:\n{text}");
+            eprint!("{}", text.lines().filter(|l| l.starts_with("#1080")).map(|l| format!("{l}\n")).collect::<String>());
+            return;
+        }
+        let vm = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| s.lines().find(|l| l.starts_with("VmSize:"))?.split_whitespace().nth(1)?.parse::<u64>().ok())
+            .expect("VmSize")
+            * 1024;
+        let cap = vm + (512 << 20);
+        // SAFETY: setrlimit は渡した struct を読むだけ
+        let r = unsafe { libc::setrlimit(libc::RLIMIT_AS, &libc::rlimit { rlim_cur: cap, rlim_max: libc::RLIM_INFINITY }) };
+        assert_eq!(r, 0, "address space の上限を置けない");
+        const MAX: u32 = 200_000_000;
+        const N: u32 = 10_000;
+        crate::test_alloc::Counting::start();
+        let hs = HimoStore::init(heap_region(64 * 1024), ValueType::Number, 0, MAX, false);
+        assert!(!hs.declare_marks(true), "組む前は効いていない");
+        for e in 0..N {
+            assert!(hs.set(e, (e % 20) as u64));
+        }
+        hs.build_index_now();
+        let _ = hs.pull(0u32);
+        for e in (0..N).step_by(7) {
+            assert!(hs.set(e, ((e + 1) % 20) as u64));
+        }
+        let got = hs.pull(3u32);
+        let counts = crate::test_alloc::Counting::stop();
+        assert!(hs.marks_live(), "予約 2 億の列の印が組む時に取れず、 印なしに落ちた");
+        let want: Vec<u32> = (0..N).filter(|&e| if e % 7 == 0 { (e + 1) % 20 == 3 } else { e % 20 == 3 }).collect();
+        let mut got = got;
+        got.sort_unstable();
+        assert_eq!(got, want, "書き換えの後の読み");
+        eprintln!("#1080: largest single allocation {} B, heap peak {} B", counts.largest, counts.peak);
+        assert!(counts.largest < 1 << 20, "予約に比例する 1 回の確保: {} B", counts.largest);
+        assert!(counts.peak < 16 << 20, "生きている heap の最大: {} B", counts.peak);
     }
 
     /// 位置の印を宣言した列だけ、 書き換えの後の読みが Column の確かめを飛ばす (印の立った entry を飛ばして写す)。 答えは

@@ -56,7 +56,7 @@ pub enum SegmentKind {
     Tomb,
     /// #731: 場所ごとの世代 (1 B / 場所、 `crate::generation`)。 最初に場所を使い回した時に作る (file version 15)。
     Gen,
-    /// 場所を使い回した時の前の住人の記録 (header + log 2 MiB + 32 B / 場所、 `crate::prev_slots`)。 file version 15 の DB だけ、 `gen.seg` と一緒に作る
+    /// 場所を使い回した時の前の住人の記録 (header + log 2 MiB + page の目次 + 使い回した場所の page、 `crate::prev_slots`)。 file version 15 の DB だけ、 `gen.seg` と一緒に作る
     /// (前の binary が作った v15 の DB は開く時に作る)。 packed には入れない
     Prev,
     Himo(u32),
@@ -764,6 +764,28 @@ impl SegmentSet {
             .collect()
     }
 
+    /// #1075: manifest から `kind` の長さを外して書き、 directory を fsync する (その segment を短い file に置き換える前: manifest は
+    /// 長さの下限なので、 置き換えた後に前の長さが残っていると 「途中で切れた写し」 と見て DB を開かない)。 manifest を読めて
+    /// いない (無い / 壊れている = 開く時に確かめない) か、 `kind` が載っていなければ何もしない。
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn forget_manifest_len(&self, kind: SegmentKind) -> io::Result<()> {
+        let mut last = self.last_manifest.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(entries) = last.as_mut() else { return Ok(()) };
+        let rel = kind.rel_path().to_string_lossy().into_owned();
+        if !entries.iter().any(|(r, _)| *r == rel) {
+            return Ok(());
+        }
+        let kept: Vec<(String, u64)> = entries.iter().filter(|(r, _)| *r != rel).cloned().collect();
+        write_manifest_entries(&self.dir, &kept)?;
+        *entries = kept;
+        crate::db_files::sync_dir_plain(&self.dir, "segments.manifest_dir_sync")
+    }
+
+    /// `prev.seg` の path。
+    pub fn prev_path(&self) -> PathBuf {
+        Self::path_of(&self.dir, SegmentKind::Prev)
+    }
+
     /// 現在の segment 長を manifest sidecar (`segments`) に焼く。
     ///
     /// flush の最後に呼ぶ。 「この時点で各 segment はこの長さだった」 という記録で、
@@ -907,6 +929,12 @@ fn manifest_path(dir: &Path) -> PathBuf {
 /// #847: 開いたままの DB の書き出しが manifest を作り直す間隔 ([`SegmentSet::write_manifest_paced`])。
 const MANIFEST_PACE: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// test 用: manifest を `lens` で書く (前の binary が書いた manifest の像を作る)。
+#[cfg(test)]
+pub(crate) fn write_manifest_entries_for_test(dir: &Path, lens: &[(String, u64)]) -> io::Result<()> {
+    write_manifest_entries(dir, lens)
+}
+
 fn write_manifest_entries(dir: &Path, lens: &[(String, u64)]) -> io::Result<()> {
     let mut out = String::from(MANIFEST_V1);
     out.push('\n');
@@ -1011,14 +1039,39 @@ fn parse_manifest(text: &str) -> Option<Vec<(String, u64)>> {
     None // end 行が無い = 書きかけ
 }
 
+/// manifest があれば、 記録より短い / 消えた segment が無いか確かめる (記録の意味は [`parse_manifest`] の doc)。 manifest が無い /
+/// 壊れている時は Ok(None)。
+///
+/// review [7] (#1075): 書き手が `prev.seg` を上げる途中 (manifest から `prev.seg` の長さを外して書き出し → 短い写しを rename で
+/// 置き換える) に別の process の open がこれを読むと、 外す前の manifest と置き換えた後の file を見て 「切れた」 と読み、 開けない。
+/// 書き手は manifest を置き換えより先に書き出す (rename で入れ替える) ので、 置き換えた file が見えた時には外した manifest も
+/// 見える。 切れた / 無いと読んだ時は manifest を 1 度だけ読み直して確かめ直す (本当に切れた segment は読み直しても同じ)。
 pub fn verify_manifest(dir: &Path) -> io::Result<Option<Vec<(String, u64)>>> {
     let _t = VerifyTimer(std::time::Instant::now());
+    match verify_manifest_once(dir, true) {
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => verify_manifest_once(dir, false),
+        r => r,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// 試験用: この thread の次の [`verify_manifest`] が manifest を読んだ直後 (segment の長さを見る前) に呼ぶ (review [7])。
+    pub(crate) static AFTER_MANIFEST_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn verify_manifest_once(dir: &Path, first: bool) -> io::Result<Option<Vec<(String, u64)>>> {
     enchudb_oplog::io_point("segments.manifest_read")?;
     let text = match std::fs::read_to_string(manifest_path(dir)) {
         Ok(t) => t,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
+    #[cfg(test)]
+    if first && let Some(f) = AFTER_MANIFEST_READ.with(|h| h.borrow_mut().take()) {
+        f();
+    }
+    let _ = first;
     // 壊れている / 途中で切れているなら 「無い」 と同じ扱い (検証を飛ばす)。 誤検知で
     // 健全な DB を開けなくする方が害が大きい。
     let Some(entries) = parse_manifest(&text) else { return Ok(None) };
@@ -1047,4 +1100,46 @@ pub fn verify_manifest(dir: &Path) -> io::Result<Option<Vec<(String, u64)>>> {
         }
     }
     Ok(Some(entries))
+}
+
+#[cfg(test)]
+mod manifest_tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("enchu_segments_{}_{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// review [7]: 別の process の書き手が `prev.seg` を上げる (manifest から長さを外して書き出し → 短い写しに置き換え) 間に読むと、
+    /// 外す前の manifest と置き換えた後の file を見る。 読み直して開ける。 本当に切れた segment は読み直しても切れたと言う。
+    #[test]
+    fn a_manifest_read_racing_a_prev_seg_upgrade_is_read_again() {
+        let dir = scratch("upgrade_race");
+        let entries = vec![("entities.seg".to_string(), 8192u64), ("prev.seg".to_string(), 1 << 20)];
+        std::fs::write(dir.join("entities.seg"), vec![0u8; 8192]).unwrap();
+        std::fs::write(dir.join("prev.seg"), vec![0u8; 1 << 20]).unwrap();
+        write_manifest_entries(&dir, &entries).unwrap();
+        assert!(verify_manifest(&dir).unwrap().is_some());
+        // 読んだ直後に書き手が上げる: manifest から外して書き出し、 短い写しに置き換える
+        let d = dir.clone();
+        AFTER_MANIFEST_READ.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                write_manifest_entries(&d, &[("entities.seg".to_string(), 8192)]).unwrap();
+                std::fs::write(d.join("prev.seg.up"), vec![0u8; 4096]).unwrap();
+                std::fs::rename(d.join("prev.seg.up"), d.join("prev.seg")).unwrap();
+            }))
+        });
+        let got = verify_manifest(&dir);
+        assert!(got.is_ok(), "上げる途中の manifest と file を見て開けない: {got:?}");
+        assert_eq!(got.unwrap().unwrap(), vec![("entities.seg".to_string(), 8192)]);
+        // 本当に切れた segment (manifest は変わらない) は読み直しても切れたと言う
+        std::fs::write(dir.join("entities.seg"), vec![0u8; 4096]).unwrap();
+        let err = verify_manifest(&dir).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("truncated"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

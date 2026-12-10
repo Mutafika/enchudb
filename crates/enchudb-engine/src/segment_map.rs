@@ -317,6 +317,56 @@ enum Need {
     Nothing,
 }
 
+/// #1075: [`SegmentMap::track_dirty_pages`] の印 (1 bit = 1 page、 page の表は初めて印を立てる時に作る)。
+struct DirtyPages {
+    bits: crate::paged::PagedCounters,
+}
+
+impl DirtyPages {
+    #[inline]
+    fn mark(&self, first: usize, last: usize) {
+        for page in first..=last {
+            let (w, b) = (page / 32, 1u32 << (page % 32));
+            let Some(word) = self.bits.get_or_create(w) else { continue };
+            if word.load(Ordering::Relaxed) & b == 0 {
+                word.fetch_or(b, Ordering::AcqRel);
+            }
+        }
+    }
+}
+
+/// #1075: page ごとの印の書き出しで、 1 回に打つ msync の数の上限。 続いていない page の組がこれより多ければ、
+/// 間の短い所からつないで減らす (つないだ間の汚れていない page も範囲に入る)。 msync は 1 回ごとに file の書き出しを待つ
+/// (Linux は 1 回ごとに fsync の手順) ので、 散った page を 1 つずつ書くと回数の分だけ遅い。
+const FLUSH_RUNS: usize = 8;
+
+/// 続いた page の組 (並んでいる) を、 間の短い所からつないで `max` 組以下にする。
+fn merge_runs(runs: &[(usize, usize)], max: usize) -> Vec<(usize, usize)> {
+    let mut out = runs.to_vec();
+    if out.len() <= max {
+        return out;
+    }
+    // 間の長さの小さい順に、 組の数が `max` になるまでつなぐ (間の長さの閾を決めてから 1 回で歩く)
+    let mut gaps: Vec<usize> = out.windows(2).map(|w| w[1].0 - w[0].1).collect();
+    gaps.sort_unstable();
+    let limit = gaps[out.len() - max - 1];
+    let mut joined: Vec<(usize, usize)> = Vec::with_capacity(max + 1);
+    // 間が閾と同じ所は、 閾より短い所をつないだ残りの数だけつなぐ
+    let mut extra = out.len() - max - gaps.iter().filter(|&&g| g < limit).count();
+    for r in out.drain(..) {
+        match joined.last_mut() {
+            Some(last) if r.0 - last.1 < limit || (r.0 - last.1 == limit && extra > 0) => {
+                if r.0 - last.1 == limit {
+                    extra -= 1;
+                }
+                last.1 = r.1;
+            }
+            _ => joined.push(r),
+        }
+    }
+    joined
+}
+
 pub struct SegmentMap {
     path: PathBuf,
     base: *mut u8,
@@ -355,6 +405,8 @@ pub struct SegmentMap {
     defers_alloc: bool,
     /// #317: 疎な segment で空きを数え済みのページ (`touch_sparse`、 1 bit = 1 ページ)。
     touched: OnceLock<Box<[AtomicU64]>>,
+    /// #1075: 印を page ごとに持つ segment ([`Self::track_dirty_pages`])。 無ければ印は `dirty` の 1 つの範囲だけ。
+    pages: OnceLock<DirtyPages>,
     /// writer は fd を持ち続ける (reader は `None`、 refresh で都度 open)。
     ///
     /// macOS は **dirty な mmap page を持つ file を write fd で close すると、 その場で
@@ -485,6 +537,7 @@ impl SegmentMap {
             readonly,
             grow_lock: Mutex::new(()),
             dirty: AtomicU64::new(DIRTY_NONE),
+            pages: OnceLock::new(),
             flush_lock: Mutex::new(()),
             space_margin: AtomicU64::new(DEFAULT_SPACE_MARGIN.load(Ordering::Relaxed)),
             space_denials: AtomicU64::new(0),
@@ -827,6 +880,8 @@ impl SegmentMap {
             enchudb_oplog::crashsim::copy_for_sync(enchudb_oplog::crashsim::Copied::Segment, offset as u64, bytes)
         });
         #[cfg(test)]
+        tests::note_flushed(&self.path, offset, len);
+        #[cfg(test)]
         let hooked = tests::flush_hook(&self.path);
         #[cfg(not(test))]
         let hooked: io::Result<()> = Ok(());
@@ -919,6 +974,59 @@ impl SegmentMap {
         self.flush_range(0, self.committed(), true)
     }
 
+    /// #1075: 書いた page を 1 page ずつ覚え、 [`Self::flush_dirty`] は印のある page だけを書き出す (`dirty` の 1 つの範囲は
+    /// 「印があるか」 の目安と、 なめる語の範囲にだけ使う)。 散った所に書く segment (`prev.seg` の場所の記録) 用: 範囲 1 つだと、
+    /// 離れた 2 か所を書いた時に間の汚れていない page まで msync の範囲に入る (macOS の msync は範囲の長さの分だけ時間がかかる)。
+    /// 書き出しの順は約束しない (msync の中の順も、 kernel が先に書き戻す page も決まらない)。 2 度目以降は何もしない。
+    pub fn track_dirty_pages(&self) {
+        let ps = runtime_page_size();
+        let words = self.reserved.div_ceil(ps).div_ceil(32);
+        let _ = self.pages.set(DirtyPages { bits: crate::paged::PagedCounters::new(words) });
+    }
+
+    /// [`Self::flush_dirty`] の page ごとの形: 範囲 [first, last] の語から印を取り出し、 続いた page をまとめて msync する
+    /// (組が多ければ間の短い所からつなぐ、 [`merge_runs`])。 書き出せなければ取り出した page を印に戻す。 呼び手は `flush_lock` を
+    /// 握っている。
+    fn flush_dirty_pages(&self, p: &DirtyPages, first: usize, last: usize) -> io::Result<()> {
+        let ps = runtime_page_size();
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for w in first / 32..=last / 32 {
+            let Some(word) = p.bits.peek(w) else { continue };
+            let mut b = if word.load(Ordering::Relaxed) == 0 { 0 } else { word.swap(0, Ordering::AcqRel) };
+            while b != 0 {
+                let page = w * 32 + b.trailing_zeros() as usize;
+                b &= b - 1;
+                match runs.last_mut() {
+                    Some((_, end)) if *end == page => *end = page + 1,
+                    _ => runs.push((page, page + 1)),
+                }
+            }
+        }
+        let committed = self.committed();
+        for &(a, b) in merge_runs(&runs, FLUSH_RUNS).iter() {
+            let (lo, hi) = (a * ps, (b * ps).min(committed));
+            if hi > lo
+                && let Err(e) = self.flush_range(lo, hi - lo, false)
+            {
+                // 書き出せなかった: 取り出した page は全部印に戻す (書き出せた組をもう一度書くのは害が無い)
+                for &(a, b) in &runs {
+                    self.mark_dirty(a * ps, (b - a) * ps);
+                }
+                return Err(e);
+            }
+        }
+        // 印のあった page は全部書き出した (`flush_range` の settle と同じ数え)
+        let flushed = self.unflushed.swap(0, Ordering::AcqRel);
+        UNFLUSHED.fetch_sub(flushed, Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// page ごとの印を持つか (test 用)。
+    #[cfg(test)]
+    pub(crate) fn tracks_dirty_pages(&self) -> bool {
+        self.pages.get().is_some()
+    }
+
     /// 書いた範囲を記録する (`flush_dirty` がその範囲だけ msync する)。
     ///
     /// 範囲は **page 単位に丸めて** 持つ。 msync はどうせ page 単位なので情報は落ちず、
@@ -934,6 +1042,11 @@ impl SegmentMap {
         let shift = runtime_page_shift();
         let first = (offset >> shift) as u64;
         let last = ((offset + len - 1) >> shift) as u64;
+        // #1075: page ごとの印は範囲より先に立てる (`flush_dirty` は範囲を取り出してから page の印を取り出す = 範囲に入った
+        // 書き込みの page の印は必ず見える)
+        if let Some(p) = self.pages.get() {
+            p.mark(first as usize, last as usize);
+        }
         let cur = self.dirty.load(Ordering::Relaxed);
         if cur >> 32 <= first && cur & DIRTY_LAST_MASK >= last {
             return;
@@ -1011,6 +1124,9 @@ impl SegmentMap {
             return Ok(());
         }
         let ps = runtime_page_size();
+        if let Some(p) = self.pages.get() {
+            return self.flush_dirty_pages(p, first as usize, last as usize);
+        }
         let (lo, hi) = (first as usize * ps, (last as usize + 1) * ps);
         // 書いた page は mark_dirty で dirty の範囲に入るので、 ここで全部書き出される
         let res = self.flush_aligned_inner(lo, hi - lo, true);
@@ -1080,6 +1196,81 @@ pub(crate) mod tests {
 
     pub(crate) fn clear_flush_hook(path: &Path) {
         FLUSH_HOOKS.lock().unwrap_or_else(|p| p.into_inner()).retain(|(p, _)| p != path);
+    }
+
+    /// #1075: msync した範囲を覚える segment (path ごと) と、 その範囲 (offset, len) の並び。
+    type Flushed = Vec<(PathBuf, Vec<(usize, usize)>)>;
+    static FLUSHED: Mutex<Flushed> = Mutex::new(Vec::new());
+
+    pub(super) fn note_flushed(path: &Path, offset: usize, len: usize) {
+        let mut v = FLUSHED.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((_, r)) = v.iter_mut().find(|(p, _)| p == path) {
+            r.push((offset, len));
+        }
+    }
+
+    /// `path` の msync の範囲を覚え始める / ここまでの範囲を取り出す。
+    pub(crate) fn take_flushed(path: &Path) -> Vec<(usize, usize)> {
+        let mut v = FLUSHED.lock().unwrap_or_else(|p| p.into_inner());
+        match v.iter_mut().find(|(p, _)| p == path) {
+            Some((_, r)) => std::mem::take(r),
+            None => {
+                v.push((path.to_path_buf(), Vec::new()));
+                Vec::new()
+            }
+        }
+    }
+
+    /// #1075: 続いた page の組を、 間の短い所からつないで上限の数にする (上限以下ならそのまま)。
+    #[test]
+    fn runs_are_joined_at_the_shortest_gaps() {
+        let runs = [(0, 1), (3, 4), (10, 12), (13, 14), (40, 41)];
+        assert_eq!(merge_runs(&runs, 5), runs.to_vec());
+        assert_eq!(merge_runs(&runs, 4), vec![(0, 1), (3, 4), (10, 14), (40, 41)], "間 1 をつなぐ");
+        assert_eq!(merge_runs(&runs, 3), vec![(0, 4), (10, 14), (40, 41)], "間 2 をつなぐ");
+        assert_eq!(merge_runs(&runs, 2), vec![(0, 14), (40, 41)]);
+        assert_eq!(merge_runs(&runs, 1), vec![(0, 41)]);
+        // 同じ長さの間が並ぶ時は、 要る数だけつなぐ (上限より少なくしない)
+        let even = [(0, 1), (2, 3), (4, 5), (6, 7)];
+        assert_eq!(merge_runs(&even, 3).len(), 3);
+        assert_eq!(merge_runs(&even, 2).len(), 2);
+    }
+
+    /// #1075: page ごとの印を持つ segment は、 印のある page だけを msync する (離れた 2 か所を書いても間の page を範囲に入れない)。
+    /// 書き出せなかった page は印に戻り、 次の書き出しで書く。
+    #[test]
+    fn page_wise_marks_flush_only_the_written_pages() {
+        let p = dir("page_marks").join("seg");
+        let seg = SegmentMap::create(&p, 64 * MB, 4096).unwrap();
+        let ps = runtime_page_size();
+        seg.grow_to(512 * ps).unwrap();
+        seg.track_dirty_pages();
+        assert!(seg.tracks_dirty_pages());
+        let _ = take_flushed(&p);
+        seg.mark_dirty(ps + 8, 4);
+        seg.mark_dirty(9 * ps, 4);
+        seg.mark_dirty(300 * ps + 5, 8);
+        seg.mark_dirty(2 * ps + 100, 8);
+        seg.flush_dirty().unwrap();
+        assert_eq!(take_flushed(&p), vec![(ps, 2 * ps), (9 * ps, ps), (300 * ps, ps)], "印のある page だけ");
+        assert!(!seg.has_dirty());
+        seg.flush_dirty().unwrap();
+        assert_eq!(take_flushed(&p), vec![], "書き出した後に同じ page をもう一度書いた");
+        // 続いた page は 1 回で
+        seg.mark_dirty(40 * ps, 3 * ps);
+        seg.flush_dirty().unwrap();
+        assert_eq!(take_flushed(&p), vec![(40 * ps, 3 * ps)]);
+        // 書き出しの失敗: 印は戻り、 次に書く
+        seg.mark_dirty(50 * ps, 1);
+        seg.mark_dirty(7 * ps, 1);
+        set_flush_hook(&p, || Err(io::Error::other("模した失敗")));
+        assert!(seg.flush_dirty().is_err());
+        clear_flush_hook(&p);
+        let _ = take_flushed(&p);
+        assert!(seg.has_dirty(), "書き出せなかった page の印が消えた");
+        seg.flush_dirty().unwrap();
+        assert_eq!(take_flushed(&p), vec![(7 * ps, ps), (50 * ps, ps)], "戻した印の page が変わった");
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 
     /// `remap_to` が伸びた分を mmap する直前に Err を返す segment (path ごと)。 mmap の失敗を模す。

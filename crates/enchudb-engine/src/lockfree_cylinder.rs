@@ -41,6 +41,7 @@
 
 use crate::append_bucket::AppendBucket;
 use crate::sparse_runs::SparseRuns;
+use crate::paged::PagedCounters;
 use crossbeam_epoch::{self as epoch, Atomic, Guard, Owned};
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -203,34 +204,13 @@ pub fn dense_grow_count() -> usize {
 }
 
 /// entity ごとの、 今の値の dense の bucket の中の位置 + 1 (0 = 知らない / sparse)。 列の大きさ (`Column::max_entities`) で組む時に
-/// 1 本、 匿名の mmap で取る (0 の page は触った所だけが実際のメモリになる。 heap を数える道具 (#394 の test) にも乗らない:
-/// readonly の process は触らないので何も増えない)。 読み手は使わない (書き手が値の鍵と行の鍵の下で、 自分の entity の分だけ触る)。
-/// 1 entity 4 B が、 書き換えのある entity の分だけ実際のメモリになる。
-struct SlotTable {
-    map: memmap2::MmapMut,
-    n: usize,
-}
-
-impl SlotTable {
-    fn new(n: usize) -> Option<Self> {
-        if n == 0 {
-            return None;
-        }
-        let map = memmap2::MmapMut::map_anon(n.checked_mul(4)?).ok()?;
-        Some(Self { map, n })
-    }
-
-    #[inline]
-    fn get(&self, eid: u32) -> Option<&AtomicU32> {
-        let i = eid as usize;
-        if i >= self.n {
-            return None;
-        }
-        // SAFETY: map は n × 4 byte で page に揃っている (AtomicU32 の alignment を満たす)。 中身は 0 で始まり、 以後は AtomicU32 と
-        // してだけ読み書きする (`&mut` では触らない)。 map は self が生きている間生きている
-        Some(unsafe { &*(self.map.as_ptr() as *const AtomicU32).add(i) })
-    }
-}
+/// 作る。 読み手は使わない (書き手が値の鍵と行の鍵の下で、 自分の entity の分だけ触る)。
+///
+/// #1080: 前は列の大きさ × 4 B の匿名 mmap を 1 回で取った (`MAP_NORESERVE` なしなので Linux の overcommit の勘定に入り、
+/// `max_entities` 2 億で列 1 本 800 MB。 取れなければ黙って印なしに落ちた)。 今は [`PagedCounters`] (4096 個 = 16 KiB の page を
+/// 初めて 0 でない位置を書く時に作る) で、 組む時に取るのは page の表 (2 億で 390 KB) だけ。 page は位置を書いた entity の分だけ
+/// 増える (0 を書く・読む・先読みでは作らない)。
+type SlotTable = PagedCounters;
 
 pub struct LockFreeCylinder {
     /// entity ごとの bucket の中の位置 + 1 ([`SlotTable`]、 組む時に [`init_slots`](Self::init_slots)。 取れなければ None = 印なし)。
@@ -455,7 +435,7 @@ impl LockFreeCylinder {
 
     /// 位置の表を列の大きさ `n` で取る (組む前に 1 回。 2 回目からは何もしない。 取れなければ印なしで動く)。
     pub(crate) fn init_slots(&self, n: u32) {
-        let on = self.slots.get_or_init(|| SlotTable::new(n as usize)).is_some();
+        let on = self.slots.get_or_init(|| (n > 0).then(|| SlotTable::new(n as usize))).is_some();
         self.marks_on.store(on, Ordering::Release);
     }
 
@@ -470,9 +450,10 @@ impl LockFreeCylinder {
         self.marks_on.load(Ordering::Relaxed)
     }
 
+    /// 場所 `eid` の位置の札 (page が無ければ None = 位置 0)。
     #[inline]
     fn slot(&self, eid: u32) -> Option<&AtomicU32> {
-        self.slots.get()?.as_ref()?.get(eid)
+        self.slots.get()?.as_ref()?.peek(eid as usize)
     }
 
     #[inline]
@@ -483,8 +464,10 @@ impl LockFreeCylinder {
 
     #[inline]
     fn slot_set(&self, eid: u32, pos: usize) {
-        if let Some(c) = self.slot(eid) {
-            c.store(u32::try_from(pos + 1).unwrap_or(0), Ordering::Relaxed);
+        let v = u32::try_from(pos + 1).unwrap_or(0);
+        let c = if v == 0 { self.slot(eid) } else { self.slots.get().and_then(|t| t.as_ref()?.get_or_create(eid as usize)) };
+        if let Some(c) = c {
+            c.store(v, Ordering::Relaxed);
         }
     }
 

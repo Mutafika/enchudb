@@ -309,6 +309,10 @@ impl SegmentMap {
         self.flush(0, self.map.len())
     }
 
+    /// #1075: 印を page ごとに持つ (unix 版の `track_dirty_pages`: 散った page を書く segment の msync の範囲を絞る)。 Windows は
+    /// 印を 1 つの範囲のまま持つ (何もしない。 `prev.seg` の正しさは書き出しの順によらない)。
+    pub fn track_dirty_pages(&self) {}
+
     /// unix 版と同じく page 単位に丸めて持つ (順次 write で cell ごとに RMW を踏まない)。
     #[inline]
     pub fn mark_dirty(&self, offset: usize, len: usize) {

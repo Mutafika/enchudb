@@ -10126,3 +10126,126 @@ fn a_record_less_delete_torn_before_the_generations_is_relogged_v15() {
     }
     a_record_less_delete_torn_before_the_tombstones_is_relogged("r1_gen_v15", true, Phase::BeforeGenerations);
 }
+
+/// #1075: 書ける open が前の形 `PRV4` の `prev.seg` を `PRV5` に上げた (写して fsync → rename) 直後に電源が落ちても、 上げた file の
+/// 記録 (写した配列の件) が残る。 上げた file は write で書くので、 rename の前に書き出していないと像では中身の無い file になる。
+///
+/// 前の形の像は、 今の binary で作ってきれいに閉じた DB の `prev.seg` を前の形の並びに byte で組み直して作る
+/// (`issue1075_prev_seg_upgrade.rs` と同じ組み直し)。 記録を始めた時に DB の file を全部書き出し済みと控える (前の binary が
+/// 書き出して閉じた DB)。
+#[test]
+fn a_prev_seg_upgraded_on_open_survives_power_loss() {
+    if std::env::var(VERIFY_ENV).is_ok() {
+        return;
+    }
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let root = scratch("prev_upgrade");
+    let live = root.join("live");
+    let wal = 4 << 20;
+    let (slot, want) = {
+        let mut eng = Engine::create_with_capacity(live.to_str().unwrap(), 1024).unwrap();
+        eng.define_table("t", 2).unwrap();
+        eng.define_himo_in("t", "k", ValueType::Number, 0).unwrap();
+        let k = eng.himo_id("t.k").unwrap() as u16;
+        eng.set_table_pk("t", k).unwrap();
+        eng.enable_sync_tables().unwrap();
+        eng.flush().unwrap();
+        eng.persist_tables().unwrap();
+        let eng = Engine::concurrentize_with_oplog(eng, wal).unwrap();
+        eng.set_peer_id(1);
+        let add = |n: u32| {
+            let e = eng.entity_in("t").unwrap();
+            eng.tie_to(e, "t.k", n);
+            eng.oplog_commit();
+            e
+        };
+        let x = add(7);
+        add(1);
+        eng.oplog_sync().unwrap();
+        eng.delete(x);
+        eng.oplog_commit();
+        let y = add(8);
+        let slot = eng.eid_slot(y);
+        assert_eq!(slot, eng.eid_slot(x), "前提: 場所を使い回した");
+        eng.oplog_sync().unwrap();
+        eng.persist_sync_state().unwrap();
+        let want = eng.prev_resident_of_slot(slot);
+        assert!(want.is_some(), "前提: 前の住人を記録した");
+        (slot, want)
+    };
+    prev_seg_to_prv4(&live);
+    crashsim::start();
+    mark_tree_synced(&live);
+    let eng = Engine::open_concurrent_with_oplog(live.to_str().unwrap(), wal).unwrap();
+    assert_eq!(eng.prev_seg_form().map(|f| f.0), Some(false), "前提: 書ける open が `PRV5` に上げた");
+    let img = root.join("img");
+    let captured = crashsim::capture(&live, &img, Mode::Lost);
+    crashsim::stop();
+    drop(eng);
+    captured.unwrap();
+    let eng = Engine::open_concurrent_with_oplog(img.to_str().unwrap(), wal).unwrap();
+    let got = eng.prev_resident_of_slot(slot);
+    drop(eng);
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(got, want, "上げた直後の電源断の像で場所の記録が引けない (上げた file を書き出す前に置き換えた)");
+}
+
+/// `dir` の下の file を全部、 今の中身で書き出し済みと控える。
+fn mark_tree_synced(dir: &Path) {
+    for ent in std::fs::read_dir(dir).unwrap() {
+        let path = ent.unwrap().path();
+        if path.is_dir() {
+            mark_tree_synced(&path);
+        } else {
+            crashsim::file_synced(&path);
+        }
+    }
+}
+
+/// DB `db` の `PRV5` の `prev.seg` を前の形 `PRV4` (header 4 KiB + log 2 MiB の後ろに場所ごとの 32 B の並び) に組み直し、 manifest
+/// (`segments`) の `prev.seg` の長さを前の形の長さにする。
+fn prev_seg_to_prv4(db: &Path) {
+    const ARRAY_OFF: usize = 4096 + 2 * 1024 * 1024;
+    const PAGE: usize = 4096;
+    const PAGE_SLOTS: usize = 128;
+    const LEAF_WORDS: usize = 1024;
+    let u32_at = |b: &[u8], off: usize| u32::from_le_bytes(b[off..off + 4].try_into().unwrap());
+    let path = db.join("prev.seg");
+    let new = std::fs::read(&path).unwrap();
+    assert_eq!(&new[..4], b"PRV5", "前提: 今の形");
+    let slots = u32_at(&new, 24) as usize;
+    let data = ARRAY_OFF + (slots.div_ceil(PAGE_SLOTS * LEAF_WORDS) * 4).div_ceil(PAGE) * PAGE;
+    let page = |n: u32| (n != 0).then(|| data + (n as usize - 1) * PAGE).filter(|&o| o + PAGE <= new.len());
+    let mut entries: Vec<(usize, &[u8])> = Vec::new();
+    for t in 0..slots.div_ceil(PAGE_SLOTS * LEAF_WORDS) {
+        let Some(leaf) = page(u32_at(&new, ARRAY_OFF + 4 * t)) else { continue };
+        for i in 0..LEAF_WORDS {
+            let Some(p) = page(u32_at(&new, leaf + 4 * i)) else { continue };
+            for k in 0..PAGE_SLOTS {
+                let e = &new[p + 32 * k..p + 32 * k + 32];
+                if e.iter().any(|&b| b != 0) {
+                    entries.push(((t * LEAF_WORDS + i) * PAGE_SLOTS + k, e));
+                }
+            }
+        }
+    }
+    assert!(!entries.is_empty(), "前提: 配列の記録がある");
+    let end = entries.iter().map(|&(s, _)| ARRAY_OFF + 32 * (s + 1)).max().unwrap();
+    let mut old = vec![0u8; end];
+    old[..ARRAY_OFF].copy_from_slice(&new[..ARRAY_OFF]);
+    old[..4].copy_from_slice(b"PRV4");
+    old[24..32].fill(0);
+    for &(s, e) in &entries {
+        old[ARRAY_OFF + 32 * s..ARRAY_OFF + 32 * s + 32].copy_from_slice(e);
+    }
+    std::fs::write(&path, &old).unwrap();
+    let manifest = db.join("segments");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    let mut lines: Vec<String> =
+        text.lines().filter(|l| !l.starts_with("prev.seg ") && !l.starts_with("end ")).map(String::from).collect();
+    lines.push(format!("prev.seg {end}"));
+    lines[1..].sort();
+    let n = lines.len() - 1;
+    lines.push(format!("end {n}"));
+    std::fs::write(&manifest, lines.join("\n") + "\n").unwrap();
+}
