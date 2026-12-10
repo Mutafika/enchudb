@@ -7488,6 +7488,10 @@ impl<'a> Table<'a> {
 
     /// 列 `col` の履歴の今 (ms): この時点以下の `as_of` の答えは後から変わらない (書いている途中の書き込みは入らない)。 アプリが
     /// 「今」 を控えて後で問う時はこれを使う (壁時計は同じ ms に書いた分だけ遅れうる)。
+    ///
+    /// 書き手の process では、 時計 (宣言した列の時計と WAL の時計) を次の ms の始まりへ進める: その後に同じ ms に書いた変更は
+    /// 次の ms の時刻で刻まれる (壁時計より最大 1 ms 先)。 自分の書き込みを `SystemTime::now()` の ms で問うと見えないことがある:
+    /// 書いた後の時点は、 もう一度 `history_now_ms` で取る。
     pub fn history_now_ms(&self, col: &str) -> Result<u64, TemporalError> {
         let cd = hist_col(self.inner, col)?;
         let t = self.db.eng.history_settle_now(&cd.himo_name).map_err(|e| hist_err(col, e))?;
@@ -7514,7 +7518,10 @@ fn hist_err(col: &str, e: enchudb_engine::history::HistError) -> TemporalError {
         HistError::NotDeclared => TemporalError::NoHistory(col.to_string()),
         HistError::TooOld { starts_at } => TemporalError::BeforeHistoryStart { starts_at_ms: ms_of_hist_time(starts_at) },
         HistError::Unavailable => TemporalError::Schema(SchemaError::Io(
-            "history is not readable in this readonly process (the writer did not close cleanly)".into(),
+            "history is not readable in this process (a readonly process while the writer did not close cleanly, a declaration kept \
+             without its files or for a column that no longer allows history, or a relink that failed; drop_history removes a kept \
+             declaration)"
+                .into(),
         )),
     }
 }

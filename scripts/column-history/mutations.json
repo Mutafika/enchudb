@@ -778,5 +778,17 @@
   "file": "crates/enchudb-engine/src/engine_history.rs",
   "find": "        let horizon = history::pack(next) - 1;",
   "replace": "        let horizon = history::pack(Hlc { wall: ms, logical: 0, peer: 0 });"
+ },
+ {
+  "name": "D11 語を入れ直せない再生でも履歴を足す",
+  "file": "crates/enchudb-engine/src/engine.rs",
+  "find": "let word_lost = renamed_from.is_some() && value == u64::from(u32::MAX);",
+  "replace": "let word_lost = false;"
+ },
+ {
+  "name": "D8 外し終えた後に version を戻せないと Err を返す",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "        if let Err(e) = stamped {\n            eprintln!(\"warning: drop_history: dropped, but the file version could not be set back yet ({e}); it is set back the next time a writer opens the DB\");\n        }\n        Ok(true)",
+  "replace": "        stamped.map_err(|e| format!(\"drop_history: dropped, but the file version could not be set back: {e}\"))?;\n        Ok(true)"
  }
 ]

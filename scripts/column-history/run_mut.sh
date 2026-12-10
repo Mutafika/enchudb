@@ -4,6 +4,6 @@
 #   python3 scripts/mutate.py scripts/column-history/mutations.json -- scripts/column-history/run_mut.sh
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-cargo test --release -q -p enchudb-engine --features crashsim --lib -- history:: replay_renumbering
+cargo test --release -q -p enchudb-engine --features crashsim --lib -- history:: replay_renumbering replay_that_cannot_reinsert
 cargo test --release -q -p enchudb-engine --features crashsim --test column_history --test column_history_compat
 cargo test --release -q -p enchudb-schema --test column_history_temporal

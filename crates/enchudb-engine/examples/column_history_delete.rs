@@ -250,7 +250,7 @@ fn main() {
         decks_before.iter().zip(&decks_after).map(|(a, b)| a == b).collect::<Vec<_>>(),
         decks_after.iter().map(|d| d.len()).collect::<Vec<_>>()
     );
-    println!("after: horizon at {:.0}% of the cut point's distance (dropped whole sections)", 100.0 * (rep.horizon - marks[0]) as f64 / (h_mark - marks[0]).max(1) as f64);
+    println!("after: horizon at {:.0}% of the cut point's distance (dropped whole sections)", 100.0 * (rep.starts_at - marks[0]) as f64 / (h_mark - marks[0]).max(1) as f64);
     let r1 = read_ns(&eng, &rows, t_late, 200_000);
     println!("after: value_at (t = round {}) {r1:.0} ns (before {r0:.0} ns)", changes * 3 / 4);
     std::thread::sleep(Duration::from_secs(5));

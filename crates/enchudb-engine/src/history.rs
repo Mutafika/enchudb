@@ -1522,6 +1522,7 @@ impl HistCol {
         }
     }
 
+    #[doc(hidden)]
     pub fn horizon(&self) -> u64 {
         self.horizon.load(Ordering::Acquire)
     }
@@ -1625,6 +1626,7 @@ impl HistCol {
     }
 
     /// 宣言の始まり (header に置いた値。 古い区間を捨てても変わらない: 宣言 (`{db}/tables` の HIS1) と同じ)。
+    #[doc(hidden)]
     pub fn declared_horizon(&self) -> u64 {
         let h = unsafe { std::slice::from_raw_parts(self.meta.base(), 32) };
         let stored = u64::from_le_bytes(h[24..32].try_into().unwrap());
@@ -2096,6 +2098,7 @@ impl HistCol {
     }
 
     /// 測り用: 値ごとの (値, 差分の数, 差分の容量, 控えの数, 控えの eid の数の合計)。
+    #[doc(hidden)]
     pub fn e_deck_detail(&self) -> Vec<ValueIndexDetail> {
         let decks = self.edecks.read().unwrap_or_else(|p| p.into_inner());
         let mut v: Vec<_> = decks
@@ -2858,6 +2861,7 @@ impl HistCol {
     }
 
     /// 並びの数 (読んだ物 + log にあってまだ読んでいない物)。
+    #[doc(hidden)]
     pub fn deck_count(&self) -> usize {
         self.edecks.read().unwrap_or_else(|p| p.into_inner()).len() + self.deck_lazy.lock().unwrap_or_else(|p| p.into_inner()).len()
     }
@@ -3439,6 +3443,7 @@ impl HistCol {
     }
 
     /// 作った差分の並び・控えを捨てる (次に見た時に作り直す)。
+    #[doc(hidden)]
     pub fn forget_all_decks(&self) {
         let _one = self.apply_lock.lock().unwrap_or_else(|p| p.into_inner());
         self.forget_decks();
@@ -3791,7 +3796,7 @@ impl HistCol {
         // heads の差分が捨てた区間の entry を指さないように土台を置き直す
         self.rebase_heads()?;
         Ok(Some(DropReport {
-            horizon: h,
+            starts_at: h,
             sections: k - b0,
             entries: dropped_entries,
             bases,
@@ -3824,8 +3829,8 @@ impl HistCol {
 /// [`HistCol::drop_before`] の報告。
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct DropReport {
-    /// 新しい始まり (捨てた entry の時刻の最大)
-    pub horizon: u64,
+    /// 新しい履歴の始まり (捨てた entry の時刻の最大)
+    pub starts_at: u64,
     /// 捨てた区間の数と entry の数
     pub sections: u64,
     pub entries: u64,
@@ -3873,6 +3878,9 @@ pub struct Histories {
     /// 試験用 (crashsim): 宣言 (`tables`) の書き込みを失敗させる
     #[cfg(feature = "crashsim")]
     pub test_fail_decls: AtomicBool,
+    /// 試験用 (crashsim): file の version を戻す書き込みを失敗させる
+    #[cfg(feature = "crashsim")]
+    pub test_fail_unstamp: AtomicBool,
     /// 試験用: 外しが 「残りなし」 を見た後・印を倒す前に呼ぶ
     #[cfg(test)]
     test_remove_mid: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -3934,6 +3942,8 @@ impl Default for Histories {
             dropping: AtomicU32::new(u32::MAX),
             #[cfg(feature = "crashsim")]
             test_fail_decls: AtomicBool::new(false),
+            #[cfg(feature = "crashsim")]
+            test_fail_unstamp: AtomicBool::new(false),
             #[cfg(test)]
             test_remove_mid: Mutex::new(None),
         }
@@ -4579,7 +4589,7 @@ mod tests {
             }));
         }
         let r = c.drop_before(120, || {}).unwrap().expect("dropped");
-        assert!(r.horizon > 105);
+        assert!(r.starts_at > 105);
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 1);
         assert!(seen[0].is_err(), "間の読みが答えた: {:?}", seen[0]);
@@ -4786,7 +4796,7 @@ mod tests {
         // 時刻 135 は前の 36 と足した 99 の 2 つ (書いた順に後の 99 が勝つ)
         assert!(h.windows(2).all(|w| w[0].seq + 1 == w[1].seq && w[0].time <= w[1].time), "{h:?}");
         assert_eq!(h.len(), 41 - 15, "{h:?}");
-        assert!(h[0].base && h[0].time <= r.horizon);
+        assert!(h[0].base && h[0].time <= r.starts_at);
         let _ = std::fs::remove_dir_all(&d);
     }
 

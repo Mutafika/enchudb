@@ -38726,6 +38726,9 @@ impl Engine {
                         Some(&v) if self.uses_vocab(hid) => (u64::from(v), Some(*value)),
                         _ => (*value, None),
                     };
+                    // 語を入れ直せなかった (辞書が満杯: 番号は u32::MAX): 履歴は前の番号の entry を外さず、 偽の値の entry を足さない
+                    // (レビュー 2 回目 D11)
+                    let word_lost = renamed_from.is_some() && value == u64::from(u32::MAX);
                     // request17 step 4: replay も版数付きで書く。 不採用 (= cell に
                     // より新しい版数が載っている、 または同じ版数で値も同じ) なら
                     // 値を戻さない — 戻すと新しい write を古い record で潰す。
@@ -38733,7 +38736,9 @@ impl Engine {
                     // (版数の列だけ先にディスクに届く像がある、 `accepts_write`)
                     self.set_cell_local(local, *himo_id, value, hlc);
                     // 履歴: cell が LWW で弾いても (cell の版数だけ先に届いた像) 書き込みは在った。 同じ時刻は重複で落ちる
-                    self.hist_replayed_renamed(local, enchudb_oplog::eid_local(*eid), hid, Some(value), renamed_from, hlc, false);
+                    if !word_lost {
+                        self.hist_replayed_renamed(local, enchudb_oplog::eid_local(*eid), hid, Some(value), renamed_from, hlc, false);
+                    }
                 }
                 // eid 空間の整合 (live bitmap / next_local) は適用可否に依らず進める。
                 self.ensure_live_slot(local);
@@ -41632,7 +41637,9 @@ impl Engine {
     /// #709: **「きれいに閉じた」 ことにはならない。** oplog 付きの engine では紐名の辞書の印 (= 「きれいに閉じた」 の印)
     /// を立てない。 この後 Drop を通らずに終わった process の次の open は、 紐名の索引を作り直し (紐の数だけ、 安い)、
     /// 落ちた後と同じく本体にあって oplog に無い write の照合 (#451) をする。 oplog の無い engine (standalone) は今まで
-    /// どおり両方の印を立てる。
+    /// どおり両方の印を立てる。 ただし列の履歴を宣言した oplog の無い engine は紐名の印を立てない (宣言の後の書き込みは印を倒さない
+    /// ので、 その後に落ちると履歴と cell の突き合わせが走らない): `flush_clean` で終えて Drop を通らない process の次の open は、
+    /// 紐名の索引の作り直しと履歴の突き合わせ (表の行 × 宣言した列) を払う。 きれいに閉じるには engine を落とす (Drop)。
     #[cfg(not(target_arch = "wasm32"))]
     pub fn flush_clean(&self) -> io::Result<()> {
         if self.is_readonly.load(std::sync::atomic::Ordering::Acquire) {
@@ -45711,6 +45718,34 @@ mod tests {
         let now = u64::from(vids.vids[&1000]);
         let h: Vec<Option<u64>> = eng.history(e, "t.g").unwrap().iter().map(|c| c.value).collect();
         assert_eq!(h, vec![Some(now)], "前の番号の entry が残った");
+        drop(eng);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 再生で語を入れ直せない (辞書が満杯: 番号は u32::MAX) 時、 履歴は前の番号の entry を外さず、 値 0xFFFFFFFF の偽の版を足さない
+    /// (レビュー 2 回目 D11)。 **前提を作る所だけ手で**: 辞書を満杯にする代わりに、 再生の写像に入れ直せなかった番号を置く。
+    #[test]
+    fn replay_that_cannot_reinsert_a_word_adds_no_false_version() {
+        use enchudb_oplog::oplog::DecodedOp;
+        let dir = tmp("d11_replay_vocab_full");
+        let mut eng = Engine::create_growable(&dir).unwrap();
+        eng.define_table("t", 64).unwrap();
+        eng.define_himo_in("t", "g", ValueType::Tag, 0).unwrap();
+        eng.persist_tables().unwrap();
+        let hid = eng.himo_id("t.g").unwrap();
+        assert_eq!(eng.declare_history("t.g"), Ok(true));
+        let e = eng.entity_in("t").unwrap();
+        let slot = eng.slot_unchecked(e);
+        let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        let hlc = enchudb_oplog::Hlc { wall: ms + 10, logical: 0, peer: 0 };
+        eng.hist_replayed(slot, enchudb_oplog::eid_local(e), hid, Some(1000), hlc, false);
+        let mut vids = ReplayVocab::default();
+        vids.vids.insert(1000, u32::MAX);
+        eng.apply_oplog_op(&DecodedOp::Tie { eid: e, himo_id: hid as u16, value: 1000 }, hlc, 0, &mut vids);
+        eng.settle_history_at_open();
+        let h: Vec<Option<u64>> = eng.history(e, "t.g").unwrap().iter().map(|c| c.value).collect();
+        assert!(!h.contains(&Some(u64::from(u32::MAX))), "偽の版を足した: {h:?}");
+        assert_eq!(h.first(), Some(&Some(1000)), "前の番号の entry を外した: {h:?}");
         drop(eng);
         let _ = std::fs::remove_dir_all(&dir);
     }

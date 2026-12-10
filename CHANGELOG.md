@@ -18,23 +18,33 @@ FROM ... TO / ALL`) と MariaDB の `DELETE HISTORY ... BEFORE SYSTEM_TIME`。 �
   `for_system_time_between(t1, t2)` / `for_system_time_from_to(t1, t2)` の `.versions(eid, col)`: 値・`sys_start_ms`・`sys_end_ms`・
   消えたか)。 版は列ごと (SQL:2011 は行ごと。 行の時点 t の版 = 各列の時点 t の版)。 版に 「誰が」 は持たない (要るならアプリの列に
   履歴を付ける)
-- 確定の線: `Engine::history_clock(col)` / schema の `history_now_ms(col)`。 この時刻以下の時点の答えは後から変わらない
-  (書きかけの書き込みがある間、 壁時計より数 ms 遅れうる)。 `history_now_ms` は ms の単位で、 同じ ms の後の書き込みも入らない
-  (列の時計と WAL の時計を次の ms へ進めてから取る)
-- `for_system_time_between` / `from_to` の端が逆なら空 (SQL:2011 の ASYMMETRIC)。 表せない先の ms (2^44 以上) は今の値
+- 確定の線: `Engine::history_clock(col)` / schema の `history_now_ms(col)` (engine は `Engine::history_settle_now(col)`)。 この時刻
+  以下の時点の答えは後から変わらない (書きかけの書き込みがある間、 壁時計より数 ms 遅れうる)。 `history_now_ms` は ms の単位で、
+  同じ ms の後の書き込みも入らない (宣言した列の時計と WAL の時計を次の ms へ進めてから取る)。 その副作用で、 直後に同じ ms に
+  書いた変更は次の ms の時刻で刻まれる (壁時計より最大 1 ms 先): 自分の書き込みを `SystemTime::now()` の ms で問うと見えないことが
+  ある (書いた後に `history_now_ms` を取り直す)。 履歴の始まりは宣言した ms の終わり (宣言の直後に書き込みの無い列の今も始まり以後)
+- `for_system_time_between` / `from_to` の端が逆なら空 (SQL:2011 の ASYMMETRIC)。 表せない先の ms (2^44 − 1 以上) は今の値
 - 古い履歴を捨てる: `Engine::delete_history_before(col, t)` / schema の `Table::delete_history_before(t_ms)`。 残す長さは DB が持た
   ない (いつ・どれだけはアプリ)。 entry 約 100 万件の区間ごとに頭から捨てるので、 t より少し古い版が残りうる (`history_starts_at`
   が今の始まり)。 書き手は止めない
 - 写し: `copy_to` / `snapshot_export` は `hist/` を写し、 写し先の `tables` に宣言 (`HIS1`) を書く。 写し先は写した時点の
   本体と履歴が揃う (書き手と並べて取っても、 写し先の各行の履歴の最新 = 写し先の cell)
 - 電源断・落ちた後に開く時は、 履歴の糸 (同じ行の鎖・行ごとの最新・値の行集合) を 「ここまで作った」 印から戻し、 WAL の再生の後に
-  cell と突き合わせる。 cell と違う行は cell の値を 「遅くとも」 の印 (`uncertain`) 付きで足す
+  cell と突き合わせる。 cell と違う行は cell の値を 「遅くとも」 の印 (`uncertain`) 付きで足す (時刻は cell の版数、 無ければ
+  列の時計の次と開いた時の壁時計の遅い方)
+- readonly の process は、 生きた書き手と並んでも履歴を揃った形で読む (書き手が行の鎖を繋ぎ直す間は待つ。 書き換えの数を
+  entry の file の header に置く)
+- WAL の無い DB で宣言した後は、 `flush` / `flush_clean` が 「きれい」 の印を立てない (印を立てるのは engine を落とす時): `flush_clean`
+  で終えて engine を落とさない process の次の open は、 紐名の索引の作り直しと履歴の突き合わせ (表の行 × 宣言した列) を払う
 - 断る (宣言が理由付きの `Err`): sync する DB (`enable_sync`、 ホストも)、 Leaf の列、 語を回収する DB (`vocab_reclaim`) の Tag の
   列 (同じ session で `enable_vocab_reclaim` を呼んだ後も)、 packed / memory の DB、 replica (宣言のある DB は replica で開けず、
   `set_replica_mode(true)` は panic)、 wasm (wasm は build はできて、 宣言が断る)。 readonly で開いた process は、 書き手がきれいに
   閉じていない間は履歴の読みが `Unavailable` (今の値の読みは今まで通り)
-- 宣言 / 外しは `tables` を書けなければ何も変えずに `Err`。 書き手で開く時に宣言した列の file を開けなければ (EMFILE / EIO 等)
-  開くのを断る (宣言は捨てない)。 開く時に条件に合わない宣言は持ち越し、 読みは `Unavailable` (`drop_history` で外せる)
+- 宣言 / 外しは `tables` を書けなければ何も変えずに `Err`。 外しが宣言・列・file を外した後に version を戻せなかった時は `Ok` (警告を
+  出し、 次に書き手で開いた時に戻す)
+- 開く時に使えない宣言は持ち越す (読みは `Unavailable`、 `drop_history` で外して宣言し直せる): 列の file が無い / 壊れた (backup が
+  `hist/` を落とした・magic / 版 / 土台の file が壊れた)、 条件に合わない列 (型・語の回収・sync・表)。 書き手で開くのを断るのは、 file が
+  在って開けない時 (EMFILE / ENOMEM / EIO 等) だけ (宣言は捨てない。 原因を直して開き直す)
 
 ### 互換
 
@@ -45,7 +55,8 @@ FROM ... TO / ALL`) と MariaDB の `DELETE HISTORY ... BEFORE SYSTEM_TIME`。 �
   (version も 108 の欄も、 `tables` の形も)
 - 旧 binary に戻す手順: 宣言を全部 `drop_history` してから閉じる。 `hist/` の file は消え、 `tables` から宣言が落ち、 version が
   宣言の前に戻る。 0.38.2 の binary で、 v16 の DB を断り、 外して閉じた後の DB を開いて書けることを確かめた
-- v16 を刻んだ後・宣言を `tables` に書く前に落ちた DB (宣言の無い v16) は、 書き手で開く時に控えへ戻す
+- v16 を刻んだ後・宣言を `tables` に書く前に落ちた DB や、 外した後に version を戻せなかった DB (宣言の無い v16) は、 この版の
+  書き手で 1 度開けば控えへ戻る
 
 ### 値段
 

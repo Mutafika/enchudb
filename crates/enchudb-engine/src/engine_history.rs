@@ -182,15 +182,27 @@ impl Engine {
 
     /// 宣言 (`tables` の `HIS1`) を今書く。 書けなければ Err (宣言・外しは何も変えずに断る。 レビュー B8)。
     pub(super) fn persist_hist_decls(&self) -> io::Result<()> {
+        let g = self.hist_decls_guard();
+        self.persist_hist_decls_under(&g)
+    }
+
+    /// `tables` の書き出しの lock (宣言の表を変えてから書き終えるまで握る: 並んだ `persist_tables` が、 書けずに戻す途中の表を
+    /// 書かない。 レビュー 2 回目 D8)。
+    pub(super) fn hist_decls_guard(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        (!self.path.is_empty()).then(|| self.sidecar_persist_lock.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    /// [`Self::persist_hist_decls`] の、 lock を握った呼び手の形。
+    pub(super) fn persist_hist_decls_under(&self, g: &Option<std::sync::MutexGuard<'_, ()>>) -> io::Result<()> {
         #[cfg(not(target_arch = "wasm32"))]
-        if !self.path.is_empty() {
-            let _guard = self.sidecar_persist_lock.lock().unwrap_or_else(|p| p.into_inner());
+        if g.is_some() {
             #[cfg(feature = "crashsim")]
             if self.hist.test_fail_decls.load(std::sync::atomic::Ordering::Relaxed) {
                 return Err(io::Error::other("test: tables not written"));
             }
             return self.persist_tables_file();
         }
+        let _ = g;
         Ok(())
     }
 
@@ -209,6 +221,7 @@ impl Engine {
         }
         let horizon = history::pack(next) - 1;
         let col = HistCol::create_with(dir, id as u16, horizon, self.max_entities(), shift).map_err(|e| format!("declare_history: {e}"))?;
+        let g;
         {
             // 列の書き手を止める (レビュー 1 回目の 5: 前は書き手と並んで走り、 走査の後・登録の前の書き込みを落とした)。 止めている間に
             // 宣言の時の値を入れて登録する。 止める前に 「履歴なし」 を見て止まった書き手は、 cell を書いた後に見直して足す (`live_set`)
@@ -237,10 +250,11 @@ impl Engine {
             // 宣言 (`HIS1`) を書く前に version を上げる (旧 binary に開かせない)。 上げた後・宣言を書く前に落ちても、 次に書き手で
             // 開いた時に宣言が無ければ戻す (`settle_history_version`)
             self.stamp_history_version(true).map_err(|e| undo(format!("declare_history: {e}")))?;
+            g = self.hist_decls_guard();
             self.hist.insert(col);
         }
         // 宣言を書けなければ宣言しない (前は書けなくても Ok を返し、 次に開くと宣言が消えていた: レビュー B8)
-        if let Err(e) = self.persist_hist_decls() {
+        if let Err(e) = self.persist_hist_decls_under(&g) {
             self.hist.remove(id);
             HistCol::remove_files(dir, id as u16);
             if !self.hist.any_declared() {
@@ -263,19 +277,22 @@ impl Engine {
         if self.hist.get(id).is_none() && !held {
             return Ok(false);
         }
-        // 宣言を書けてから列を外す (レビュー B8)
-        self.hist.dropping.store(id as u32, std::sync::atomic::Ordering::Release);
-        let r = self.persist_hist_decls();
-        if let Err(e) = r {
+        // 宣言を書けてから列を外す (レビュー B8)。 外しの印から列を外すまで `tables` の書き出しの lock を握る (並んだ書き出しが、 書けずに
+        // 戻す途中の表を書かない: レビュー 2 回目 D8)
+        {
+            let g = self.hist_decls_guard();
+            self.hist.dropping.store(id as u32, std::sync::atomic::Ordering::Release);
+            if let Err(e) = self.persist_hist_decls_under(&g) {
+                self.hist.dropping.store(u32::MAX, std::sync::atomic::Ordering::Release);
+                return Err(format!("drop_history: cannot write the declarations to the tables file (nothing changed): {e}"));
+            }
+            if held {
+                self.hist.unhold(id);
+            } else {
+                self.hist.remove(id);
+            }
             self.hist.dropping.store(u32::MAX, std::sync::atomic::Ordering::Release);
-            return Err(format!("drop_history: cannot write the declarations to the tables file (nothing changed): {e}"));
         }
-        if held {
-            self.hist.unhold(id);
-        } else {
-            self.hist.remove(id);
-        }
-        self.hist.dropping.store(u32::MAX, std::sync::atomic::Ordering::Release);
         // 試験用: 宣言を書いた後・file を消す前に落ちる (file が消せない Windows の map と同じく、 file だけが残る像)
         #[cfg(feature = "crashsim")]
         if std::env::var_os("ENCHU_TEST_ABORT_AFTER_DROP_DECL").is_some() {
@@ -288,7 +305,11 @@ impl Engine {
         if let Backing::Segments(set) = &self.backing {
             HistCol::remove_files(set.dir(), id as u16);
         }
-        stamped.map_err(|e| format!("drop_history: dropped, but the file version could not be set back: {e}"))?;
+        // 外し終えた (宣言・列・file)。 version を戻せなかったのは Err にしない (呼び直すと Ok(false) になり、 「書けなければ何も変えずに
+        // Err」 と食い違った: レビュー 2 回目 D8)。 次に書き手で開いた時に戻す
+        if let Err(e) = stamped {
+            eprintln!("warning: drop_history: dropped, but the file version could not be set back yet ({e}); it is set back the next time a writer opens the DB");
+        }
         Ok(true)
     }
 
@@ -305,6 +326,10 @@ impl Engine {
             let cur = u32::from_le_bytes(buf[H_VERSION..H_VERSION + 4].try_into().unwrap());
             if on == (cur == FILE_VERSION_HISTORY) {
                 return Ok(());
+            }
+            #[cfg(feature = "crashsim")]
+            if !on && self.hist.test_fail_unstamp.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(io::Error::other("test: version not set back"));
             }
             if on {
                 buf[H_HISTORY_BELOW..H_HISTORY_BELOW + 4].copy_from_slice(&cur.to_le_bytes());
@@ -405,7 +430,7 @@ impl Engine {
             match HistCol::open(set.dir(), h, self.max_entities(), readonly) {
                 Ok(c) => {
                     if c.declared_horizon() != horizon {
-                        eprintln!("warning: history of himo {h}: the horizon in the file differs from the declaration");
+                        eprintln!("warning: history of himo {h}: the start in the file differs from the declaration");
                     }
                     let c = self.hist.insert(c);
                     // heads は きれいに閉じた時の土台 + 書き出しごとの差分の log で 「最後に書き出した印」 まで戻る。 書き手で開いた時は、
@@ -671,6 +696,13 @@ impl Engine {
     #[doc(hidden)]
     pub fn history_probe_dependent_reads(&self, himo: &str, n: u32) -> Result<f64, HistError> {
         Ok(self.hist_col(himo)?.probe_dependent_reads(n))
+    }
+
+    /// 試験用 (crashsim の build だけ): file の version を戻す書き込みを失敗させる (`on`) / 戻す。
+    #[cfg(feature = "crashsim")]
+    #[doc(hidden)]
+    pub fn history_test_fail_unstamp(&self, on: bool) {
+        self.hist.test_fail_unstamp.store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// 試験用 (crashsim の build だけ): 宣言 (`tables` の `HIS1`) の書き込みを失敗させる (`on`) / 戻す。

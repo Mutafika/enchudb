@@ -280,9 +280,9 @@ fn run_with(seed: u64, n: usize, versions: bool, trim: bool) {
                     m.times[rng.below(m.times.len() as u64) as usize]
                 };
                 if let Some(r) = eng.delete_history_before(V, t).unwrap() {
-                    assert!(r.horizon <= t && r.horizon >= m.horizon, "新しい始まり {} (t {t}, 前 {})", r.horizon, m.horizon);
+                    assert!(r.starts_at <= t && r.starts_at >= m.horizon, "新しい始まり {} (t {t}, 前 {})", r.starts_at, m.horizon);
                     assert!(r.sections > 0 && r.entries > 0);
-                    m.horizon = r.horizon;
+                    m.horizon = r.starts_at;
                     m.trimmed = true;
                     trims += 1;
                 }
@@ -1505,12 +1505,12 @@ fn drop_while_writers_and_readers_run() {
         std::thread::sleep(std::time::Duration::from_millis(5));
         let w1 = writes.load(std::sync::atomic::Ordering::Relaxed);
         assert!(w1 > w0, "捨てる間に書けなかった");
-        assert!(rep.horizon <= mid && rep.sections > 10, "{rep:?}");
+        assert!(rep.starts_at <= mid && rep.sections > 10, "{rep:?}");
         std::thread::sleep(std::time::Duration::from_millis(20));
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         hs.into_iter().for_each(|h| h.join().unwrap());
         assert!(rep.bytes_freed > 0, "{rep:?}");
-        let hz = rep.horizon;
+        let hz = rep.starts_at;
         for (i, &e) in rows.iter().enumerate() {
             let h = eng.history(e, V).unwrap();
             assert_eq!(h.last().and_then(|c| c.value), eng.get(e, V), "row {e:#x}: 最新と cell ({h:?})");
@@ -1567,7 +1567,7 @@ fn drop_then_crash_replays_only_after_the_horizon() {
         for &e in &rows[..4] {
             eng.tie_to(e, V, 4u32);
         }
-        std::fs::write(Path::new(&dir).join("want.txt"), format!("{} {mid} {}", r.horizon, want.join(","))).unwrap();
+        std::fs::write(Path::new(&dir).join("want.txt"), format!("{} {mid} {}", r.starts_at, want.join(","))).unwrap();
         die();
     }
     let s = Scratch::new("dropcrash");
@@ -1777,12 +1777,12 @@ fn drop_to_the_future_stops_at_the_settled_line() {
     }
     let now = eng.history_clock(V).unwrap();
     let r = eng.delete_history_before(V, u64::MAX >> 2).unwrap().expect("捨てた");
-    assert!(r.horizon <= now, "始まりが確定の線を越えた");
+    assert!(r.starts_at <= now, "始まりが確定の線を越えた");
     assert_eq!(eng.value_at(e, V, now).unwrap().value, Some(39 % 3));
     eng.tie_to(e, V, 7u32);
     let h = eng.history(e, V).unwrap();
     assert_eq!(h.last().map(|c| (c.value, c.observed)), Some((Some(7), false)), "{h:?}");
-    assert!(h.last().unwrap().time > r.horizon);
+    assert!(h.last().unwrap().time > r.starts_at);
     assert_eq!(eng.value_at(e, V, eng.history_clock(V).unwrap()).unwrap().value, Some(7));
 }
 
@@ -1844,7 +1844,7 @@ fn drop_survives_reopen() {
     assert!(tables.windows(4).any(|w| w == b"HIS1") && !tables.windows(4).any(|w| w == b"HIK1"));
     let eng = reopen(&db);
     assert_eq!(eng.history_sections(V).unwrap().1, b0);
-    assert_eq!(eng.history_starts_at(V).unwrap(), r.horizon);
+    assert_eq!(eng.history_starts_at(V).unwrap(), r.starts_at);
     let h1: Hist =
         rows.iter().map(|&e| eng.history(e, V).unwrap().iter().map(|c| (c.time, c.value, c.seq, c.base)).collect()).collect();
     assert_eq!(h0, h1);
@@ -1906,7 +1906,7 @@ fn drop_stops_at_the_settled_line_while_a_write_is_in_flight() {
     }
     assert_eq!(eng.history_clock(V).unwrap(), settled, "前提: 確定の線が止まっている");
     let r = eng.delete_history_before(V, u64::MAX >> 2).unwrap().expect("捨てた");
-    assert!(r.horizon <= settled, "確定の線 {settled} より後の entry の区間を捨てた (始まり {})", r.horizon);
+    assert!(r.starts_at <= settled, "確定の線 {settled} より後の entry の区間を捨てた (始まり {})", r.starts_at);
     eng.history_test_hold_write(V, false).unwrap();
     let now = eng.history_clock(V).unwrap();
     let h = eng.history(e, V).unwrap();
@@ -1940,7 +1940,7 @@ fn drop_then_crash_keeps_rewrites_and_removals() {
         eng.tie_to(a, V, 1u32); // 土台と同じ値の書き直し
         eng.tie_to(a, V, 3u32);
         eng.untie(b, V);
-        std::fs::write(Path::new(&dir).join("rows.txt"), format!("{a} {b} {}", r.horizon)).unwrap();
+        std::fs::write(Path::new(&dir).join("rows.txt"), format!("{a} {b} {}", r.starts_at)).unwrap();
         die();
     }
     let s = Scratch::new("droprewrite");
@@ -2400,4 +2400,27 @@ fn declarations_that_cannot_be_written() {
     let eng = reopen(&p);
     assert_eq!(eng.history_declarations(), vec![V.to_string()]);
     assert_eq!(eng.history(e, V).unwrap().last().unwrap().value, Some(3));
+}
+
+/// 外しが宣言・列・file を外した後に version を戻せなくても Ok (前は Err を返し、 呼び直すと Ok(false): 「書けなければ何も変えずに
+/// Err」 と食い違った。 version は次に書き手で開いた時に戻す: レビュー 2 回目 D8)。
+#[test]
+#[cfg(feature = "crashsim")]
+fn a_drop_whose_version_cannot_be_set_back() {
+    let s = Scratch::new("d8_unstamp");
+    let p = s.db();
+    let eng = create(&p, false);
+    let e = eng.entity_in("t").unwrap();
+    eng.tie_to(e, V, 1u32);
+    let v = eng.himo_id(V).unwrap();
+    eng.history_test_fail_unstamp(true);
+    assert_eq!(eng.drop_history(V), Ok(true), "外し終えたのに Err");
+    assert!(eng.history_declarations().is_empty());
+    assert!(!hist_files(&p).iter().any(|n| n.starts_with(&format!("{v:04}."))), "外した列の file が残った");
+    assert_eq!(eng.drop_history(V), Ok(false));
+    eng.history_test_fail_unstamp(false);
+    drop(eng);
+    let eng = reopen(&p);
+    assert!(eng.history_declarations().is_empty());
+    assert_eq!(eng.declare_history(V), Ok(true));
 }
