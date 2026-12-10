@@ -697,6 +697,9 @@ pub struct HistCol {
     /// 試験用: 最初の並びの走査の後・lock の前に呼ぶ
     #[cfg(test)]
     test_observe_mid: TestHook,
+    /// 試験用: 値の索引を作る走査で、 最初の entry を見た後に 1 回呼ぶ
+    #[cfg(test)]
+    test_scan_mid: TestHookOnce,
     /// 試験用: 古い区間を捨てる途中 (始まりを上げる所と境を入れ替える所の間) で呼ぶ
     #[cfg(test)]
     test_drop_mid: TestHook,
@@ -1387,6 +1390,8 @@ impl HistCol {
             test_link_mid: AtomicBool::new(false),
             #[cfg(test)]
             test_observe_mid: Mutex::new(None),
+            #[cfg(test)]
+            test_scan_mid: Mutex::new(None),
             #[cfg(test)]
             test_drop_mid: Mutex::new(None),
             #[cfg(test)]
@@ -2302,6 +2307,7 @@ impl HistCol {
             return Err(TooOld { starts_at: self.horizon() });
         }
         self.drain();
+        let mut tries = 0u32;
         let out = loop {
             {
                 let decks = self.edecks.read().unwrap_or_else(|p| p.into_inner());
@@ -2316,8 +2322,10 @@ impl HistCol {
                     continue;
                 }
             }
-            // 最初に見た値: 作る (書き手も係も止めない)。 作った後に形の切り替えで捨てられたら作り直す
-            self.observe_e(&[v]);
+            // 最初に見た値: 作る (書き手も係も止めない)。 作った後に形の切り替えで捨てられたら作り直す。 2 回続けて捨てられたら
+            // 繋ぐ lock の下で作る (lock の外で作り終わらないことがある: レビュー 2 回目 C3)
+            tries += 1;
+            self.observe_e_with(&[v], tries > 2);
         };
         // 読む間に古い区間を捨てて始まりが t を越えた (並びを畳んだ): 答えない
         self.check_horizon(t)?;
@@ -2355,6 +2363,12 @@ impl HistCol {
     /// 外でなめ、 係を止めて (apply_lock) [n0, 繋いだ所) をなめてから入れる (入れた後に繋いだ entry は係が足す)。 なめる間に並びを
     /// 捨てた (糸を書き換えた / 形を変えた) なら入れない (呼び手が作り直す)。
     pub fn observe_e(&self, vs: &[u64]) -> usize {
+        self.observe_e_with(vs, false)
+    }
+
+    /// 値 `vs` の索引を作る。 `locked` なら繋ぐ lock の下で全部を作る (lock の外で作ると、 その間に並びを捨てられ続けて作り終わら
+    /// ないことがある: レビュー 2 回目 C3)。
+    fn observe_e_with(&self, vs: &[u64], locked: bool) -> usize {
         {
             let lazy: Vec<u64> = {
                 let l = self.deck_lazy.lock().unwrap_or_else(|p| p.into_inner());
@@ -2377,13 +2391,12 @@ impl HistCol {
         if want.is_empty() {
             return 0;
         }
-        // 並びを捨てた数を見てから 「見た」 を立てる (捨てる側は 「見た」 を倒してから数を上げる: 数が同じなら 「見た」 は立ったまま)
+        let held = locked.then(|| self.apply_lock.lock().unwrap_or_else(|p| p.into_inner()));
+        // 並びを捨てた数を見てから 「見た」 を立てる (捨てる側は 「見た」 を倒してから数を上げる: 数が同じなら 「見た」 は立ったまま)。
+        // 古い区間を捨てる側も境を入れ替える時に数を上げる (走査の途中で境が動くと、 境より前の 「出た」 を飛ばす: レビュー 2 回目 C2)
         let g0 = self.deck_gen.load(Ordering::SeqCst);
         self.e_observed.store(true, Ordering::SeqCst);
-        let n0 = self.linked_upto.load(Ordering::Acquire);
-        let mut raw = vec![Vec::new(); want.len()];
-        self.scan_decks(&want, 0, n0, &mut raw);
-        // 捨てた区間の後は、 土台がその値の identity を最初の束に
+        // 捨てた区間の後は、 土台がその値の identity を最初の束に (土台は走査より先に 1 回だけ掴む: 数が変わらなければ同じ土台)
         let mut init: Vec<Vec<u32>> = vec![Vec::new(); want.len()];
         if let Some(t) = self.trim_state() {
             for b in &t.base {
@@ -2392,6 +2405,9 @@ impl HistCol {
                 }
             }
         }
+        let n0 = self.linked_upto.load(Ordering::Acquire);
+        let mut raw = vec![Vec::new(); want.len()];
+        self.scan_decks(&want, 0, n0, &mut raw);
         // 並べて控えを作るのも lock の外 (値 10 種 × 束 10 万だと秒の桁: 係を止めない)
         let kmin = self.e_kmin.load(Ordering::Relaxed);
         let mut built: Vec<EDeck> = raw
@@ -2403,15 +2419,15 @@ impl HistCol {
             })
             .collect();
         #[cfg(test)]
-        if self.test_link_mid.load(Ordering::Relaxed) {
+        if !locked && self.test_link_mid.load(Ordering::Relaxed) {
             self.catch_up();
         }
         #[cfg(test)]
-        if let Some(f) = self.test_observe_mid.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+        if !locked && let Some(f) = self.test_observe_mid.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
             f(self);
         }
         // 係を止めて [n0, 繋いだ所) を足してから入れる (入れた後に繋いだ entry は係が足す)
-        let _one = self.apply_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _one = held.unwrap_or_else(|| self.apply_lock.lock().unwrap_or_else(|p| p.into_inner()));
         if self.deck_gen.load(Ordering::SeqCst) != g0 {
             return 0; // なめる間に並びを捨てた: 作った物は古い糸から作った / 「見た」 が倒れている
         }
@@ -2532,9 +2548,21 @@ impl HistCol {
     fn scan_decks(&self, vs: &[u64], lo: u64, hi: u64, out: &mut [Vec<Diff>]) {
         let pick = |x: u64| if vs.len() == 1 { (vs[0] == x).then_some(0) } else { vs.binary_search(&x).ok() };
         // `hi` は繋いだ所以下: その手前は書き終わった entry か書けなかった穴だけ
+        let hz = if self.trimmed() { self.horizon() } else { 0 };
         for idx in lo.max(self.boundary())..hi {
+            #[cfg(test)]
+            if idx > lo.max(self.boundary())
+                && let Some(f) = self.test_scan_mid.lock().unwrap_or_else(|p| p.into_inner()).take()
+            {
+                f(self);
+            }
             let Some(e) = self.valid(idx) else { continue };
             if e.flags & (flag::VOID | flag::LAZY) != 0 {
+                continue;
+            }
+            // 残した区間の始まり以前の entry で、 土台 (捨てた区間の最新) より前の物は土台に畳まれている: 差分にしない (前は土台を前の
+            // 値として 「入った」 だけが残った: レビュー 2 回目 C2 の同類)
+            if e.time <= hz && self.base_of(e.eid).is_some_and(|b| b.time >= e.time) {
                 continue;
             }
             // 前の entry を捨てた区間に置いた entry の前の値は土台
@@ -3663,6 +3691,8 @@ impl HistCol {
         }
         let old = {
             let _one = self.apply_lock.lock().unwrap_or_else(|p| p.into_inner());
+            // lock の外で作っている値の索引を捨てさせる (走査が境の動く前後を混ぜる / 土台が違う: レビュー 2 回目 C2)
+            self.deck_gen.fetch_add(1, Ordering::SeqCst);
             self.trim.swap(Box::into_raw(Box::new(next)), Ordering::AcqRel)
         };
         self.trimmed.store(true, Ordering::Release);
@@ -4519,6 +4549,66 @@ mod tests {
         let r = c.value_at(0, 0, 105);
         assert!(r.is_err(), "捨てた時点に答えた: {r:?}");
         assert_eq!(c.value_at(0, 0, 139).unwrap().value, Some(40));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 値の索引を作る走査の途中で古い区間を捨てても、 壊れた索引を入れない (前は境より前の 「出た」 を飛ばし、 土台を新しい物から
+    /// 作って、 捨てた区間で値の移った行が 「入った」 だけ残った: レビュー 2 回目 C2)。
+    #[test]
+    fn a_drop_in_the_middle_of_a_value_index_scan() {
+        let (d, c) = filled("c2_scan", 16);
+        c.note_raw(1, 1, Some(5), 200, 0).unwrap(); // 区間 1 に別の行 (区間 0 だけを捨てる)
+        c.catch_up();
+        *c.test_scan_mid.lock().unwrap() = Some(Box::new(|c: &HistCol| {
+            c.drop_before(150, || {}).unwrap().expect("dropped");
+        }));
+        // 値 1 は位置 0 で入り位置 1 で出た (走査は位置 0 を見た後に境が動く)
+        assert_eq!(c.pull_at_e(1, 300).unwrap(), Vec::<u32>::new());
+        assert!(c.test_scan_mid.lock().unwrap().is_none(), "前提: 走査の途中で捨てた");
+        assert_eq!(c.pull_at_e(16, 300).unwrap(), vec![0]);
+        assert_eq!(c.pull_at_e(5, 300).unwrap(), vec![1]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 古い区間を捨てた後に初めて作る値の索引: 残した区間の始まり以前の entry (時刻の戻る書き込み) で土台より前の物は、 前の値を
+    /// 土台として差分にしない (前は土台の値から 「出た」: レビュー 2 回目 C2 の同類)。
+    #[test]
+    fn a_value_index_after_a_drop_with_an_old_entry_in_a_kept_section() {
+        let (d, c) = filled("c2_kept", 16);
+        c.note_raw(1, 1, Some(5), 200, 0).unwrap();
+        c.note_raw(0, 0, Some(50), 105, 0).unwrap(); // 時刻の戻る書き込み (区間 1 に置かれる)
+        c.catch_up();
+        c.drop_before(150, || {}).unwrap().expect("dropped");
+        assert!(c.horizon() >= 115, "前提: 始まりが時刻の戻る entry より後");
+        assert_eq!(c.value_at(0, 0, 120).unwrap().value, Some(16));
+        assert_eq!(c.pull_at_e(16, 120).unwrap(), vec![0]);
+        assert_eq!(c.pull_at_e(50, 120).unwrap(), Vec::<u32>::new());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 値の索引を lock の外で作るたびに並びを捨てられても、 作り終わる (前は永遠に作り直した: レビュー 2 回目 C3)。
+    #[test]
+    fn a_value_index_whose_builds_keep_being_thrown_away() {
+        let (d, c) = filled("c3", 20);
+        let n = std::sync::Arc::new(AtomicU64::new(0));
+        {
+            let n = n.clone();
+            *c.test_observe_mid.lock().unwrap() = Some(Box::new(move |c: &HistCol| {
+                n.fetch_add(1, Ordering::Relaxed);
+                let _one = c.apply_lock.lock().unwrap();
+                c.forget_decks();
+            }));
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let c = std::sync::Arc::new(c);
+        let c2 = c.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(c2.pull_at_e(20, 200));
+        });
+        let r = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("作り終わらない");
+        assert_eq!(r.unwrap(), vec![0]);
+        assert!(n.load(Ordering::Relaxed) >= 1, "前提: 作る途中で捨てた");
+        *c.test_observe_mid.lock().unwrap() = None;
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -712,5 +712,23 @@
   "file": "crates/enchudb-engine/src/history.rs",
   "find": ".or_insert_with(|| self.base_of(eid).map_or(t, |b| b.time.min(t)));",
   "replace": ".or_insert(t);"
+ },
+ {
+  "name": "C2 境の入れ替えで値の索引の世代を上げない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "            self.deck_gen.fetch_add(1, Ordering::SeqCst);\n            self.trim.swap(",
+  "replace": "            self.trim.swap("
+ },
+ {
+  "name": "C2 始まり以前の土台より前の entry も差分にする",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "            if e.time <= hz && self.base_of(e.eid).is_some_and(|b| b.time >= e.time) {\n                continue;\n            }",
+  "replace": ""
+ },
+ {
+  "name": "C3 値の索引を lock の外で作り直し続ける",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "self.observe_e_with(&[v], tries > 2);",
+  "replace": "self.observe_e_with(&[v], false);"
  }
 ]
