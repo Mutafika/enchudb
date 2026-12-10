@@ -14668,6 +14668,17 @@ const FILE_VERSION_GEN: u32 = 15;
 /// version を `H_HISTORY_BELOW` に控え、 宣言を全部外したら戻す (宣言の無い DB は 1 byte も変わらない)。 宣言のある間に他の印
 /// (v11〜v15) が上がる時は控えの方を上げる ([`raise_file_version`])。
 const FILE_VERSION_HISTORY: u32 = 16;
+/// v17: 列の履歴を宣言した、 sync する DB (`enable_sync_tables` の後に `declare_history`)。 履歴の file の形は v16 と同じ (entry の
+/// 空きに書き手の peer を置く) だが、 0.40.0 の binary は sync する DB の宣言を持ち越すだけ (読みは `Unavailable`) で、 開いている間の
+/// 書き込みを履歴に足さずに残す (次にこの版で開くと、 その間の書き込みの抜けた履歴を気づかずに答える) ので開かせない。 控え
+/// (`H_HISTORY_BELOW`) と戻し方は v16 と同じ。
+const FILE_VERSION_HISTORY_SYNC: u32 = 17;
+
+/// 履歴の宣言で上げた version (v16 / v17) か。
+#[inline]
+fn is_history_version(v: u32) -> bool {
+    v == FILE_VERSION_HISTORY || v == FILE_VERSION_HISTORY_SYNC
+}
 /// v8 (0.15.0〜0.18.x)。 v9 binary で writer open すると version stamp は 9 に上がる
 /// (layout は変わらない — v9 領域は `H_CELL_VERSION` flag で管理)。
 const FILE_VERSION_LEGACY_V8: u32 = 8;
@@ -14893,7 +14904,7 @@ const H_HISTORY_BELOW: usize = 108; // u32
 /// 戻す version が、 その間に刻んだ印を下回らないように)。 CRC は呼び手が書く。
 fn raise_file_version(buf: &mut [u8], v: u32) {
     let cur = u32::from_le_bytes(buf[H_VERSION..H_VERSION + 4].try_into().unwrap());
-    if cur == FILE_VERSION_HISTORY {
+    if is_history_version(cur) {
         let below = u32::from_le_bytes(buf[H_HISTORY_BELOW..H_HISTORY_BELOW + 4].try_into().unwrap());
         buf[H_HISTORY_BELOW..H_HISTORY_BELOW + 4].copy_from_slice(&below.max(v).to_le_bytes());
     } else if cur < v {
@@ -18065,7 +18076,7 @@ impl Engine {
         let version = u32::from_le_bytes(buf[H_VERSION..H_VERSION + 4].try_into().unwrap());
         let legacy_packed = allow_legacy_packed
             && (FILE_VERSION_LEGACY_V8..=FILE_VERSION_LEGACY_V9).contains(&version);
-        if !(FILE_VERSION..=FILE_VERSION_HISTORY).contains(&version) && !legacy_packed {
+        if !(FILE_VERSION..=FILE_VERSION_HISTORY_SYNC).contains(&version) && !legacy_packed {
             return Err(format!(
                 "unsupported EnchuDB file version {} (this build reads v{}; v8 / v9 single-file \
                  databases must be migrated with Engine::migrate_v9_to_v10, older ones are not supported)",
@@ -18920,7 +18931,7 @@ impl Engine {
         // 列の履歴: 履歴を宣言した DB は sync しない (次の切れ)
         #[cfg(not(target_arch = "wasm32"))]
         if self.hist.any_declared() {
-            return Err("enable_sync_tables: the DB has history columns (declare_history), which do not sync yet".into());
+            return Err("enable_sync_tables: the DB has history columns (declare_history); enable sync first, then declare history".into());
         }
         self.check_writable();
 
@@ -22453,7 +22464,7 @@ impl Engine {
             let buf = self.backing.header_mut(header_size);
             let cur = u32::from_le_bytes(buf[H_VERSION..H_VERSION + 4].try_into().unwrap());
             let below = u32::from_le_bytes(buf[H_HISTORY_BELOW..H_HISTORY_BELOW + 4].try_into().unwrap());
-            if (cur != FILE_VERSION_HISTORY && cur >= FILE_VERSION_SYNC_RING) || (cur == FILE_VERSION_HISTORY && below >= FILE_VERSION_SYNC_RING) {
+            if (!is_history_version(cur) && cur >= FILE_VERSION_SYNC_RING) || (is_history_version(cur) && below >= FILE_VERSION_SYNC_RING) {
                 return Ok(());
             }
             raise_file_version(buf, FILE_VERSION_SYNC_RING);
@@ -24896,6 +24907,9 @@ impl Engine {
                 }
             }
         }
+        // 列の履歴 (sync する DB): s の書き込みを d の鎖へ写す (束ねた行は 2 つの identity の書き込みを HLC の順に合わせた物)
+        let srow = self.generations().local(s);
+        self.hist_fold_copy(s, d);
         // 2. cell を 1 つずつ
         for hid in 0..self.himos.len() {
             let h = hid as u16;
@@ -24929,6 +24943,8 @@ impl Engine {
         // 4. src を落として slot を空ける (版数 0 = cell を全部落とす。 削除の印・主キーの記録は残さない)
         self.remove_entity_body(s, enchudb_oplog::Hlc::ZERO);
         self.clear_cell_versions(s);
+        // 列の履歴 (sync する DB): s の identity の entry を外す (d に写した)
+        self.hist_fold_void(s, srow);
         Ok(moved)
     }
 
@@ -26984,6 +27000,10 @@ impl Engine {
         // #705: 同じ record の当て直しは、 cell の値が record の値と違う時だけ採用する (Leaf の値は書くたびに新しい slot なので
         // 必ず違う — 中身の比べは slot を取る前に `remote_tieleaf_apply` が済ませている)
         if !self.accepts_write(local, himo_id, hlc, || self.himos[himo_id as usize].get_value(local) != Some(value)) {
+            // 履歴 (sync する DB): LWW で負けた書き込みも書き込みの集まりに入れる (cell は変えない)
+            if self.hist.any() {
+                self.hist_note_lost(local, himo_id, Some(value), hlc);
+            }
             return false;
         }
         let renamed_from = self.pk_rename_from(local, himo_id, value).map(|old| (old, self.version_of(local, himo_id)));
@@ -27328,6 +27348,10 @@ impl Engine {
         debug_assert!(self.row_locks.held_by_me(local), "行 {local} の lock を握っていない");
         // #705: 同じ record (untie) の当て直しは、 cell にまだ値が残っている時だけ採用する
         if !self.accepts_write(local, himo_id, hlc, || self.himos[himo_id as usize].get_value(local).is_some()) {
+            // 履歴 (sync する DB): LWW で負けた外しも入れる (`set_cell_in` と同じ)
+            if self.hist.any() {
+                self.hist_note_lost(local, himo_id, None, hlc);
+            }
             return false;
         }
         self.remove_cell_freeing_leaf(local, himo_id as usize, hlc, false);
@@ -27536,6 +27560,10 @@ impl Engine {
             ids.clear(); // 削除されずに slot だけ回った (= 到達不能になった) ケース。 覚えることは無い
         }
         let evicted = ids.len();
+        // 列の履歴 (sync する DB): 写像を外した他の peer の identity は、 この消えた行 (削除より前の書き込みが後で届いた時に引く)
+        if evicted > 0 && self.hist.any() {
+            self.hist_note_gone_ids(&ids, gone, tomb);
+        }
         // 4. 名前の記録 (移してから外す)
         if named {
             if own.is_some() {
@@ -31769,7 +31797,12 @@ impl Engine {
             if let Some(wal) = self.oplog.as_ref() {
                 delete_locked_hook::call(wal);
             }
-            let raised = self.slot_is_dead(local) && hlc > self.tombstone_version_of(local);
+            let was_dead = self.slot_is_dead(local);
+            let raised = was_dead && hlc > self.tombstone_version_of(local);
+            // 履歴 (sync する DB): もう消えている行への別の peer の削除も、 その時刻の 「消えた」 を足す (届いた順によらない答え)
+            if was_dead && self.hist.any() {
+                self.hist_note_dead_delete(local, hlc);
+            }
             if !self.apply_delete_in(Some(&guard), local, hlc, None) {
                 return RemoteApply::Stale;
             }
@@ -32460,6 +32493,16 @@ impl Engine {
         foreign_eid: enchudb_oplog::EntityId,
         hlc: enchudb_oplog::Hlc,
     ) -> RemoteApply {
+        // 列の履歴 (sync する DB): 場所を使い回した他の peer の消えた行は、 写像が作り直されていても (その identity 宛ての書き込みが、
+        // 削除を書き戻した新しい死んだ場所を払い出した) 消えた行の鎖に 「消えた」 を足す
+        let mut hist_noted = false;
+        if self.hist.any()
+            && enchudb_oplog::eid_peer(foreign_eid) != self.peer_id()
+            && self.hist.gone_of((enchudb_oplog::eid_peer(foreign_eid), enchudb_oplog::eid_local(foreign_eid))).is_some()
+        {
+            self.hist_note_gone_delete(foreign_eid, hlc);
+            hist_noted = true;
+        }
         // #1034: 下の写像のある枝で引いた行が、 引いた後に消えて場所を使い回されていれば (`remote_row_of` が写像を引き直して外す)、
         // 頭からもう一度 (写像の無い行の削除へ)。 回るのは、 写像を引いてから世代を読むまでの間に使い回しが重なった時だけ
         loop {
@@ -32479,6 +32522,11 @@ impl Engine {
             let lww = |applied: bool| if applied { RemoteApply::Applied } else { RemoteApply::Stale };
             // #731 (段 4): もう無い自分の行 (場所を使い回した前の住人) の削除。 その行は消えている。 #915: 使い回す時に移した削除の
             // 版数より新しければ、 名前の削除の時刻を上げる
+            // 列の履歴 (sync する DB): 消えて場所を使い回した行への 2 人目の削除も、 その行の鎖に 「消えた」 を足す (場所を使い回して
+            // いない peer の `hist_note_dead_delete` と同じ答え)
+            if !hist_noted {
+                self.hist_note_gone_delete(foreign_eid, hlc);
+            }
             if owner == self.peer_id.load(std::sync::atomic::Ordering::Acquire) {
                 return lww(self.raise_gone_own_delete(enchudb_oplog::eid_local(foreign_eid), hlc));
             }
@@ -38963,7 +39011,11 @@ impl Engine {
                         None => return,
                     }
                 };
-                let Some(le) = resolve(*eid, *himo_id) else { return };
+                let le = resolve(*eid, *himo_id);
+                // 行を引けない (もう無い自分の行) 書き込みは、 列の履歴 (sync する DB) が要る時だけ値を訳す (前と同じく行を払い出さない)
+                if le.is_none() && !self.hist_wants(*himo_id) {
+                    return;
+                }
                 let v = match translated {
                     Some(v) => v,
                     None => {
@@ -38974,21 +39026,36 @@ impl Engine {
                         }
                     }
                 };
-                refused(self.remote_tie_apply_result(le, *himo_id, v, hlc));
+                // 列の履歴 (sync する DB): 当たらなかった書き込み (消えた行宛て) は、 削除より前なら消えた行の鎖へ (`Syncer` と同じ)
+                let r = le.map_or(RemoteApply::Stale, |le| self.remote_tie_apply_result(le, *himo_id, v, hlc));
+                refused(r);
+                if r != RemoteApply::Applied {
+                    self.hist_note_unapplied(*eid, *himo_id, Some(v), hlc);
+                }
             }
             DecodedOp::TieRef { eid, himo_id, target } => {
-                let Some(le) = resolve(*eid, *himo_id) else { return };
+                let le = resolve(*eid, *himo_id);
+                if le.is_none() && !self.hist_wants(*himo_id) {
+                    return;
+                }
                 let Some(v) = resolve_ref(enchudb_oplog::eid_peer(*target), enchudb_oplog::eid_local(*target), *himo_id) else {
                     return;
                 };
-                refused(self.remote_tie_apply_result(le, *himo_id, v, hlc));
+                let r = le.map_or(RemoteApply::Stale, |le| self.remote_tie_apply_result(le, *himo_id, v, hlc));
+                refused(r);
+                if r != RemoteApply::Applied {
+                    self.hist_note_unapplied(*eid, *himo_id, Some(u64::from(v)), hlc);
+                }
             }
             DecodedOp::TieNamed { eid, himo_name, himo_kind, value } => {
                 let Ok(hid) = self.ensure_himo_named(himo_name, *himo_kind) else { return };
                 // 読み直し 5 の [K]: 訳してから払い出す (Tie と同じ)
                 let Some(v) = self.try_translate_remote_vid(author, hid, *value) else { return };
-                let Some(le) = resolve(*eid, hid) else { return };
-                refused(self.remote_tie_apply_result(le, hid, v, hlc));
+                let r = resolve(*eid, hid).map_or(RemoteApply::Stale, |le| self.remote_tie_apply_result(le, hid, v, hlc));
+                refused(r);
+                if r != RemoteApply::Applied {
+                    self.hist_note_unapplied(*eid, hid, Some(v), hlc);
+                }
             }
             DecodedOp::TieLeaf { eid, himo_name, himo_kind, bytes } => {
                 let Ok(hid) = self.ensure_himo_named(himo_name, *himo_kind) else { return };
@@ -38996,8 +39063,9 @@ impl Engine {
                 refused(self.remote_tieleaf_apply(le, hid, bytes, hlc));
             }
             DecodedOp::Untie { eid, himo_id } => {
-                let Some(le) = resolve(*eid, *himo_id) else { return };
-                self.remote_untie_apply(le, *himo_id, hlc);
+                if !resolve(*eid, *himo_id).is_some_and(|le| self.remote_untie_apply(le, *himo_id, hlc)) {
+                    self.hist_note_unapplied(*eid, *himo_id, None, hlc);
+                }
             }
             DecodedOp::Delete { eid } => {
                 // #490: 写像が無くても捨てず、 削除版数を退避表に載せる (`Syncer::apply_one` と同じ)

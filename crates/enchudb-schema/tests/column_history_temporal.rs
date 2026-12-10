@@ -241,3 +241,30 @@ fn history_now_ms_right_after_declaring() {
         let _ = std::fs::remove_dir_all(&path);
     }
 }
+
+/// sync する DB (`enable_sync` を表より先に): 宣言できて、 時点の読みは今まで通り。 確定の線 (`history_now_ms`) は全 peer が受け取り
+/// 済みの線 (まだ無ければ始まり) で、 線を受けるとそこまで進む。
+#[test]
+fn a_sync_db_takes_history_and_its_now_waits_for_the_peers() {
+    let path = tmp("sync");
+    let mut db = Database::create(&path).unwrap();
+    db.enable_sync().unwrap();
+    db.table("ticket").number("id").tag("status").primary_key("id").history("status").build().unwrap();
+    let db = db.finish_with_oplog(16 << 20).unwrap();
+    db.engine().set_peer_id(7);
+    let t = db.get_table("ticket").unwrap();
+    let a = t.insert().set("id", 1).set("status", "open").commit().unwrap();
+    let t0 = tick();
+    t.entity(a).set("status", "closed").commit().unwrap();
+    let t1 = tick();
+    assert_eq!(t.for_system_time_as_of(t0).get(a, "status").unwrap(), text("open"));
+    assert_eq!(t.for_system_time_as_of(t1).get(a, "status").unwrap(), text("closed"));
+    let start = t.history_starts_at("status").unwrap();
+    assert_eq!(t.history_now_ms("status").unwrap(), start, "線を受けるまで、 確定の線は始まり");
+    db.engine().set_history_received_line(enchudb_oplog::Hlc { wall: t1 + 1, logical: 0, peer: 0 });
+    let now = t.history_now_ms("status").unwrap();
+    assert!(now >= t1 && now <= t1 + 1, "受け取り済みの線まで進まない ({now}, t1 {t1})");
+    drop(t);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&path);
+}

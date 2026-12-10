@@ -601,14 +601,15 @@ fn declarations_that_are_refused() {
     assert!(eng.declare_history("t.l").is_err());
     assert!(eng.declare_history("nope").is_err());
     eng.declare_history(V).unwrap();
-    assert!(eng.enable_sync_tables().is_err(), "履歴のある DB は sync しない");
+    // sync は宣言より先に有効にする (宣言した後の sync の有効化は断る)
+    assert!(eng.enable_sync_tables().is_err(), "宣言した後に sync を有効にした");
     let s2 = Scratch::new("refuse_sync");
     let p2 = s2.db();
     let mut e2 = Engine::create_with_capacity(p2.to_str().unwrap(), 1024).unwrap();
     e2.define_table("t", 16).unwrap();
     e2.define_himo_in("t", "v", ValueType::Number, 0).unwrap();
     e2.enable_sync_tables().unwrap();
-    assert!(e2.declare_history(V).is_err(), "sync する DB は宣言できない");
+    assert_eq!(e2.declare_history(V), Ok(true), "sync する DB (sync を先に有効にした) は宣言できる");
 }
 
 /// レビュー 1 回目の 2: WAL の無い session の途中の flush は 「きれいに閉じた」 の印を立てる。 その後に書いて (閉じずに) 落ちても、

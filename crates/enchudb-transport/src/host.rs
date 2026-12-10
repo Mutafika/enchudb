@@ -113,6 +113,36 @@ fn decode_framed(buf: &[u8]) -> Option<(Vec<WireRecord>, &[u8])> {
     Some((decode_batch(batch).ok()?, &buf[4 + n..]))
 }
 
+/// 古い履歴を捨てる求めの列 (列の履歴): `[数 u32]([名前の長さ u16][名前][時刻 u64])*`。
+fn encode_history_trims(list: &[(String, u64)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(list.len() as u32).to_le_bytes());
+    for (name, t) in list {
+        let b = name.as_bytes();
+        out.extend_from_slice(&(b.len().min(u16::MAX as usize) as u16).to_le_bytes());
+        out.extend_from_slice(&b[..b.len().min(u16::MAX as usize)]);
+        out.extend_from_slice(&t.to_le_bytes());
+    }
+    out
+}
+
+/// [`encode_history_trims`] を読む (形が合わなければ None)。
+fn decode_history_trims(buf: &[u8]) -> Option<Vec<(String, u64)>> {
+    let n = u32::from_le_bytes(buf.get(..4)?.try_into().ok()?) as usize;
+    let mut o = 4;
+    let mut out = Vec::with_capacity(n.min(1024));
+    for _ in 0..n {
+        let len = u16::from_le_bytes(buf.get(o..o + 2)?.try_into().ok()?) as usize;
+        o += 2;
+        let name = std::str::from_utf8(buf.get(o..o + len)?).ok()?.to_string();
+        o += len;
+        let t = u64::from_le_bytes(buf.get(o..o + 8)?.try_into().ok()?);
+        o += 8;
+        out.push((name, t));
+    }
+    (o == buf.len()).then_some(out)
+}
+
 /// state: `[framed records][as_of 16 byte][complete u8]`。
 fn encode_state(s: &StateBatch) -> Vec<u8> {
     let mut out = encode_framed(&s.records);
@@ -811,6 +841,8 @@ impl HostInner {
                     }
                 }
                 self.lines.lock().unwrap().forget = f;
+                // 列の履歴: 忘れてよい線 = 全 peer が受け取り済みの線 (宣言した列の確定の線。 線より前の書き込みはもう足さない)
+                self.engine.set_history_received_line(f);
             }
         }
         self.save_lines(false);
@@ -974,6 +1006,10 @@ impl HttpHost {
         // #966 の読み直し [F6]: 開いた後の最初の回に置き場を書き直す (書いた中身を 「disk にある」 とは扱わない)。 前の binary は置き場を
         // fsync せずに書いたので、 読んだ中身がまだ disk に無いことがある (その中身のまま F を進めて電源が落ちると、 外した印を失う)
         lines.saved = None;
+        // 列の履歴: 置き場の忘れてよい線を確定の線に (宣言した列も header に線を持つ。 下げない)
+        if lines_path.is_some() {
+            engine.set_history_received_line(lines.forget);
+        }
         let clock = HostClock::resume(&lines, now_ms());
         if let Some(p) = cursor_path {
             syncer = syncer.with_cursor_path(p);
@@ -1128,7 +1164,12 @@ fn handle_host_connection(mut stream: TcpStream, host: &HostInner) -> io::Result
             out.extend_from_slice(&encode_cursors(&host.floors_for(to)));
             put_hlc(&mut out, publish_line);
             put_hlc(&mut out, host.lines.lock().unwrap().forget);
-            if stale {
+            if q.get("hist").is_some_and(|v| v == "1") {
+                // 求めた client (この版の client) だけ: 印の byte を必ず置き、 その後ろに古い履歴を捨てる求め (列の履歴)。 求めない
+                // client (0.40.0 以前) の返事は今まで通りの長さ (長さの違う後ろを読まない client の線を ZERO にしない)
+                out.push(if stale { STALE } else { 0 });
+                out.extend_from_slice(&encode_history_trims(&host.engine.history_trim_requests()));
+            } else if stale {
                 out.push(STALE);
             }
             // pull の cursor は ack も兼ねる (`Syncer::pull_once` は当てて書き出した後にしか cursor を進めない、 #149)。 自分の record
@@ -1255,6 +1296,8 @@ pub struct HttpHostTransport {
     prev_answer: Mutex<Option<(Hlc, Cursors, bool)>>,
     /// ホストが配った、 削除を忘れてよい線。
     forget: Mutex<Hlc>,
+    /// ホストが配った、 古い履歴を捨てる求め (列の履歴。 この版のホストだけが配る)。
+    history_trims: Mutex<Vec<(String, u64)>>,
     /// ホストが `STALE` を返した (取り直してから書き直す)。
     rebase: AtomicBool,
 }
@@ -1280,6 +1323,7 @@ impl HttpHostTransport {
             through: Mutex::new((None, None)),
             prev_answer: Mutex::new(None),
             forget: Mutex::new(Hlc::ZERO),
+            history_trims: Mutex::new(Vec::new()),
             rebase: AtomicBool::new(false),
         })
     }
@@ -1423,6 +1467,13 @@ impl Transport for HttpHostTransport {
         (from == self.host && f > Hlc::ZERO).then_some(f)
     }
 
+    fn history_trims(&self, from: PeerId) -> Vec<(String, u64)> {
+        if from != self.host {
+            return Vec::new();
+        }
+        self.history_trims.lock().unwrap().clone()
+    }
+
     fn known_peers(&self) -> Vec<PeerId> {
         vec![self.host]
     }
@@ -1441,7 +1492,8 @@ impl Transport for HttpHostTransport {
             .as_ref()
             .filter(|(_, tops, held)| !held && tops.iter().all(|(a, t)| cur(*a) >= *t))
             .map(|(p, _, _)| *p);
-        let mut path = format!("/v2/pull?to={to}");
+        // `hist=1`: 返事の後ろに古い履歴を捨てる求めを付けてもらう (0.40.0 以前のホストは読まずに今まで通りの返事)
+        let mut path = format!("/v2/pull?to={to}&hist=1");
         if let Some(p) = seen {
             path.push_str(&format!("&seen={}", hlc_param(p)));
         }
@@ -1450,10 +1502,18 @@ impl Transport for HttpHostTransport {
         };
         let Some((records, rest)) = decode_framed(&body) else { return Vec::new() };
         let Some((floors, rest)) = decode_cursors_prefix(rest) else { return Vec::new() };
-        // 後ろの 1 byte は印 (#712、 外された後に戻った時だけ付く)
+        // 後ろの 1 byte は印 (#712、 外された後に戻った時だけ付く)。 この版のホストは `hist=1` に印の byte を必ず置き、 その後ろに古い
+        // 履歴を捨てる求め (列の履歴) を付ける
         let (publish_line, forget, flags) = match rest.len() {
             32 => (get_hlc(&rest[..16]), get_hlc(&rest[16..]), 0),
             33 => (get_hlc(&rest[..16]), get_hlc(&rest[16..32]), rest[32]),
+            n if n > 33 => match decode_history_trims(&rest[33..]) {
+                Some(trims) => {
+                    *self.history_trims.lock().unwrap() = trims;
+                    (get_hlc(&rest[..16]), get_hlc(&rest[16..32]), rest[32])
+                }
+                None => (Hlc::ZERO, Hlc::ZERO, 0),
+            },
             _ => (Hlc::ZERO, Hlc::ZERO, 0),
         };
         if flags & STALE != 0 {
