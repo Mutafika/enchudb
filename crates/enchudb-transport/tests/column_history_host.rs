@@ -249,3 +249,106 @@ fn the_forget_line_settles_history_and_trims_reach_the_clients() {
     drop((c1, c2, host));
     cleanup(&[&hp, &p1, &p2]);
 }
+
+/// 行 `world` (書き手の世界番号) のこの peer での番号の版の並び (消えた行も)。
+fn versions_of(e: &Engine, world: EntityId) -> Vec<(u64, Option<u64>, bool)> {
+    let r = e.history_row_of(world).unwrap_or_else(|| panic!("peer {}: 行 {world:#x} を引けない", e.peer_id()));
+    e.history(r, V).unwrap().into_iter().map(|c| (c.time, c.value, c.deleted)).collect()
+}
+
+/// 全員の、 行 `world` の版の並びと、 版の時刻の前後の時点の値が同じ。
+fn assert_one_history(engines: &[&Arc<Engine>], world: EntityId) -> Vec<(u64, Option<u64>, bool)> {
+    let vs = versions_of(engines[0], world);
+    for e in engines {
+        assert_eq!(versions_of(e, world), vs, "peer {} の版の並びが peer {} と違う", e.peer_id(), engines[0].peer_id());
+    }
+    let mut ts: Vec<u64> = vs.iter().flat_map(|v| [v.0 - 1, v.0, v.0 + 1]).collect();
+    ts.sort_unstable();
+    ts.dedup();
+    for &t in &ts {
+        let want = engines[0].value_at(engines[0].history_row_of(world).unwrap(), V, t).unwrap();
+        for e in engines {
+            let got = e.value_at(e.history_row_of(world).unwrap(), V, t).unwrap();
+            assert_eq!((got.value, got.seq), (want.value, want.seq), "peer {} の時点 {t} の値が違う", e.peer_id());
+        }
+    }
+    vs
+}
+
+/// c2 が c1 の行に書き (sync しない)、 c1 がその行を消して sync する。 ホストと c1 は c2 の書き込み (削除より前の時刻) を削除の後に
+/// 受ける (ホストは client から、 c1 はホストの中継で)。 全員の履歴が 「作る・c2 の書き込み・削除」 で同じ (消える直前の値を聞ける)。
+#[test]
+fn a_write_before_a_delete_reaches_every_peer_after_the_delete() {
+    let (hp, p1, p2) = (tmp("bd-host"), tmp("bd-c1"), tmp("bd-c2"));
+    let host_eng = db(&hp, HOST);
+    let host = HttpHost::start("127.0.0.1:0", host_eng.clone(), Some(format!("{hp}.cursors").into())).unwrap();
+    let url = format!("http://{}", host.addr());
+    let (c1, c2) = (client(db(&p1, 1), &url), client(db(&p2, 2), &url));
+    c1.create(1, 10);
+    let world = row(&c1.eng, 1);
+    c1.sync();
+    c2.sync();
+    c2.set(1, 20);
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    c1.eng.delete(world);
+    c1.eng.oplog_commit();
+    c1.sync();
+    c2.sync();
+    c1.sync();
+    c2.sync();
+    let engines = [&host_eng, &c1.eng, &c2.eng];
+    for e in engines {
+        assert!(e.pull_raw("notes.k", 1).is_empty(), "peer {}: 消えた行が生き返った", e.peer_id());
+    }
+    let vs = assert_one_history(&engines, world);
+    let vals: Vec<(Option<u64>, bool)> = vs.iter().map(|v| (v.1, v.2)).collect();
+    assert_eq!(vals, vec![(Some(10), false), (Some(20), false), (None, true)], "削除より前の書き込みが履歴に無い");
+    drop((c1, c2, host));
+    cleanup(&[&hp, &p1, &p2]);
+}
+
+/// 2 人がオフラインで同じ名前 (k = 7) の行を作り、 書く。 c2 は名前より先に値を書く (ホストと c1 は c2 の行を別の行として払い出して
+/// から、 名前が届いた時に畳む。 c2 は c1 の行を名前で最初から束ねる)。 束ねた行の履歴は 2 人の書き込みを HLC の順に合わせた物で、
+/// 全員同じ。
+#[test]
+fn rows_bound_by_name_have_one_history_on_every_peer() {
+    let (hp, p1, p2) = (tmp("bind-host"), tmp("bind-c1"), tmp("bind-c2"));
+    let host_eng = db(&hp, HOST);
+    let host = HttpHost::start("127.0.0.1:0", host_eng.clone(), Some(format!("{hp}.cursors").into())).unwrap();
+    let url = format!("http://{}", host.addr());
+    let (c1, c2) = (client(db(&p1, 1), &url), client(db(&p2, 2), &url));
+    let gap = || std::thread::sleep(std::time::Duration::from_millis(3));
+    c1.create(7, 10);
+    let world = row(&c1.eng, 7);
+    gap();
+    let e2 = c2.eng.entity_in("notes").unwrap();
+    c2.eng.tie_to(e2, V, 20u32);
+    c2.eng.oplog_commit();
+    gap();
+    c2.eng.tie_to(e2, "notes.k", 7u32);
+    c2.eng.oplog_commit();
+    gap();
+    c1.set(7, 11);
+    gap();
+    c2.set(7, 21);
+    for _ in 0..3 {
+        c1.sync();
+        c2.sync();
+    }
+    let engines = [&host_eng, &c1.eng, &c2.eng];
+    for e in engines {
+        assert_eq!(e.pull_raw("notes.k", 7).len(), 1, "peer {}: 名前 7 の行が 1 つでない", e.peer_id());
+    }
+    let vs = assert_one_history(&engines, world);
+    let vals: Vec<Option<u64>> = vs.iter().map(|v| v.1).collect();
+    assert_eq!(vals, vec![Some(10), Some(20), Some(11), Some(21)], "2 人の書き込みを HLC の順に合わせた履歴でない");
+    // 値の行集合も 1 行
+    for &(t, v, _) in &vs {
+        for e in engines {
+            let got = e.pull_at(V, v.unwrap(), t).unwrap();
+            assert_eq!(got, vec![e.history_row_of(world).unwrap()], "peer {} の時点 {t} の値 {v:?} の行集合", e.peer_id());
+        }
+    }
+    drop((c1, c2, host));
+    cleanup(&[&hp, &p1, &p2]);
+}

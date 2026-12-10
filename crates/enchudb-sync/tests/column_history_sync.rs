@@ -95,9 +95,9 @@ impl Peer {
         assert!(!out.history_truncated, "前提: 取り直しにならない");
     }
 
-    /// 書き手の行 `world` のこの peer での eid。
+    /// 書き手の行 `world` のこの peer での eid (消えた行も: 履歴の読みに渡す番号)。
     fn row(&self, world: EntityId) -> EntityId {
-        self.eng.resolve_remote_eid_existing(world).expect("行が届いていない")
+        self.eng.history_row_of(world).expect("行が届いていない")
     }
 
     fn at(&self, world: EntityId, t: u64) -> At {
@@ -224,8 +224,9 @@ fn a_write_that_loses_lww_enters_the_history_without_changing_the_cell() {
     assert_eq!(b.versions(world).len(), n, "同じ record の再配送が版を足した");
 }
 
-/// 削除優先: 消した行への書き込み (削除の後に届いた) は履歴に入らない。 削除より後の時刻の書き込みが削除より先に届いた peer
-/// でも、 削除が届いたらその書き込みを履歴から外す (cell も削除で落ちる)。 2 人が別々に消した行も届いた順によらない。
+/// 削除優先は cell の決まり。 履歴は削除の HLC で線を引く: 削除より後の時刻の書き込みは入らない (削除より先に届いた peer でも、
+/// 削除が届いたら外す)。 削除より前の時刻の書き込みは、 削除の後に届いても入る (cell は変えず、 行は死んだまま)。 2 人が別々に消した
+/// 行も届いた順によらない。
 #[test]
 fn deletes_win_and_the_answer_does_not_depend_on_the_order() {
     let b = Peer::new("del-b", 2);
@@ -245,17 +246,12 @@ fn deletes_win_and_the_answer_does_not_depend_on_the_order() {
     for peer in [&b, &c] {
         assert_eq!(peer.at(world, p(base + 35)).value, None, "削除の後の書き込みが履歴に残った: {:?}", peer.versions(world));
         assert_eq!(peer.at(world, p(base + 5)).value, Some(1));
+        // 削除より前の書き込み (B には削除の後に届いた) も入る。 cell は死んだまま
+        assert_eq!(peer.at(world, p(base + 15)).value, Some(2), "削除より前の書き込みが履歴に無い: {:?}", peer.versions(world));
+        assert_eq!(peer.eng.get(peer.row(world), COL), None);
     }
-    // B は 1 の削除を先に受けたので 3 の base+10 の書き込みを捨てた (削除優先)。 C は先に受けた。 削除優先で捨てた書き込みは入れない
-    // (決めたこと) ので、 その間だけは答えが違う。 削除の後は同じ
-    assert_eq!(b.at(world, p(base + 15)).value, Some(1));
-    assert_eq!(c.at(world, p(base + 15)).value, Some(2));
-    for t in [20u64, 25, 30, 35, 40, 45] {
-        assert_eq!(b.at(world, p(base + t)).value, c.at(world, p(base + t)).value, "削除の後の時点 +{t} の答えが割れた");
-    }
-    // 削除の後の版 (2 つの削除) も同じ
+    assert_same_answers(&b, &c, world, &[0, 10, 20, 30, 40].map(|d| p(base + d)));
     let after = |x: &Peer| x.versions(world).into_iter().filter(|v| v.0 >= p(base + 20)).collect::<Vec<_>>();
-    assert_eq!(after(&b), after(&c));
     assert_eq!(after(&b).len(), 2, "2 人の削除が両方とも版に無い: {:?}", b.versions(world));
 }
 
@@ -481,4 +477,391 @@ fn a_late_write_to_a_previous_resident_does_not_enter_the_new_rows_history() {
     assert_eq!(b.eng.history(new_row, COL).unwrap(), before, "前の住人宛ての書き込みが新しい行の履歴に入った");
     assert_eq!(b.eng.get(new_row, COL), before.last().unwrap().value);
     let _ = p;
+}
+
+// ─── 削除の前後 (削除より前の書き込みが削除の後に届く) ───
+
+/// 枠の小さい表の peer (表が枯れると、 消えた行の場所を使い回す)。 `pk` なら名前の列 `key` を主キーにする。
+fn small_peer(tag: &str, id: PeerId, cap: u32, pk: bool) -> Peer {
+    small_peer_at(tmp_path(tag), id, cap, pk)
+}
+
+fn small_peer_at(path: String, id: PeerId, cap: u32, pk: bool) -> Peer {
+    cleanup(&path);
+    let mut e = Engine::create_with_capacity(&path, 4096).unwrap();
+    e.define_table("notes", cap).unwrap();
+    e.define_himo_in("notes", "note", ValueType::Number, 0).unwrap();
+    e.define_himo_in("notes", "aux", ValueType::Number, 0).unwrap();
+    if pk {
+        e.define_himo_in("notes", "key", ValueType::Number, 0).unwrap();
+        let k = e.himo_id("notes.key").unwrap() as u16;
+        e.set_table_pk("notes", k).unwrap();
+    }
+    e.enable_sync_tables().unwrap();
+    let rest = e.remaining_eid_capacity();
+    if rest > 0 {
+        e.define_table("pad", rest).unwrap();
+    }
+    let eng = Engine::concurrentize_with_oplog(e, CAP).unwrap();
+    eng.set_peer_id(id);
+    assert_eq!(eng.declare_history(COL), Ok(true));
+    assert_eq!(eng.declare_history(AUX), Ok(true));
+    eng.history_set_kmin(COL, 2).unwrap();
+    let transport: Arc<dyn Transport> = Arc::new(InMemoryTransport::new());
+    let syncer = Syncer::new(eng.clone(), transport.clone());
+    Peer { eng, transport, syncer, _dir: Dir(path) }
+}
+
+/// 枠の小さい表の 2 本目の宣言した列
+const AUX: &str = "notes.aux";
+
+/// 表を自分の行で埋める (消えた行の場所があれば使い回す)。 値は 100 から (書き手の値と重ならない)。
+fn fill(p: &Peer) {
+    for i in 0..8u32 {
+        let Ok(r) = p.eng.entity_in("notes") else { break };
+        p.eng.tie_to(r, COL, 100 + i);
+        p.eng.oplog_commit();
+    }
+}
+
+/// 書き手ごとの塊の数 `counts` の列を交ぜた並び (塊を出す書き手の番号の並び) を全部。
+fn merges(counts: &[usize]) -> Vec<Vec<usize>> {
+    if counts.iter().all(|&c| c == 0) {
+        return vec![Vec::new()];
+    }
+    let mut out = Vec::new();
+    for k in 0..counts.len() {
+        if counts[k] == 0 {
+            continue;
+        }
+        let mut rest = counts.to_vec();
+        rest[k] -= 1;
+        for mut m in merges(&rest) {
+            m.insert(0, k);
+            out.push(m);
+        }
+    }
+    out
+}
+
+/// 2 つの peer の、 行 `world` の時点の値・回の数・版の並び・値の行集合 (`values` の値ごと) が同じ。
+fn assert_same_everywhere(a: &Peer, b: &Peer, world: EntityId, times: &[u64], values: &[u64], what: &str) {
+    let mut ts: Vec<u64> = times.iter().flat_map(|&t| [t - 1, t, t + 1]).collect();
+    ts.sort_unstable();
+    ts.dedup();
+    let (ra, rb) = (a.row(world), b.row(world));
+    for &t in &ts {
+        let (x, y) = (a.at(world, t), b.at(world, t));
+        assert_eq!((x.value, x.seq), (y.value, y.seq), "{what}: 時点 {t} の答えが peer で割れた ({:?} vs {:?})", a.versions(world), b.versions(world));
+        for &v in values {
+            let (pa, pb) = (a.eng.pull_at(COL, v, t).unwrap(), b.eng.pull_at(COL, v, t).unwrap());
+            assert_eq!(
+                (pa.len(), pa.contains(&ra)),
+                (pb.len(), pb.contains(&rb)),
+                "{what}: 値 {v} の時点 {t} の行集合が peer で割れた"
+            );
+            assert_eq!(pa.contains(&ra), x.value == Some(v), "{what}: 値 {v} の時点 {t} の行集合が値の答えと合わない");
+            assert!(pa.len() <= 1, "{what}: 値 {v} の時点 {t} の行集合に 2 行 ({pa:?}、 行は {ra:#x})");
+        }
+    }
+    assert_eq!(a.versions(world), b.versions(world), "{what}: 版の並びが peer で割れた");
+}
+
+/// 書き手 1 が行を作って (t0、 2 本目の列 `aux` だけに書く) 消す (t2)。 書き手 3 は削除を知らずに t1 に `note` を書き (削除より前)、
+/// t3 に書く (削除より後)。 書き手 5 は t4 に別に消す。 受け手は書き手ごとの塊 (1: [作る] [消す]、 3: [t1] [t3]、 5: [消す]) を交ぜた
+/// 全部の並びで受け、 途中の 1 か所で表を自分の行で埋める (消えていれば場所を使い回す)。 どの並びでも行の履歴は 「削除より前の全部の
+/// 書き込み + 2 つの削除」 で同じ答え (`note` に値の無いまま消えた行も、 削除の entry は他の列から引く)。
+#[test]
+fn a_write_before_a_delete_enters_the_history_in_every_order() {
+    let world = enchudb_oplog::make_eid(1, 0);
+    let base = now_ms() + 300_000; // 受け手を 180 作る間も始まりより後
+    let p = |t: u64| pack(h(t, 0, 0));
+    let mk = |eng: &Engine| {
+        let (note, aux) = (eng.himo_id(COL).unwrap() as u16, eng.himo_id(AUX).unwrap() as u16);
+        vec![
+            vec![vec![tie(h(base, 0, 1), 1, world, aux, 9)], vec![delete(h(base + 20, 0, 1), 1, world)]],
+            vec![vec![tie(h(base + 10, 0, 3), 3, world, note, 2)], vec![tie(h(base + 30, 0, 3), 3, world, note, 4)]],
+            vec![vec![delete(h(base + 40, 0, 5), 5, world)]],
+        ]
+    };
+    // 基準: 時刻の順に受け、 埋めない
+    let r = small_peer("bd-ref", 9, 4, false);
+    let recs = mk(&r.eng);
+    for (k, i) in [(0, 0), (1, 0), (0, 1), (1, 1), (2, 0)] {
+        r.receive(recs[k][i][0].author_peer, &recs[k][i]);
+    }
+    assert_eq!(r.at(world, p(base + 15)).value, Some(2));
+    assert_eq!(r.at(world, p(base + 25)).value, None);
+    assert_eq!(r.versions(world).len(), 3, "t1・2 つの削除: {:?}", r.versions(world));
+    let times: Vec<u64> = (0..=50).step_by(5).map(|d| p(base + d)).collect();
+    let mut n = 0;
+    for m in merges(&[2, 2, 1]) {
+        for fill_at in 0..=m.len() {
+            let b = small_peer(&format!("bd-{n}"), 2, 4, false);
+            n += 1;
+            let recs = mk(&b.eng);
+            let mut next = [0usize; 3];
+            let mut order = Vec::new();
+            for (i, &k) in m.iter().enumerate() {
+                if i == fill_at && b.eng.resolve_remote_eid_existing(world).is_some() {
+                    fill(&b);
+                    order.push("fill".to_string());
+                }
+                let chunk = &recs[k][next[k]];
+                next[k] += 1;
+                order.push(format!("{}{}", ["a", "c", "e"][k], next[k]));
+                b.receive(chunk[0].author_peer, chunk);
+            }
+            if fill_at == m.len() {
+                fill(&b);
+                order.push("fill".to_string());
+            }
+            assert_eq!(b.eng.get(b.row(world), COL), None, "{order:?}: 消えた行が生き返った");
+            assert_same_everywhere(&b, &r, world, &times, &[2, 4], &format!("{order:?}"));
+            let aux = |x: &Peer| x.eng.history(x.row(world), AUX).unwrap().into_iter().map(|c| (c.time, c.value, c.deleted)).collect::<Vec<_>>();
+            assert_eq!(aux(&b), aux(&r), "{order:?}: aux の版の並びが割れた");
+        }
+    }
+}
+
+/// 場所を使い回した後に、 消えた行宛ての削除より前の書き込みが届き、 その identity に削除を書き戻した新しい死んだ場所が払い出される
+/// (表に空きがある)。 その後に届いた 2 人目の削除も、 消えた行の鎖に入る (時刻の順に受けた peer と同じ版の並び)。
+#[test]
+fn a_second_delete_after_a_late_write_reaches_the_reused_rows_history() {
+    let world = enchudb_oplog::make_eid(1, 0);
+    let base = now_ms() + 5_000;
+    let mk = |eng: &Engine| {
+        let (note, aux) = (eng.himo_id(COL).unwrap() as u16, eng.himo_id(AUX).unwrap() as u16);
+        (
+            vec![tie(h(base, 0, 1), 1, world, aux, 9), delete(h(base + 20, 0, 1), 1, world)],
+            vec![tie(h(base + 10, 0, 3), 3, world, note, 2)],
+            vec![delete(h(base + 40, 0, 5), 5, world)],
+        )
+    };
+    let r = small_peer("d2-ref", 9, 4, false);
+    let (a, c, e) = mk(&r.eng);
+    r.receive(1, &a[..1]);
+    r.receive(3, &c);
+    r.receive(1, &a[1..]);
+    r.receive(5, &e);
+    let b = small_peer("d2", 2, 4, false);
+    let (a, c, e) = mk(&b.eng);
+    b.receive(1, &a);
+    fill(&b);
+    let gone_slot = b.eng.eid_slot(b.row(world));
+    // 使い回した行でない自分の行を 1 つ消して、 表に空きを作る
+    let mine: Vec<EntityId> = b.eng.pull_raw(COL, 100).into_iter().chain(b.eng.pull_raw(COL, 101)).collect();
+    let free = mine.into_iter().find(|&x| b.eng.eid_slot(x) != gone_slot).expect("前提: 自分の行");
+    b.eng.delete(free);
+    b.eng.oplog_commit();
+    b.receive(3, &c);
+    b.receive(5, &e);
+    let times: Vec<u64> = (0..=50).step_by(5).map(|d| pack(h(base + d, 0, 0))).collect();
+    assert_same_everywhere(&b, &r, world, &times, &[2], "使い回しの後の 2 人目の削除");
+}
+
+/// 自分の行 (B が作って消し、 場所を使い回した) に、 他の peer が削除より前に書いた書き込みが後から届く。 削除の前に届いた形と
+/// 同じ答え。
+#[test]
+fn a_late_write_to_an_own_row_that_was_deleted_and_reused() {
+    let run = |late: bool| -> (Peer, EntityId, u64, u64) {
+        let b = small_peer(if late { "own-late" } else { "own-early" }, 2, 4, false);
+        let hid = b.hid();
+        let r = b.eng.entity_in("notes").unwrap();
+        b.eng.tie_to(r, COL, 1u32);
+        b.eng.oplog_commit();
+        let made = b.eng.cell_hlc(r, hid);
+        // 書き手 3 の書き込み: B の作った後・消す前の時刻
+        let x = tie(Hlc { wall: made.wall, logical: made.logical + 1, peer: 3 }, 3, r, hid, 2);
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        if !late {
+            b.receive(3, std::slice::from_ref(&x));
+        }
+        b.eng.delete(r);
+        b.eng.oplog_commit();
+        fill(&b);
+        assert!(b.eng.is_gone_own_eid(r), "前提: 消えた行の場所を使い回した");
+        if late {
+            b.receive(3, std::slice::from_ref(&x));
+        }
+        (b, r, pack(made), pack(x.hlc))
+    };
+    let v = |b: &Peer, r: EntityId| b.eng.history(r, COL).unwrap().into_iter().map(|c| (c.value, c.deleted)).collect::<Vec<_>>();
+    let mut shapes = Vec::new();
+    for late in [false, true] {
+        let (b, r, t0, t1) = run(late);
+        assert_eq!(b.eng.value_at(r, COL, t0).unwrap().value, Some(1), "late={late}");
+        assert_eq!(b.eng.value_at(r, COL, t1).unwrap().value, Some(2), "late={late}: 削除より前の書き込みが無い: {:?}", b.eng.history(r, COL));
+        assert_eq!(b.eng.get(r, COL), None);
+        shapes.push(v(&b, r));
+    }
+    assert_eq!(shapes[0], shapes[1]);
+    assert_eq!(shapes[1], vec![(Some(1), false), (Some(2), false), (None, true)]);
+}
+
+/// 削除の後に届いた削除より前の書き込みが、 きれいに閉じた後・落ちた後 (子の process) の開き直しでも同じ答え。 場所を使い回した
+/// 後に届く形 (消えた行の表 `hist/gone.log` を開き直しで戻す)。
+#[test]
+fn a_late_write_after_a_reuse_survives_reopen_and_crash() {
+    let base: u64 = std::env::var("COLHIST_BD_BASE").ok().and_then(|b| b.parse().ok()).unwrap_or_else(|| now_ms() + 5_000);
+    let world = enchudb_oplog::make_eid(1, 0);
+    let recs = |hid: u16| {
+        (
+            vec![tie(h(base, 0, 1), 1, world, hid, 1), delete(h(base + 20, 0, 1), 1, world)],
+            vec![tie(h(base + 10, 0, 3), 3, world, hid, 2), tie(h(base + 30, 0, 3), 3, world, hid, 4)],
+            vec![tie(h(base + 12, 0, 5), 5, world, hid, 3)],
+        )
+    };
+    let open_small = |path: String| -> Peer {
+        let eng = Engine::open_concurrent_with_oplog(&path, CAP).unwrap();
+        eng.set_peer_id(2);
+        let transport: Arc<dyn Transport> = Arc::new(InMemoryTransport::new());
+        let syncer = Syncer::new(eng.clone(), transport.clone());
+        Peer { eng, transport, syncer, _dir: Dir(path) }
+    };
+    if let Ok(path) = std::env::var("COLHIST_BD_CHILD") {
+        // 子: 作る・消す → 埋める (使い回す) → 書き手 3 の遅い書き込みを受けて落ちる
+        let b = small_peer_at(path, 2, 4, false);
+        let (a, c, _) = recs(b.hid());
+        b.receive(1, &a);
+        fill(&b);
+        b.receive(3, &c);
+        b.eng.oplog_sync().unwrap();
+        std::process::abort();
+    }
+    let r = small_peer("bd-crash-ref", 9, 4, false);
+    let (a, c, e) = recs(r.hid());
+    r.receive(1, &a[..1]);
+    r.receive(3, &c[..1]);
+    r.receive(5, &e);
+    r.receive(1, &a[1..]);
+    r.receive(3, &c[1..]);
+    let times: Vec<u64> = (0..=40).step_by(2).map(|d| pack(h(base + d, 0, 0))).collect();
+    // きれいに閉じて開き直す: 使い回しの後に閉じ、 開いた後に遅い書き込みを受ける
+    {
+        let mut b = small_peer("bd-reopen", 2, 4, false);
+        let (a, c, e) = recs(b.hid());
+        b.receive(1, &a);
+        fill(&b);
+        b.receive(3, &c);
+        let path = b._dir.0.clone();
+        std::mem::forget(std::mem::replace(&mut b._dir, Dir(String::new())));
+        drop(b);
+        let b = open_small(path);
+        b.receive(5, &e);
+        assert_same_everywhere(&b, &r, world, &times, &[1, 2, 3, 4], "開き直し");
+    }
+    // 落ちた後
+    let path = tmp_path("bd-crash");
+    let st = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "a_late_write_after_a_reuse_survives_reopen_and_crash", "--nocapture", "--test-threads", "1"])
+        .env("COLHIST_BD_CHILD", &path)
+        .env("COLHIST_BD_BASE", base.to_string())
+        .status()
+        .unwrap();
+    assert!(!st.success(), "前提: 子が落ちた");
+    let b = open_small(path);
+    b.receive(5, &e);
+    assert_same_everywhere(&b, &r, world, &times, &[1, 2, 3, 4], "落ちた後");
+}
+
+// ─── 名前で束ねた行 ───
+
+/// 書き手 1 と 3 が、 オフラインで同じ名前 (key = 7) の行を作って書く。 受け手は書き手ごとの塊を交ぜた全部の並びで受ける。
+/// `note_first`: 書き手 3 は名前より先に値を書く (受け手は 3 の行を別の行として払い出し、 名前が届いた時に束ねる = 畳む)。 でなければ
+/// 名前が先 (受け手は届いた時に名前で束ねる)。 束ねた行の履歴は 2 つの identity の書き込みを HLC の順に合わせた物で、 どの並びでも
+/// 同じ (束ねた行は時点によらず 1 行として答える)。
+#[test]
+fn rows_bound_by_name_answer_the_same_in_every_order() {
+    for note_first in [true, false] {
+        let w1 = enchudb_oplog::make_eid(1, 0);
+        let w3 = enchudb_oplog::make_eid(3, 0);
+        let base = now_ms() + 5_000;
+        let p = |t: u64| pack(h(t, 0, 0));
+        let mk = |eng: &Engine| {
+            let note = eng.himo_id(COL).unwrap() as u16;
+            let key = eng.himo_id("notes.key").unwrap() as u16;
+            let a = vec![
+                vec![tie(h(base, 0, 1), 1, w1, key, 7), tie(h(base + 10, 0, 1), 1, w1, note, 1)],
+                vec![tie(h(base + 50, 0, 1), 1, w1, note, 3)],
+            ];
+            let c = if note_first {
+                vec![vec![tie(h(base + 20, 0, 3), 3, w3, note, 2)], vec![tie(h(base + 30, 0, 3), 3, w3, key, 7), tie(h(base + 40, 0, 3), 3, w3, note, 4)]]
+            } else {
+                vec![vec![tie(h(base + 20, 0, 3), 3, w3, key, 7), tie(h(base + 25, 0, 3), 3, w3, note, 2)], vec![tie(h(base + 40, 0, 3), 3, w3, note, 4)]]
+            };
+            (a, c)
+        };
+        let times: Vec<u64> = (0..=60).step_by(5).map(|d| p(base + d)).collect();
+        let mut first: Option<Peer> = None;
+        for (n, m) in merges(&[2, 2]).into_iter().enumerate() {
+            let b = small_peer(&format!("bind-{note_first}-{n}"), 2, 64, true);
+            let (a, c) = mk(&b.eng);
+            let (mut ia, mut ic) = (0, 0);
+            for &k in &m {
+                let from_a = k == 0;
+                let recs = if from_a {
+                    ia += 1;
+                    &a[ia - 1]
+                } else {
+                    ic += 1;
+                    &c[ic - 1]
+                };
+                b.receive(recs[0].author_peer, recs);
+            }
+            assert_eq!(b.row(w1), b.row(w3), "{m:?}: 名前で 1 行に束ねていない");
+            assert_eq!(b.eng.pull_raw("notes.key", 7).len(), 1, "{m:?}: 名前 7 の行が 1 つでない");
+            let want = [(10, Some(1)), (20, None), (25, Some(2)), (40, Some(4)), (50, Some(3))];
+            for (d, v) in want {
+                if d == 20 && !note_first {
+                    continue;
+                }
+                let at = b.at(w1, p(base + d)).value;
+                if d == 20 {
+                    assert_eq!(at, Some(2), "{note_first} {m:?}");
+                } else {
+                    assert_eq!(at, v, "{note_first} {m:?}: 時点 +{d}: {:?}", b.versions(w1));
+                }
+            }
+            match &first {
+                None => first = Some(b),
+                Some(f) => assert_same_everywhere(&b, f, w1, &times, &[1, 2, 3, 4], &format!("{note_first} {m:?}")),
+            }
+        }
+    }
+}
+
+/// 束ねが全 peer の受け取り済みの線より後に起きても (線以下の時刻の書き込みを持つ行を畳む)、 写す entry は本当の時刻のまま入る
+/// (束ねを知る時は peer ごとに違うので、 線で切ると peer で割れる)。 線を置かずに受けた peer と同じ答え。
+#[test]
+fn a_fold_after_the_received_line_keeps_the_true_times() {
+    let w1 = enchudb_oplog::make_eid(1, 0);
+    let w3 = enchudb_oplog::make_eid(3, 0);
+    let base = now_ms() + 5_000;
+    let p = |t: u64| pack(h(t, 0, 0));
+    let mk = |eng: &Engine| {
+        let note = eng.himo_id(COL).unwrap() as u16;
+        let key = eng.himo_id("notes.key").unwrap() as u16;
+        (
+            vec![tie(h(base, 0, 1), 1, w1, key, 7), tie(h(base + 10, 0, 1), 1, w1, note, 1)],
+            vec![tie(h(base + 20, 0, 3), 3, w3, note, 2)],
+            vec![tie(h(base + 30, 0, 3), 3, w3, key, 7), tie(h(base + 40, 0, 3), 3, w3, note, 4)],
+        )
+    };
+    let run = |tag: &str, line: bool| -> Peer {
+        let b = small_peer(tag, 2, 64, true);
+        let (a, c1, c2) = mk(&b.eng);
+        b.receive(1, &a);
+        b.receive(3, &c1);
+        if line {
+            b.eng.set_history_received_line(h(base + 25, 0, 9));
+        }
+        b.receive(3, &c2);
+        b
+    };
+    let (r, b) = (run("fold-line-ref", false), run("fold-line", true));
+    assert_eq!(b.row(w1), b.row(w3), "前提: 畳んだ");
+    assert_eq!(b.at(w1, p(base + 15)).value, Some(1), "線以下の書き込みが本当の時刻で写っていない: {:?}", b.versions(w1));
+    let times: Vec<u64> = (0..=50).step_by(5).map(|d| p(base + d)).collect();
+    assert_same_everywhere(&b, &r, w1, &times, &[1, 2, 4], "線の後の束ね");
 }

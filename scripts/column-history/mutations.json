@@ -976,5 +976,107 @@
   "file": "crates/enchudb-engine/src/engine_history.rs",
   "find": "        // 削除優先: 消した行 / 削除より古い書き込み\n        if self.slot_is_dead(local) {\n            return;\n        }",
   "replace": ""
+ },
+ {
+  "name": "sync 2: 削除より前の書き込みが削除の後に届いても履歴に入れない (直し 1 を外す)",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "        if self.hist.any() {\n            self.hist_note_unapplied_slow(world, himo, value, hlc);",
+  "replace": "        if false {\n            self.hist_note_unapplied_slow(world, himo, value, hlc);"
+ },
+ {
+  "name": "sync 2: 一番古い削除より後の書き込みも入れる (削除の集まりを見ない)",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "        if dels.first().is_some_and(|&d| d <= (t, hlc.peer)) {",
+  "replace": "        if dels.last().is_some_and(|&d| d <= (t, hlc.peer)) {"
+ },
+ {
+  "name": "sync 2: 遅れた書き込みの列に無い削除の entry を足さない",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "if d.0 > h.fixed() && !have.contains(&d) && h.note_raw_by(",
+  "replace": "if false && d.0 > h.fixed() && !have.contains(&d) && h.note_raw_by("
+ },
+ {
+  "name": "sync 2: 他の列の削除の entry を削除の集まりに入れない",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "                dels.extend(o.delete_keys(slot, row));",
+  "replace": "                let _ = o;"
+ },
+ {
+  "name": "sync 2: 場所を使い回す時に消えた行を覚えない",
+  "file": "crates/enchudb-engine/src/engine.rs",
+  "find": "        if evicted > 0 && self.hist.any() {",
+  "replace": "        if false && evicted > 0 && self.hist.any() {"
+ },
+ {
+  "name": "sync 2: 前の住人の entry を鎖の頭にする (PEND を見ない)",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "                    if sync && extra & flag::PEND != 0 && hc.is_some() {",
+  "replace": "                    if false {"
+ },
+ {
+  "name": "sync 2: 繋ぎ直しで今の住人を頭に保たない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        let keep = if self.is_sync() { self.head_copy(slot).map(|(_, e)| e.eid) } else { None };",
+  "replace": "        let keep: Option<u32> = None;"
+ },
+ {
+  "name": "sync 2: 使い回した行への 2 人目の削除を足さない",
+  "file": "crates/enchudb-engine/src/engine.rs",
+  "find": "            self.hist_note_gone_delete(foreign_eid, hlc);\n",
+  "replace": ""
+ },
+ {
+  "name": "sync 2: 表が一杯で払い出せない書き込みを履歴に渡さない",
+  "file": "crates/enchudb-sync/src/sync.rs",
+  "find": "                        // 列の履歴 (sync する DB): 行を払い出せない (表が一杯) 消えた行宛ての書き込みも、 削除より前ならその行の鎖へ\n                        self.note_unapplied_history(rec);\n",
+  "replace": ""
+ },
+ {
+  "name": "sync 2: もう無い自分の行宛ての書き込みを履歴に渡さない",
+  "file": "crates/enchudb-sync/src/sync.rs",
+  "find": "            self.note_unapplied_history(rec);\n            return ApplyResult::SkippedOlder;",
+  "replace": "            return ApplyResult::SkippedOlder;"
+ },
+ {
+  "name": "sync 2: 当たらなかった Tie を履歴に渡さない",
+  "file": "crates/enchudb-sync/src/sync.rs",
+  "find": "                if r == ApplyResult::SkippedOlder {\n                    self.engine.hist_note_unapplied(*eid, *himo_id, Some(value), rec.hlc);",
+  "replace": "                if false {\n                    self.engine.hist_note_unapplied(*eid, *himo_id, Some(value), rec.hlc);"
+ },
+ {
+  "name": "sync 2: 消えた行の表を開く時に戻さない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        if let Ok(b) = std::fs::read(&p) {\n            for rec in b.chunks_exact(GONE_REC) {",
+  "replace": "        if let Ok(b) = std::fs::read(p.join(\"none\")) {\n            for rec in b.chunks_exact(GONE_REC) {"
+ },
+ {
+  "name": "sync 2: 再生の当たらなかった Tie を履歴に渡さない",
+  "file": "crates/enchudb-engine/src/engine.rs",
+  "find": "                refused(r);\n                if r != RemoteApply::Applied {\n                    self.hist_note_unapplied(*eid, *himo_id, Some(v), hlc);\n                }\n            }\n            DecodedOp::TieRef",
+  "replace": "                refused(r);\n            }\n            DecodedOp::TieRef"
+ },
+ {
+  "name": "sync 2: 束ねる時に消える側の書き込みを写さない (直し 2 を外す)",
+  "file": "crates/enchudb-engine/src/engine.rs",
+  "find": "        self.hist_fold_copy(s, d);\n",
+  "replace": ""
+ },
+ {
+  "name": "sync 2: 束ねた後に消える側の entry を外さない",
+  "file": "crates/enchudb-engine/src/engine.rs",
+  "find": "        self.hist_fold_void(s, srow);\n",
+  "replace": ""
+ },
+ {
+  "name": "sync 2: 束ねで写す時に確定済みの線以下を線の直後に寄せる",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "                if h.note_copy(d, drow, value, time, 0, peer).is_err() {",
+  "replace": "                if h.note_raw_by(d, drow, value, time, 0, peer).is_err() {"
+ },
+ {
+  "name": "sync 2: 写像を作り直した消えた行への 2 人目の削除を消えた行の鎖に足さない",
+  "file": "crates/enchudb-engine/src/engine.rs",
+  "find": "        let mut hist_noted = false;\n        if self.hist.any()\n",
+  "replace": "        let mut hist_noted = false;\n        if false && self.hist.any()\n"
  }
 ]

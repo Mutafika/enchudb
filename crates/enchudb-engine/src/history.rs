@@ -23,7 +23,12 @@
 //!   だけを重複として落とし、 値の変わらない書き込みも足す (後から間に届く書き込みがあると変更になる: 落とすと届いた順で答えが割れる)
 //! - 最新より前の (時刻, peer) の entry (他の peer の書き込みが遅れて届いた・LWW で負けた) は場所を繋ぎ直して鎖の途中に入れ、 値の
 //!   行集合は入れた entry の前後の差分だけを直す (log には外す件 `DECK_UNDIFFS`)。 並びは捨てない
-//! - 遅れて届いた削除より後の時刻の、 同じ identity の削除でない entry は外す (削除優先: 削除が先に届いた peer では捨てた書き込み)
+//! - 遅れて届いた削除より後の時刻の、 同じ identity の削除でない entry は外す (削除優先: 削除が先に届いた peer では捨てた書き込み)。
+//!   削除より前の時刻の書き込みが削除の後に届いた時は、 消えた行の鎖に入れる (`Engine::hist_note_unapplied`)。 場所が次の住人の
+//!   物なら、 糸なしの entry に `PEND` を立てて鎖の頭にしない (繋ぎ直しは今の住人を頭に保つ)。 場所を使い回した他の peer の消えた
+//!   行は [`GoneRows`] (`hist/gone.log`) で引く
+//! - 名前で束ねた行: 消える側の identity の entry を残る側の鎖へ写し ([`HistCol::note_copy`]、 確定の線以下も)、 消える側は外す
+//!   ([`HistCol::void_identity`])
 //! - 確定済みの線 [`HistCol::fixed`] = max(始まり, 全 peer が受け取り済みの線)。 これ以下の時刻の entry は足さない (勝った書き込みは
 //!   線の直後に 「遅くとも」 で寄せる)。 確定の線 ([`HistCol::settled`]) はこの線そのもの
 //! - 古い履歴を捨てる求め (`H_TRIM_REQ`) は min(求め, 確定済みの線) まで当て、 線が進むたびに当て直す。 取り直しを受けた列は始まりを
@@ -183,7 +188,8 @@ pub mod flag {
     pub const BASE: u32 = 0x08;
     /// 開く時の突き合わせで捨てた entry (cell に届かなかった書き込み)。 鎖から外す
     pub const VOID: u32 = 0x04;
-    /// 使わない (前の形の 「溜めた」 印。 file の上では立たない。 繋ぎ直しは落とす)
+    /// 糸なし (`LAZY`) の entry だけに立つ: 場所の前の住人 (消えた行) の entry (sync する DB の、 削除より前の書き込みが削除の後に
+    /// 届いた時)。 繋ぐ時に鎖の頭にしない。 繋いだ entry には残らない (繋ぎ直しも落とす。 前の形の 「溜めた」 印も同じ bit)
     pub const PEND: u32 = 0x02;
     /// 書き手が糸なしで足した entry (場所は `jump` に置く)。 裏の係か読み手が位置の順に繋いで落とす (`HistCol::catch_up`)
     pub const LAZY: u32 = 0x01;
@@ -2378,6 +2384,11 @@ impl HistCol {
                     if absent && !sync {
                         return None; // 値の無い所を外す = 変更ではない (sync する列は足す: 後から前に届く書き込みがありうる)
                     }
+                    if sync && extra & flag::PEND != 0 && hc.is_some() {
+                        // sync する DB の列: 前の住人 (消えた行) の最初の entry (削除より前の書き込みが削除の後に届いた・場所はもう
+                        // 次の住人の物)。 鎖の頭にはできない: 足した後にその場所を繋ぎ直す
+                        disordered = true;
+                    }
                     (NONE, 0, head, flag::FIRST)
                 }
             },
@@ -2386,7 +2397,8 @@ impl HistCol {
             prev,
             depth,
             jump,
-            flags: flags | flag::VALID | extra,
+            // `PEND` (前の住人の印) は鎖の形を決めるだけで entry には残さない
+            flags: (flags | flag::VALID | extra) & !flag::PEND,
             disordered,
             to_head: match latest {
                 None => !disordered,
@@ -2625,7 +2637,7 @@ impl HistCol {
     /// 糸なしの entry `idx` を繋ぎ、 見た値の差分の並びに足す。
     fn apply_e(&self, idx: u64, mut e: Entry) -> io::Result<()> {
         let slot = e.jump as u32;
-        let extra = e.flags & (flag::OBSERVED | flag::DELETE | flag::BASE);
+        let extra = e.flags & (flag::OBSERVED | flag::DELETE | flag::BASE | flag::PEND);
         let Some(pl) = self.plan(slot, e.eid, e.value, e.time, e.peer, extra, e.value == ABSENT) else {
             let c = self.flags_cell(idx);
             c.store((c.load(Ordering::Acquire) | (u64::from(flag::VOID) << FLAG_SHIFT)) & !(u64::from(flag::LAZY) << FLAG_SHIFT), Ordering::Release);
@@ -3708,6 +3720,71 @@ impl HistCol {
         hit
     }
 
+    /// sync する DB の列: identity `eid` (場所 `slot`) の鎖の、 削除の entry の (時刻, 書き手の peer) (「遅くとも」 と外した entry は除く)。
+    /// 削除より前の書き込みが削除の後に届いた時に、 削除の集まりを他の列からも引く (`Engine::hist_note_unapplied`)。
+    pub fn delete_keys(&self, slot: u32, eid: u32) -> Vec<(u64, u32)> {
+        self.identity_entries(slot, eid).into_iter().filter(|e| e.3 & flag::DELETE != 0 && e.3 & flag::OBSERVED == 0).map(|e| (e.0, e.1)).collect()
+    }
+
+    /// identity `eid` (場所 `slot`) の、 鎖に繋いだ entry の (時刻, 書き手の peer, 値, 印)、 新しい方から。 外した entry は除く。
+    pub fn identity_entries(&self, slot: u32, eid: u32) -> Vec<(u64, u32, Option<u64>, u32)> {
+        self.drain();
+        let mut out = Vec::new();
+        let mut cur = self.latest_of(slot, eid);
+        while let Some((_, e)) = cur {
+            if e.flags & flag::VOID == 0 {
+                out.push((e.time, e.peer, (e.value != ABSENT).then_some(e.value), e.flags));
+            }
+            if e.depth == 0 {
+                break;
+            }
+            cur = self.at(e.prev).filter(|(_, p)| p.depth < e.depth && p.eid == eid);
+        }
+        out
+    }
+
+    /// sync する DB の列: 束ねた行の消える側 (src) の identity `eid` (場所 `slot`) の entry を全部外し、 場所を繋ぎ直す (書き込みは
+    /// 残る側の鎖へ写した後: `Engine::merge_entity_into`)。 値の行集合は捨てる (束ねは稀)。 外した数。
+    pub fn void_identity(&self, slot: u32, eid: u32) -> io::Result<usize> {
+        self.drain();
+        let _one = self.apply_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let mut list = Vec::new();
+        let mut cur = self.latest_of(slot, eid);
+        while let Some((idx, e)) = cur {
+            if e.flags & flag::VOID == 0 {
+                list.push(idx);
+            }
+            if e.depth == 0 {
+                break;
+            }
+            cur = self.at(e.prev).filter(|(_, p)| p.depth < e.depth && p.eid == eid);
+        }
+        let Some(&last) = list.first() else { return Ok(0) };
+        // 書き出した印より前の entry を書き換える前に 「繋ぎ直した」 を置く (`relink_slot` と同じ)
+        self.note_relink(last)?;
+        for &i in &list {
+            let c = self.flags_cell(i);
+            c.store(c.load(Ordering::Acquire) | (u64::from(flag::VOID) << FLAG_SHIFT), Ordering::Release);
+            self.mark_entry_dirty(i);
+        }
+        self.relink_slot(slot, last)?;
+        self.forget_decks();
+        Ok(list.len())
+    }
+
+    /// sync する DB の列: 書き込みを写す (束ねた行の src の entry を dst の鎖へ、 `Engine::merge_entity_into`)。 [`Self::note_raw_by`] と
+    /// 違って確定済みの線以下の時刻も寄せない (束ねは新しい書き込みではなく、 2 つの identity が同じ行だと知った事: 束ねを知る時は
+    /// peer ごとに違うので、 線で切ると peer で割れる)。 始まり以下は入れない。 足したら true。
+    pub fn note_copy(&self, slot: u32, eid: u32, value: Option<u64>, time: u64, extra: u32, peer: u32) -> io::Result<bool> {
+        if !self.is_sync() || time <= self.horizon() {
+            return Ok(false);
+        }
+        let idx = self.alloc()?;
+        let v = value.unwrap_or(ABSENT);
+        self.write_body(idx, &Entry { flags: flag::VALID | flag::LAZY | extra, depth: 0, eid, prev: NONE, jump: u64::from(slot), time, value: v, peer });
+        Ok(true)
+    }
+
     fn mark_void(&self, idx: u64) {
         let c = self.flags_cell(idx);
         let fd = c.load(Ordering::Acquire);
@@ -3769,7 +3846,7 @@ impl HistCol {
         for group in all.chunk_by(|a, b| a.0 == b.0) {
             let mut items: Vec<(u32, u64, u64)> = group.iter().map(|&(_, eid, t, idx)| (eid, t, idx)).collect();
             clock = items.iter().fold(clock, |c, x| c.max(x.1));
-            rewritten += self.link_slot_into(group[0].0, &mut items, Some(&mut out))?;
+            rewritten += self.link_slot_into(group[0].0, &mut items, Some(&mut out), None)?;
         }
         drop(all);
         for (i, &[fd, prev, jump]) in out.v.iter().enumerate() {
@@ -3841,7 +3918,7 @@ impl HistCol {
     /// 場所 `slot` の entry (`items`: (eid, 時刻, 位置)、 並びは問わない) で、 その場所の鎖と heads を作り直す: identity を最初の
     /// 時刻の順に、 identity の中は時刻の順に並べ、 同じ時刻の entry は 1 つにする (残りは `VOID`)。 繋いだ entry の数。
     fn link_slot(&self, slot: u32, items: &mut [(u32, u64, u64)]) -> io::Result<usize> {
-        self.link_slot_into(slot, items, None)
+        self.link_slot_into(slot, items, None, None)
     }
 
     /// 鎖を書き換え始める (繋ぐ lock の下)。 返した物を落とすと終わる。 lock なしの読み手は間の答えを読み直す ([`Self::stable`])。
@@ -3862,7 +3939,10 @@ impl HistCol {
     }
 
     /// [`Self::link_slot`]。 `out` があれば entry に書かずに `out[位置]` = (flags | 深さ, prev, jump) に出す (呼び手が位置の順に書く)。
-    fn link_slot_into(&self, slot: u32, items: &mut [(u32, u64, u64)], mut out: Option<&mut Linked>) -> io::Result<usize> {
+    ///
+    /// `keep_last`: この identity を最後の住人 (鎖の頭) に置く (sync する DB の列の普段の繋ぎ直し: 頭は今の住人のまま。 住人の順を
+    /// 最初の変更の時刻だけで決めると、 時計の遅れた peer が作った次の住人が、 前の住人の遅れて届いた entry より前に並びうる)。
+    fn link_slot_into(&self, slot: u32, items: &mut [(u32, u64, u64)], mut out: Option<&mut Linked>, keep_last: Option<u32>) -> io::Result<usize> {
         // 住人の順 = 最初の変更の時刻。 前の entry を捨てた identity は土台の時刻から (捨てた後に足した前の住人の entry が、 今の住人
         // より後に並んで鎖の頭を取らない: レビュー 2 回目 C8)
         let mut first_time: HashMap<u32, u64> = HashMap::new();
@@ -3873,7 +3953,7 @@ impl HistCol {
         // sync する DB の列: identity の中の順は (時刻, peer) (届いた順 = 位置で決めない)
         let sync = self.is_sync();
         let peer_of = |idx: u64| if sync { self.valid(idx).map_or(0, |e| e.peer) } else { 0 };
-        items.sort_by_cached_key(|&(eid, t, idx)| (first_time[&eid], eid, t, peer_of(idx), idx));
+        items.sort_by_cached_key(|&(eid, t, idx)| (keep_last == Some(eid), first_time[&eid], eid, t, peer_of(idx), idx));
         let mut rewritten = 0;
         let mut resident_last = NONE;
         let mut last_entry: Option<Entry> = None;
@@ -3965,6 +4045,8 @@ impl HistCol {
     /// - 書き出した印より前の entry も書き換えうる (書き換えた page は印を待たずに OS が書きうる) ので、 書き換える前に heads の
     ///   差分の log に 「繋ぎ直した」 を fsync で置く。 開く時に、 その後の印が無ければ全部を繋ぎ直す ([`Self::restore_heads`])
     fn relink_slot(&self, slot: u32, also: u64) -> io::Result<()> {
+        // sync する DB の列: 頭 (今の住人) は頭のまま (前の住人の entry は `PEND` で頭にしない)
+        let keep = if self.is_sync() { self.head_copy(slot).map(|(_, e)| e.eid) } else { None };
         self.note_relink(also)?;
         let _w = self.relink_begin();
         let mut seen = std::collections::HashSet::new();
@@ -4005,7 +4087,7 @@ impl HistCol {
                 e = pe;
             }
         }
-        self.link_slot(slot, &mut items)?;
+        self.link_slot_into(slot, &mut items, None, keep)?;
         // 糸を書き換えると差分の 「前の値」 が変わりうる。 sync する DB の列は呼び手が入れた entry の前後だけを直す
         // ([`Self::deck_insert_delta`])
         if !self.is_sync() {
@@ -4462,6 +4544,82 @@ pub struct Histories {
     /// 試験用: 外しが 「残りなし」 を見た後・印を倒す前に呼ぶ
     #[cfg(test)]
     test_remove_mid: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// sync する DB: 場所を使い回した、 他の peer の消えた行 ([`GoneRows`])
+    gone: Mutex<GoneRows>,
+}
+
+/// sync する DB の列の履歴: 場所を使い回した、 他の peer の消えた行の identity (相手の peer, 相手の番号) → この DB の行の番号
+/// (世代 | 場所) と削除の版数。 削除より前の書き込みが削除の後に届いた時に、 消えた行の鎖を引く (写像は使い回す時に外れ、 退避表
+/// (`foreign_tombs`) は削除の版数しか持たない)。 使い回す時に足し (`Engine::prepare_reuse`)、 全 peer が受け取り済みの線が削除を
+/// 越えたら忘れる (その削除より前の書き込みはもう履歴に入らない)。
+///
+/// 置き場は `hist/gone.log` (列の履歴を宣言した sync する DB だけ): 1 件 32 B (相手の peer u32 / 相手の番号 u32 / 行の番号 u32 /
+/// 削除の HLC の peer u32 / wall u64 / logical u32 / check u32) を足すだけ (write、 fsync は書き出しで)。 忘れた時は書き直す。
+#[derive(Default)]
+pub struct GoneRows {
+    map: HashMap<(u32, u32), (u32, enchudb_oplog::Hlc)>,
+    path: Option<PathBuf>,
+    /// fsync していない件がある
+    unsynced: bool,
+}
+
+const GONE_REC: usize = 32;
+
+fn gone_check(b: &[u8]) -> u32 {
+    (sum64(&b[..28]) as u32) | 1
+}
+
+fn gone_record(key: (u32, u32), row: u32, tomb: enchudb_oplog::Hlc) -> [u8; GONE_REC] {
+    let mut b = [0u8; GONE_REC];
+    b[0..4].copy_from_slice(&key.0.to_le_bytes());
+    b[4..8].copy_from_slice(&key.1.to_le_bytes());
+    b[8..12].copy_from_slice(&row.to_le_bytes());
+    b[12..16].copy_from_slice(&tomb.peer.to_le_bytes());
+    b[16..24].copy_from_slice(&tomb.wall.to_le_bytes());
+    b[24..28].copy_from_slice(&tomb.logical.to_le_bytes());
+    let c = gone_check(&b);
+    b[28..32].copy_from_slice(&c.to_le_bytes());
+    b
+}
+
+impl GoneRows {
+    fn absorb(&mut self, key: (u32, u32), row: u32, tomb: enchudb_oplog::Hlc) -> bool {
+        match self.map.get(&key) {
+            Some(&(r, t)) if r == row && t >= tomb => false,
+            _ => {
+                self.map.insert(key, (row, tomb));
+                true
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn append(&mut self, rec: &[u8]) -> io::Result<()> {
+        use std::io::Write;
+        let Some(p) = &self.path else { return Ok(()) };
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(p)?;
+        f.write_all(rec)?;
+        self.unsynced = true;
+        Ok(())
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn append(&mut self, _rec: &[u8]) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn rewrite(&mut self) -> io::Result<()> {
+        let Some(p) = self.path.clone() else { return Ok(()) };
+        let mut b = Vec::with_capacity(self.map.len() * GONE_REC);
+        let mut keys: Vec<_> = self.map.iter().map(|(&k, &v)| (k, v)).collect();
+        keys.sort_unstable_by_key(|x| x.0);
+        for (k, (row, t)) in keys {
+            b.extend_from_slice(&gone_record(k, row, t));
+        }
+        write_atomic_parts(&p, &[&b])?;
+        self.unsynced = false;
+        Ok(())
+    }
 }
 
 /// 紐 1 本の読み手の印: 世代 (入れ替えるたびに 1 つ進む) の偶奇ごとの数 (thread ごとの line に分ける)。
@@ -4524,11 +4682,86 @@ impl Default for Histories {
             test_fail_unstamp: AtomicBool::new(false),
             #[cfg(test)]
             test_remove_mid: Mutex::new(None),
+            gone: Mutex::new(GoneRows::default()),
         }
     }
 }
 
 impl Histories {
+    /// 消えた行の表 ([`GoneRows`]) を `dir` の `hist/gone.log` に置く (無ければ作らない。 読めた件を戻す)。 2 回目からは何もしない。
+    pub fn gone_attach(&self, dir: &Path) {
+        let mut g = self.gone.lock().unwrap_or_else(|p| p.into_inner());
+        if g.path.is_some() {
+            return;
+        }
+        let p = dir.join("hist").join("gone.log");
+        if let Ok(b) = std::fs::read(&p) {
+            for rec in b.chunks_exact(GONE_REC) {
+                if u32::from_le_bytes(rec[28..32].try_into().unwrap()) != gone_check(rec) {
+                    break; // 書きかけの末尾
+                }
+                let u = |o: usize| u32::from_le_bytes(rec[o..o + 4].try_into().unwrap());
+                let tomb = enchudb_oplog::Hlc { wall: u64::from_le_bytes(rec[16..24].try_into().unwrap()), logical: u(24), peer: u(12) };
+                g.absorb((u(0), u(4)), u(8), tomb);
+            }
+        }
+        g.path = Some(p);
+    }
+
+    /// 消えた行の表の file を消す (宣言を全部外した時)。
+    pub fn gone_detach(&self) {
+        let mut g = self.gone.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(p) = g.path.take() {
+            let _ = std::fs::remove_file(p);
+        }
+        g.map.clear();
+        g.unsynced = false;
+    }
+
+    /// 他の peer の消えた行 `key` (相手の peer, 相手の番号) は、 この DB の行 `row` (世代 | 場所)、 削除の版数 `tomb`。
+    pub fn gone_note(&self, key: (u32, u32), row: u32, tomb: enchudb_oplog::Hlc) {
+        let mut g = self.gone.lock().unwrap_or_else(|p| p.into_inner());
+        if g.absorb(key, row, tomb)
+            && let Err(e) = g.append(&gone_record(key, row, tomb))
+        {
+            eprintln!("warning: history: cannot record a removed row ({e}); a write older than its delete may not reach its history");
+        }
+    }
+
+    /// 他の peer の消えた行 `key` の (行の番号, 削除の版数)。
+    pub fn gone_of(&self, key: (u32, u32)) -> Option<(u32, enchudb_oplog::Hlc)> {
+        let g = self.gone.lock().unwrap_or_else(|p| p.into_inner());
+        if g.map.is_empty() {
+            return None;
+        }
+        g.map.get(&key).copied()
+    }
+
+    /// 削除の時刻 (詰めた時刻) が `line` 以下の消えた行を忘れる (その削除より前の書き込みは、 もう履歴に入らない)。
+    pub fn gone_forget_upto(&self, line: u64) {
+        let mut g = self.gone.lock().unwrap_or_else(|p| p.into_inner());
+        let n = g.map.len();
+        g.map.retain(|_, (_, t)| pack(*t) > line);
+        if g.map.len() != n
+            && let Err(e) = g.rewrite()
+        {
+            eprintln!("warning: history: cannot rewrite the removed rows ({e})");
+        }
+    }
+
+    /// 書き出し: 消えた行の表の足した件を fsync する。
+    pub fn gone_sync(&self) -> io::Result<()> {
+        let mut g = self.gone.lock().unwrap_or_else(|p| p.into_inner());
+        if !g.unsynced {
+            return Ok(());
+        }
+        if let Some(p) = &g.path {
+            std::fs::OpenOptions::new().append(true).open(p)?.sync_data()?;
+        }
+        g.unsynced = false;
+        Ok(())
+    }
+
     #[inline(always)]
     pub fn get(&self, hid: usize) -> Option<&HistCol> {
         if !self.any.load(Ordering::Acquire) {

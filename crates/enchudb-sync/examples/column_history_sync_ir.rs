@@ -7,7 +7,11 @@
 //! - `hist`: 列 a に履歴を宣言する (0.40.0 の build では宣言が断られるので使わない)
 //! - op: `write` (random な行の a を自分で書き換え)、 `read` (`get_by_id`)、 `recv` (書き手 1 の新しい書き込み = LWW で勝つ、
 //!   1000 件ずつの pull)、 `lose` (書き手 3 の、 今の値より古い書き込み = LWW で負ける。 履歴では最新の 1 つ前に入る)、
-//!   `lose_deep` (同じく、 行ごとに 8 つ前に入る)、 `at` (行ごとに 1 つ `lose` を受けた後の、 時点 t の 1 行の読み)
+//!   `lose_deep` (同じく、 行ごとに 8 つ前に入る)、 `at` (行ごとに 1 つ `lose` を受けた後の、 時点 t の 1 行の読み)、 `late` (書き手 1 が
+//!   行を全部消した後に届く、 書き手 3 の削除より前の時刻の書き込み = 履歴では消えた行の削除の前に入る)、 `fold` (主キーのある表 `p`
+//!   で、 書き手 1 の行と同じ名前の行を書き手 3 が値を先に書いて作る = 受け手は別の行を払い出してから名前で畳む。 1 回 = 書き手 1 の
+//!   行を作る 2 件 + 書き手 3 の 2 件 + 畳み 1 回)
+//! - `hist` は列 `p.v` にも宣言する
 use std::sync::Arc;
 
 use enchudb_engine::transport::{InMemoryTransport, Transport, WireRecord};
@@ -50,6 +54,12 @@ fn main() {
     for c in ["a", "b", "c"] {
         eng.define_himo_in("t", c, ValueType::Number, 1000).unwrap();
     }
+    eng.define_table("p", cap).unwrap();
+    for c in ["k", "v"] {
+        eng.define_himo_in("p", c, ValueType::Number, 0).unwrap();
+    }
+    let pk = eng.himo_id("p.k").unwrap() as u16;
+    eng.set_table_pk("p", pk).unwrap();
     eng.enable_sync_tables().unwrap();
     eng.flush().unwrap();
     eng.persist_tables().unwrap();
@@ -57,6 +67,7 @@ fn main() {
     eng.set_peer_id(2);
     if hist {
         eng.declare_history("t.a").unwrap();
+        eng.declare_history("p.v").unwrap();
     }
     let hids: Vec<u16> = ["t.a", "t.b", "t.c"].iter().map(|c| eng.himo_id(c).unwrap() as u16).collect();
     let transport: Arc<dyn Transport> = Arc::new(InMemoryTransport::new());
@@ -129,6 +140,44 @@ fn main() {
                     sum = sum.wrapping_add(eng.value_at(e, "t.a", t).unwrap().value.unwrap_or(0));
                 }
             }
+        }
+        "late" => {
+            // 書き手 3 の書き込みの時刻は (t1, t1 + n]、 書き手 1 はその後の時刻で行を全部消す。 書き手 3 の書き込みは消えた行宛て
+            // (cell は捨てる。 宣言した列の履歴は削除の前に入れる)
+            let t3_from = t1;
+            t1 += n + 1000;
+            let dels: Vec<WireRecord> = (0..u64::from(ROWS))
+                .map(|i| {
+                    t1 += 1;
+                    WireRecord::unsigned(hlc(t1, 1), 1, DecodedOp::Delete { eid: world(i) })
+                })
+                .collect();
+            deliver(dels);
+            let late: Vec<WireRecord> = (0..n).map(|k| tie(hlc(t3_from + 1 + k, 3), world(rng.next()), hids[0], 500 + k % 400)).collect();
+            deliver(late);
+        }
+        "fold" => {
+            let (pk, pv) = (eng.himo_id("p.k").unwrap() as u16, eng.himo_id("p.v").unwrap() as u16);
+            // 書き手 1 の行 (名前 i, 値) を先に、 書き手 3 は値を先に書いてから同じ名前 (受け手は 3 の行を払い出してから畳む)
+            let mut a = Vec::new();
+            let mut c = Vec::new();
+            for i in 0..n {
+                let w1 = enchudb_oplog::make_eid(1, (1 << 20) + i as u32);
+                let w3 = enchudb_oplog::make_eid(3, i as u32);
+                t1 += 1;
+                a.push(tie(hlc(t1, 1), w1, pk, i));
+                t1 += 1;
+                a.push(tie(hlc(t1, 1), w1, pv, i % 1000));
+                t1 += 1;
+                c.push(tie(hlc(t1, 3), w3, pv, i % 1000 + 1));
+                t1 += 1;
+                c.push(tie(hlc(t1, 3), w3, pk, i));
+            }
+            deliver(a);
+            // 名前を書く record が値の record と同じ pull に入ると、 束ねは払い出す前に済む: 値と名前を別の pull で
+            let (vals, names): (Vec<WireRecord>, Vec<WireRecord>) = c.into_iter().partition(|r| matches!(r.op, DecodedOp::Tie { himo_id, .. } if himo_id == pv));
+            deliver(vals);
+            deliver(names);
         }
         other => panic!("unknown op {other}"),
     }

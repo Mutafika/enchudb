@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
-# sync する DB の命令数 (cachegrind、 全 thread): 前の版 (既定 v0.40.0) とこの tree を、 回数 N と 2N の差で 1 回あたりにする (3 回の中央値)。
-#   BASE_TAG=v0.40.0 [N=20000] [RUNS=3] scripts/column-history/sync_ir.sh
+# sync する DB の命令数 (cachegrind、 全 thread): 前の版 (既定 v0.40.0。 列の履歴の sync の続きは BASE_TAG=d523b340 = #1088 の head) と
+# この tree を、 回数 N と 2N の差で 1 回あたりにする (3 回の中央値)。
+#   BASE_TAG=v0.40.0 [N=20000] [RUNS=3] [HIST_BASE=1] scripts/column-history/sync_ir.sh
 # Linux (valgrind) で回す。 両方の tree は git archive で作業の場所 (`WORK`、 既定 ~/colhist-sync-ir) に書き出し、 target も分ける
 # (別の tree で target を分け合うと古い成果物で組まれることがある)。 example (`column_history_sync_ir.rs`) は前の版の tree にも写す。
 #
-# - 宣言の無い sync する DB: write (自分の書き込み)・read (`get_by_id`)・recv (受信、 1000 件ずつの pull)・lose (LWW で負ける受信) を両方
-# - 宣言した列 (この tree だけ): recv / lose (最新の 1 つ前に入る) / lose_deep (8 つ前に入る) / at (遅れて届いた後の時点 t の 1 行)
+# - 宣言の無い sync する DB: write (自分の書き込み)・read (`get_by_id`)・recv (受信、 1000 件ずつの pull)・lose (LWW で負ける受信)・
+#   late (削除の後に届く削除より前の書き込み)・fold (名前で畳む 1 回) を両方
+# - 宣言した列: recv / lose (最新の 1 つ前に入る) / lose_deep (8 つ前に入る) / at (遅れて届いた後の時点 t の 1 行) / late / fold。
+#   HIST_BASE=1 なら前の版でも (前の版が sync する DB の宣言を持つ時: d523b340 以後)
 # - 宣言した sync しない列の書き換え (`column_history_ir update`、 両方): sync の版で sync しない列の値段が変わらないこと
 set -euo pipefail
 here=$(cd "$(dirname "$0")/../.." && pwd)
@@ -43,11 +46,15 @@ per_op() {
   printf '%s\n' "${vals[@]}" | sort -n | sed -n "$(( (runs + 1) / 2 ))p"
 }
 echo "# base=$tag this=$(git -C "$here" rev-parse --short HEAD) N=$n runs=$runs (全 thread の命令数 / 1 回)"
-for op in write read recv lose; do
+for op in write read recv lose late fold; do
   echo "nodecl $op: $tag $(per_op "$work/base/target/release/examples/column_history_sync_ir" "$op")  this $(per_op "$work/this/target/release/examples/column_history_sync_ir" "$op")"
 done
-for op in recv lose lose_deep at; do
-  echo "hist   $op: this $(per_op "$work/this/target/release/examples/column_history_sync_ir" "$op" hist)"
+for op in recv lose lose_deep at late fold; do
+  if [ "${HIST_BASE:-0}" = 1 ]; then
+    echo "hist   $op: $tag $(per_op "$work/base/target/release/examples/column_history_sync_ir" "$op" hist)  this $(per_op "$work/this/target/release/examples/column_history_sync_ir" "$op" hist)"
+  else
+    echo "hist   $op: this $(per_op "$work/this/target/release/examples/column_history_sync_ir" "$op" hist)"
+  fi
 done
 for mode in nowal wal; do
   echo "nosync hist update $mode: $tag $(per_op "$work/base/target/release/examples/column_history_ir" update "$mode" hist)  this $(per_op "$work/this/target/release/examples/column_history_ir" update "$mode" hist)"
