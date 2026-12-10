@@ -3042,6 +3042,9 @@ pub mod write_out_hook {
         WrittenOut,
         /// 列の履歴: 本体の書き出しの最後、 tomb.seg の後・履歴の置き場 (`hist/`) を書き出す前
         BeforeHistory,
+        /// 列の履歴 (sync する DB): 消えた行の表 (`hist/gone.log`) と削除の時刻の表 (`hist/dels.log`) を、 `prev.seg` と同じ段で
+        /// 書き出す前 (宣言のある DB で、 本体の書き出しの `prev.seg` の前と、 tomb.seg の前に使い回しの門を閉じた後)
+        BeforeGoneRows,
         /// 列の履歴: DB の写し (`snapshot_export` / `copy_db_dir`) で、 top level の entry を 1 つ写した後
         CopiedEntry,
         /// #731: v15 に移る時、 `gen.seg` を書き出した後 (header に場所の bit と version 15 を書く前)
@@ -32496,6 +32499,10 @@ impl Engine {
         // 列の履歴 (sync する DB): 場所を使い回した他の peer の消えた行は、 写像が作り直されていても (その identity 宛ての書き込みが、
         // 削除を書き戻した新しい死んだ場所を払い出した) 消えた行の鎖に 「消えた」 を足す
         let mut hist_noted = false;
+        // 削除の時刻の表 (2 人以上が別々に消した行の一番古い削除): 当てる前に、 それまでに知っていた削除と一緒に
+        if self.hist.any() {
+            self.hist_note_received_delete(foreign_eid, hlc);
+        }
         if self.hist.any()
             && enchudb_oplog::eid_peer(foreign_eid) != self.peer_id()
             && self.hist.gone_of((enchudb_oplog::eid_peer(foreign_eid), enchudb_oplog::eid_local(foreign_eid))).is_some()
@@ -40733,6 +40740,10 @@ impl Engine {
         // 書いた時だけ (閉じるには 「記録 〜 生かす」 を門に入れ、 その門を prev.seg → entities → gen.seg の書き出しの間閉じる = 使い回しが
         // 3 回の msync を待つ)
         let prev = |k: SegmentKind| matches!(k, SegmentKind::Prev);
+        // 列の履歴を宣言した sync する DB: 使い回しが足した消えた行の表 (`hist/gone.log`) と削除の時刻の表 (`hist/dels.log`) も
+        // `prev.seg` と同じ段で (使い回しは表に足してから `prev.seg` に書き、 tomb.seg を 0 にする)。 使い回しが disk に届いた像には
+        // 表の件も届いている (`prev.seg` の記録と同じ約束。 前は履歴の置き場と一緒に最後に書き出し、 その前の電源断で件を失った)
+        self.sync_gone_rows()?;
         set.flush_where(all || catch_up, prev)?;
         #[cfg(feature = "crashsim")]
         write_out_hook::call(write_out_hook::Phase::PrevWrittenOut);
@@ -40840,6 +40851,9 @@ impl Engine {
             // 書き出しの初めからの記録を、 使い回しを止めたまま書き出した)
             set.flush_where(false, prev)?;
             let _closed = prev_slots.close();
+            // 閉じた門の中の使い回しは全部、 消えた行の表に足し終えている (`prepare_reuse` は表に足してから記録を書き、 門の中で
+            // tomb.seg を 0 にする): 0 にした tomb.seg より先に表を disk へ
+            self.sync_gone_rows()?;
             if prev_slots.take_written() {
                 set.flush_where(false, prev)?;
             }
@@ -40852,6 +40866,18 @@ impl Engine {
             set.flush_where(full, tomb)?;
         }
         Ok(())
+    }
+
+    /// 列の履歴を宣言した sync する DB の、 消えた行の表と削除の時刻の表を fsync する (足した件がある時だけ。 宣言の無い DB は atomic
+    /// 1 回)。
+    #[cfg(not(target_arch = "wasm32"))]
+    fn sync_gone_rows(&self) -> io::Result<()> {
+        if !self.hist.any() {
+            return Ok(());
+        }
+        #[cfg(feature = "crashsim")]
+        write_out_hook::call(write_out_hook::Phase::BeforeGoneRows);
+        self.hist.gone_sync()
     }
 
     /// #656: 書き手が書き出しの門で待った回数 (Tag / Leaf の cell を書こうとして、 その列の門が閉じていた)。 当たっているかを

@@ -8,6 +8,10 @@ license-file = "LICENSE.md"
 authors = ["mutafika"]
 repository = "https://github.com/mutafika/enchudb"
 
+[features]
+# 電源断の模擬 (テスト専用、 tests/column_history_sync.rs の電源断の像)。 engine と oplog の crashsim を引く。
+crashsim = ["enchudb-engine/crashsim", "enchudb-oplog/crashsim"]
+
 [dependencies]
 enchudb-oplog = { path = "../enchudb-oplog" }
 enchudb-engine = { path = "../enchudb-engine" }

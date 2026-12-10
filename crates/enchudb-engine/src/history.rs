@@ -4546,6 +4546,104 @@ pub struct Histories {
     test_remove_mid: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// sync する DB: 場所を使い回した、 他の peer の消えた行 ([`GoneRows`])
     gone: Mutex<GoneRows>,
+    /// sync する DB: 2 人以上が別々に消した行の、 削除の時刻の全部 ([`DeleteTimes`])
+    dels: Mutex<DeleteTimes>,
+}
+
+/// sync する DB の列の履歴: 2 人以上が別々に消した行の、 受けた削除の時刻の全部 (行の identity (書き手の peer, 書き手の番号) → 削除の
+/// HLC の並び)。 削除の版数 (tombstone) は一番新しい削除だけなので、 一番古い削除が届いた時にその行の宣言した列のどれにも値が無かった
+/// (作成より先に削除が届いた行も) と、 その時刻が残らなかった。 削除より前の書き込みが後で届いた時に、 一番古い削除で線を引き、
+/// 足りない削除の entry を足す (`Engine::hist_note_unapplied`)。
+///
+/// 受信の削除ごとに、 その削除とそれまでに知っていた削除 (行の削除の版数 / 退避表 / 使い回した行の表) を足す。 memory には 1 件の行も
+/// 置き (同じ行への削除が並んで届いた時に、 互いの前を見落とさない)、 file に書くのは 2 件以上になった行だけ (1 件なら削除の版数と同じ:
+/// 落ちた後も削除の版数から戻る)。 全 peer が受け取り済みの線が一番新しい削除を越えたら忘れる (その後に届く書き込みは線以下か、 どの
+/// 削除よりも後 = どちらも入らない。 その後に届く新しい削除は、 前の削除の版数を一番古い削除の代わりに足す: 線以下の時刻なので答えは
+/// 同じ)。
+///
+/// 置き場は `hist/dels.log` (列の履歴を宣言した sync する DB だけ): 1 件 32 B (行の peer u32 / 行の番号 u32 / 削除の peer u32 /
+/// logical u32 / wall u64 / 0 u32 / check u32) を足すだけ (write、 fsync は本体の書き出しで)。 忘れた時は書き直す。
+#[derive(Default)]
+pub struct DeleteTimes {
+    /// 行 → (削除の HLC, file に書いたか) を HLC の順に
+    map: HashMap<(u32, u32), Vec<(enchudb_oplog::Hlc, bool)>>,
+    path: Option<PathBuf>,
+    /// fsync していない件がある
+    unsynced: bool,
+}
+
+fn del_record(key: (u32, u32), d: enchudb_oplog::Hlc) -> [u8; GONE_REC] {
+    let mut b = [0u8; GONE_REC];
+    b[0..4].copy_from_slice(&key.0.to_le_bytes());
+    b[4..8].copy_from_slice(&key.1.to_le_bytes());
+    b[8..12].copy_from_slice(&d.peer.to_le_bytes());
+    b[12..16].copy_from_slice(&d.logical.to_le_bytes());
+    b[16..24].copy_from_slice(&d.wall.to_le_bytes());
+    let c = gone_check(&b);
+    b[28..32].copy_from_slice(&c.to_le_bytes());
+    b
+}
+
+impl DeleteTimes {
+    /// 行 `key` に削除 `ds` (0 は飛ばす) を足し、 2 件以上になった行の書いていない件を返す (file に足す分)。
+    fn absorb(&mut self, key: (u32, u32), ds: &[enchudb_oplog::Hlc], from_file: bool) -> Vec<enchudb_oplog::Hlc> {
+        let v = self.map.entry(key).or_default();
+        for &d in ds {
+            if d == enchudb_oplog::Hlc::ZERO {
+                continue;
+            }
+            match v.binary_search_by(|x| x.0.cmp(&d)) {
+                Ok(i) => v[i].1 |= from_file,
+                Err(i) => v.insert(i, (d, from_file)),
+            }
+        }
+        if v.len() < 2 || from_file {
+            return Vec::new();
+        }
+        v.iter_mut().filter(|x| !x.1).map(|x| {
+            x.1 = true;
+            x.0
+        }).collect()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn append(&mut self, key: (u32, u32), ds: &[enchudb_oplog::Hlc]) -> io::Result<()> {
+        use std::io::Write;
+        let Some(p) = &self.path else { return Ok(()) };
+        let mut b = Vec::with_capacity(ds.len() * GONE_REC);
+        for &d in ds {
+            b.extend_from_slice(&del_record(key, d));
+        }
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(p)?;
+        f.write_all(&b)?;
+        self.unsynced = true;
+        Ok(())
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn append(&mut self, _key: (u32, u32), _ds: &[enchudb_oplog::Hlc]) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn rewrite(&mut self) -> io::Result<()> {
+        let Some(p) = self.path.clone() else { return Ok(()) };
+        let mut b = Vec::new();
+        let mut keys: Vec<_> = self.map.iter().filter(|(_, v)| v.len() >= 2).collect();
+        keys.sort_unstable_by_key(|x| *x.0);
+        for (&k, v) in keys {
+            for &(d, _) in v {
+                b.extend_from_slice(&del_record(k, d));
+            }
+        }
+        write_atomic_parts(&p, &[&b])?;
+        for v in self.map.values_mut() {
+            if v.len() >= 2 {
+                v.iter_mut().for_each(|x| x.1 = true);
+            }
+        }
+        self.unsynced = false;
+        Ok(())
+    }
 }
 
 /// sync する DB の列の履歴: 場所を使い回した、 他の peer の消えた行の identity (相手の peer, 相手の番号) → この DB の行の番号
@@ -4683,6 +4781,7 @@ impl Default for Histories {
             #[cfg(test)]
             test_remove_mid: Mutex::new(None),
             gone: Mutex::new(GoneRows::default()),
+            dels: Mutex::new(DeleteTimes::default()),
         }
     }
 }
@@ -4706,9 +4805,27 @@ impl Histories {
             }
         }
         g.path = Some(p);
+        drop(g);
+        // 削除の時刻の表 (`hist/dels.log`、 0.41.0 の DB には無い = 空から)
+        let mut d = self.dels.lock().unwrap_or_else(|p| p.into_inner());
+        if d.path.is_some() {
+            return;
+        }
+        let p = dir.join("hist").join("dels.log");
+        if let Ok(b) = std::fs::read(&p) {
+            for rec in b.chunks_exact(GONE_REC) {
+                if u32::from_le_bytes(rec[28..32].try_into().unwrap()) != gone_check(rec) {
+                    break; // 書きかけの末尾
+                }
+                let u = |o: usize| u32::from_le_bytes(rec[o..o + 4].try_into().unwrap());
+                let del = enchudb_oplog::Hlc { wall: u64::from_le_bytes(rec[16..24].try_into().unwrap()), logical: u(12), peer: u(8) };
+                d.absorb((u(0), u(4)), &[del], true);
+            }
+        }
+        d.path = Some(p);
     }
 
-    /// 消えた行の表の file を消す (宣言を全部外した時)。
+    /// 消えた行の表と削除の時刻の表の file を消す (宣言を全部外した時)。
     pub fn gone_detach(&self) {
         let mut g = self.gone.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(p) = g.path.take() {
@@ -4716,6 +4833,34 @@ impl Histories {
         }
         g.map.clear();
         g.unsynced = false;
+        drop(g);
+        let mut d = self.dels.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(p) = d.path.take() {
+            let _ = std::fs::remove_file(p);
+        }
+        d.map.clear();
+        d.unsynced = false;
+    }
+
+    /// 行 `key` (書き手の peer, 書き手の番号) に届いた削除 `del` と、 それまでに知っていた削除 `known` (行の削除の版数など、 0 = なし)
+    /// を足す ([`DeleteTimes`])。 列の履歴を宣言した sync する DB の受信の削除から。
+    pub fn del_note(&self, key: (u32, u32), del: enchudb_oplog::Hlc, known: enchudb_oplog::Hlc) {
+        let mut d = self.dels.lock().unwrap_or_else(|p| p.into_inner());
+        if d.path.is_none() {
+            return; // 宣言の無い間 (attach の前)
+        }
+        let new = d.absorb(key, &[known, del], false);
+        if !new.is_empty()
+            && let Err(e) = d.append(key, &new)
+        {
+            eprintln!("warning: history: cannot record a delete time ({e}); a write between two deletes of a row may enter its history");
+        }
+    }
+
+    /// 行 `key` の、 知っている削除の全部 (HLC の順。 1 件の行は memory にある間だけ)。
+    pub fn del_times(&self, key: (u32, u32)) -> Vec<enchudb_oplog::Hlc> {
+        let d = self.dels.lock().unwrap_or_else(|p| p.into_inner());
+        d.map.get(&key).map(|v| v.iter().map(|x| x.0).collect()).unwrap_or_default()
     }
 
     /// 他の peer の消えた行 `key` (相手の peer, 相手の番号) は、 この DB の行 `row` (世代 | 場所)、 削除の版数 `tomb`。
@@ -4747,18 +4892,61 @@ impl Histories {
         {
             eprintln!("warning: history: cannot rewrite the removed rows ({e})");
         }
+        drop(g);
+        // 削除の時刻: 一番新しい削除が線以下の行を忘れる (その後に届く書き込みは線以下か、 どの削除よりも後)
+        let mut d = self.dels.lock().unwrap_or_else(|p| p.into_inner());
+        let mut written = false;
+        d.map.retain(|_, v| {
+            let keep = v.last().is_some_and(|x| pack(x.0) > line);
+            written |= !keep && v.iter().any(|x| x.1);
+            keep
+        });
+        if written && let Err(e) = d.rewrite() {
+            eprintln!("warning: history: cannot rewrite the delete times ({e})");
+        }
     }
 
-    /// 書き出し: 消えた行の表の足した件を fsync する。
+    /// 書き出し: 消えた行の表と削除の時刻の表の足した件を fsync する。 本体の書き出しが `prev.seg` と同じ段 (使い回しが 0 にした
+    /// tomb.seg・生きている印より先) と最後に呼ぶ。 lock は fsync の間持たない (使い回しを待たせない): 印を下ろしてから書き出し、
+    /// 失敗したら印を戻す。 印を下ろした後に足した件は印を立て直す (次の書き出しで届く)。
     pub fn gone_sync(&self) -> io::Result<()> {
-        let mut g = self.gone.lock().unwrap_or_else(|p| p.into_inner());
-        if !g.unsynced {
-            return Ok(());
+        fn sync_one(path: Option<PathBuf>) -> io::Result<()> {
+            let Some(p) = path else { return Ok(()) };
+            let f = std::fs::OpenOptions::new().append(true).open(&p)?;
+            f.sync_data()?;
+            #[cfg(all(feature = "crashsim", unix))]
+            enchudb_oplog::crashsim::file_synced(&p);
+            Ok(())
         }
-        if let Some(p) = &g.path {
-            std::fs::OpenOptions::new().append(true).open(p)?.sync_data()?;
+        let take = |unsynced: &mut bool, path: &Option<PathBuf>| -> Option<Option<PathBuf>> {
+            if !*unsynced {
+                return None;
+            }
+            *unsynced = false;
+            Some(path.clone())
+        };
+        let gone = {
+            let mut g = self.gone.lock().unwrap_or_else(|p| p.into_inner());
+            let GoneRows { unsynced, path, .. } = &mut *g;
+            take(unsynced, path)
+        };
+        if let Some(p) = gone
+            && let Err(e) = sync_one(p)
+        {
+            self.gone.lock().unwrap_or_else(|p| p.into_inner()).unsynced = true;
+            return Err(e);
         }
-        g.unsynced = false;
+        let dels = {
+            let mut d = self.dels.lock().unwrap_or_else(|p| p.into_inner());
+            let DeleteTimes { unsynced, path, .. } = &mut *d;
+            take(unsynced, path)
+        };
+        if let Some(p) = dels
+            && let Err(e) = sync_one(p)
+        {
+            self.dels.lock().unwrap_or_else(|p| p.into_inner()).unsynced = true;
+            return Err(e);
+        }
         Ok(())
     }
 
