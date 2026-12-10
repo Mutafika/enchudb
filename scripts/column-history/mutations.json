@@ -748,5 +748,23 @@
   "file": "crates/enchudb-engine/src/history.rs",
   "find": "        if let Some(s) = shared {\n            s.fetch_add(1, Ordering::Relaxed);\n        }\n        std::sync::atomic::fence",
   "replace": "        std::sync::atomic::fence"
+ },
+ {
+  "name": "D1 file が無い / 壊れた宣言で書き手が開くのを断る",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof) => {",
+  "replace": "Err(e) if false => {"
+ },
+ {
+  "name": "D2 WAL の無い宣言で 「きれい」 の印を倒さない",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "            if self.oplog.is_none() {\n                self.himo_reg.mark_index_clean(false);",
+  "replace": "            if false {\n                self.himo_reg.mark_index_clean(false);"
+ },
+ {
+  "name": "D3 版数の無い 「遅くとも」 を列の時計の次にする (壁時計を見ない)",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "None => (h.tick().max(wall), flag::OBSERVED),",
+  "replace": "None => (h.tick(), flag::OBSERVED),"
  }
 ]

@@ -1301,6 +1301,112 @@ mod power_loss {
         assert_eq!(mismatched_cells, 0, "WAL の無い session の flush の後に書いて落ちた像で、 履歴の最新が cell と違う");
     }
 
+    /// WAL の無い session で、 宣言より前の途中の flush が立てた 「きれい」 の印: 宣言で倒す (前は倒れず、 宣言の後に書いて電源が
+    /// 落ちると突き合わせが走らなかった: レビュー 2 回目 D2)。
+    #[test]
+    fn walless_flush_before_declaring_then_power_loss_reconciles() {
+        if alone("power_loss::walless_flush_before_declaring_then_power_loss_reconciles") {
+            return;
+        }
+        let mut mismatched_cells = 0;
+        for seed in 1..=8u64 {
+            let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+            let s = Scratch::new(&format!("walless_d2_{seed}"));
+            let db = s.db();
+            crashsim::start();
+            let _stop = Stop;
+            {
+                let mut eng = Engine::create_with_capacity(db.to_str().unwrap(), 4096).unwrap();
+                eng.define_table("t", ROWS).unwrap();
+                eng.define_himo_in("t", "v", ValueType::Number, 0).unwrap();
+                eng.flush().unwrap();
+                eng.persist_tables().unwrap();
+            }
+            let mut eng = Engine::open_standalone(db.to_str().unwrap()).unwrap();
+            let rows: Vec<EntityId> = (0..ROWS).map(|_| eng.entity_in("t").unwrap()).collect();
+            for &e in &rows {
+                eng.tie_to(e, V, 0u32);
+            }
+            // 途中の flush (宣言の前: 「きれい」 の印を立てる)
+            eng.flush().unwrap();
+            assert_eq!(eng.declare_history(V), Ok(true));
+            let mut rng = Rng(seed | 1);
+            for _ in 0..300 {
+                let e = rows[rng.below(rows.len() as u64) as usize];
+                eng.tie_to(e, V, 1 + rng.below(VALUES - 1) as u32);
+            }
+            let img = s.0.join("img").join("db");
+            crashsim::capture(&db, &img, Mode::Mixed { seed }).unwrap();
+            crashsim::stop();
+            drop(eng);
+            let eng = Engine::open_standalone(img.to_str().unwrap()).unwrap();
+            for &e in &rows {
+                let cell = eng.get(e, V);
+                let last = eng.history(e, V).unwrap().last().and_then(|c| c.value);
+                if last != cell {
+                    mismatched_cells += 1;
+                    eprintln!("seed {seed} row {e:#x}: 履歴の最新 {last:?} と cell {cell:?}");
+                }
+            }
+        }
+        assert_eq!(mismatched_cells, 0, "宣言の前に flush した WAL の無い session で、 履歴の最新が cell と違う");
+    }
+
+    /// 版数の無い cell の突き合わせが足す 「遅くとも X」 は、 本当の書き込みより前の時刻にならない (前は列の時計 + 1 で、 落ちた
+    /// 書き込みの entry より前の時刻を 「遅くとも」 と言った: レビュー 2 回目 D3)。
+    #[test]
+    fn an_observed_time_is_not_before_the_lost_write() {
+        if alone("power_loss::an_observed_time_is_not_before_the_lost_write") {
+            return;
+        }
+        let mut observed = 0;
+        let mut early = Vec::new();
+        for seed in 1..=64u64 {
+            if observed >= 2 * ROWS as usize {
+                break;
+            }
+            let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+            let s = Scratch::new(&format!("d3_{seed}"));
+            let db = s.db();
+            crashsim::start();
+            let _stop = Stop;
+            let rows: Vec<EntityId> = {
+                let eng = create(&db, false);
+                let rows: Vec<EntityId> = (0..ROWS).map(|_| eng.entity_in("t").unwrap()).collect();
+                for &e in &rows {
+                    eng.tie_to(e, V, 0u32);
+                }
+                rows
+            };
+            let mut eng = Engine::open_standalone(db.to_str().unwrap()).unwrap();
+            eng.flush().unwrap();
+            // 書き出した entry より十分後の時刻で書き、 書き出さずに落ちる
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            let mut rng = Rng(seed | 1);
+            for &e in &rows {
+                eng.tie_to(e, V, 1 + rng.below(VALUES - 1) as u32);
+            }
+            let real: Vec<u64> = rows.iter().map(|&e| eng.history(e, V).unwrap().last().unwrap().time).collect();
+            let img = s.0.join("img").join("db");
+            crashsim::capture(&db, &img, Mode::Mixed { seed }).unwrap();
+            crashsim::stop();
+            drop(eng);
+            let eng = Engine::open_standalone(img.to_str().unwrap()).unwrap();
+            for (i, &e) in rows.iter().enumerate() {
+                let h = eng.history(e, V).unwrap();
+                let last = h.last().unwrap();
+                if last.observed && last.value == eng.get(e, V) && eng.get(e, V) != Some(0) {
+                    observed += 1;
+                    if last.time < real[i] {
+                        early.push((seed, e, last.time, real[i]));
+                    }
+                }
+            }
+        }
+        assert!(observed > 0, "前提: 「遅くとも」 を足した像がある");
+        assert!(early.is_empty(), "「遅くとも」 の時刻が本当の書き込みより前: {early:?}");
+    }
+
     #[test]
     fn power_loss_images_without_sync_reconcile() {
         if alone("power_loss::power_loss_images_without_sync_reconcile") {
@@ -2182,6 +2288,49 @@ fn a_declaration_that_cannot_be_opened_is_kept() {
     assert_eq!(eng.history_declarations(), vec![V.to_string()], "宣言が消えた");
     let h: Vec<Option<u64>> = eng.history(e, V).unwrap().iter().map(|c| c.value).collect();
     assert_eq!(h, vec![Some(0), Some(1), Some(2), Some(3)]);
+}
+
+/// 列の file が無い (backup が hist/ を落とした) / 壊れた (magic): 書き手でも開き、 宣言は持ち越して読みは `Unavailable`、
+/// `drop_history` で外して宣言し直せる (前は書き手で二度と開けず、 外す道も無かった: レビュー 2 回目 D1)。
+#[test]
+fn missing_or_damaged_history_files_are_kept_as_a_declaration() {
+    for damage in ["missing", "magic"] {
+        let s = Scratch::new(&format!("d1_{damage}"));
+        let p = s.db();
+        let eng = create(&p, false);
+        let e = eng.entity_in("t").unwrap();
+        for k in 0..4u32 {
+            eng.tie_to(e, V, k);
+        }
+        let id = eng.himo_id(V).unwrap();
+        drop(eng);
+        let seg = p.join("hist").join(format!("{id:04}.seg"));
+        match damage {
+            "missing" => {
+                for n in hist_files(&p) {
+                    std::fs::remove_file(p.join("hist").join(n)).unwrap();
+                }
+            }
+            _ => {
+                let mut b = std::fs::read(&seg).unwrap();
+                b[0..4].copy_from_slice(b"XXXX");
+                std::fs::write(&seg, b).unwrap();
+            }
+        }
+        let eng = reopen(&p);
+        assert_eq!(eng.history_declarations(), vec![V.to_string()], "({damage}) 宣言が消えた");
+        assert!(matches!(eng.history(e, V), Err(HistError::Unavailable)), "({damage})");
+        assert_eq!(eng.get(e, V), Some(3), "({damage}) 今の値");
+        eng.tie_to(e, V, 7u32);
+        assert_eq!(eng.drop_history(V), Ok(true), "({damage}) 外せない");
+        assert_eq!(eng.declare_history(V), Ok(true), "({damage}) 宣言し直せない");
+        eng.tie_to(e, V, 8u32);
+        let h: Vec<Option<u64>> = eng.history(e, V).unwrap().iter().map(|c| c.value).collect();
+        assert_eq!(h.last(), Some(&Some(8)), "({damage}) {h:?}");
+        drop(eng);
+        let eng = reopen(&p);
+        assert_eq!(eng.history(e, V).unwrap().last().unwrap().value, Some(8), "({damage})");
+    }
 }
 
 /// replica は列の履歴を持たない: replica で宣言を断り、 宣言のある DB を replica にするのも断る (レビュー B6)。

@@ -226,6 +226,12 @@ impl Engine {
             // 宣言の時の値を繋いでから登録する (係は登録で動き出す)
             col.catch_up();
             col.write_out(true).map_err(|e| undo(format!("declare_history: {e}")))?;
+            // WAL の無い engine: この session の途中の flush が立てた 「きれい」 の印を倒して書き出す (宣言の後の書き込みは印を倒さない
+            // ので、 その後に落ちると開く時の cell と履歴の突き合わせが走らない: レビュー 2 回目 D2)
+            if self.oplog.is_none() {
+                self.himo_reg.mark_index_clean(false);
+                self.backing.flush_kind(crate::segments::SegmentKind::HimoregData, 0, 16).map_err(|e| undo(format!("declare_history: {e}")))?;
+            }
             // 宣言 (`HIS1`) を書く前に version を上げる (旧 binary に開かせない)。 上げた後・宣言を書く前に落ちても、 次に書き手で
             // 開いた時に宣言が無ければ戻す (`settle_history_version`)
             self.stamp_history_version(true).map_err(|e| undo(format!("declare_history: {e}")))?;
@@ -370,6 +376,7 @@ impl Engine {
     ///   `drop_history` で外せる (レビュー B1)
     /// - 書き手で file を開けない (EMFILE / ENOMEM / EIO 等): 開くのを断る (前は宣言ごと捨てて version を戻し、 一時の失敗で
     ///   履歴を失った: レビュー B3)。 readonly は持ち越して読みを `Unavailable` にする
+    /// - file が無い / 壊れた (NotFound / InvalidData): 書き手でも持ち越して開く (`drop_history` で外せる。 レビュー 2 回目 D1)
     #[cfg(not(target_arch = "wasm32"))]
     fn restore_history_in(&self, decls: Vec<HistDecl>, readonly: bool) -> io::Result<()> {
         let Backing::Segments(set) = &self.backing else { return Ok(()) };
@@ -425,8 +432,21 @@ impl Engine {
                     eprintln!("warning: history of himo {h}: cannot open its files ({e}); history reads are unavailable in this process");
                     self.hist.hold(h, horizon);
                 }
+                // file が無い (backup / 写しが hist/ を落とした) / 壊れた (magic・版・土台の file): 開き直しても通らない。 宣言は持ち越し
+                // (読みは `Unavailable`、 `drop_history` で外して宣言し直せる) て開く (前は書き手で二度と開けなかった: レビュー 2 回目 D1)
+                Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof) => {
+                    eprintln!(
+                        "warning: history of himo {h}: its files are missing or damaged ({e}); the declaration is kept but history reads are unavailable (drop_history, then declare_history again to start a new history)"
+                    );
+                    self.hist.hold(h, horizon);
+                }
                 Err(e) => {
-                    return Err(io::Error::new(e.kind(), format!("history of himo {h}: cannot open its files, refusing to open for writing (try again): {e}")));
+                    return Err(io::Error::new(
+                        e.kind(),
+                        format!(
+                            "history of himo {h}: cannot open its files, refusing to open for writing (fix the cause, e.g. the file descriptor limit, memory or disk errors, and open again; the history is kept): {e}"
+                        ),
+                    ));
                 }
             }
         }
@@ -533,11 +553,14 @@ impl Engine {
             }
             let _ = h.rebase();
         }
+        // 時刻の分からない 「遅くとも」 は、 列の時計の次と開いた時の壁時計の遅い方 (本当の書き込みは開く前: 列の時計は落ちた entry の
+        // 時刻まで進んでいないことがある。 前は列の時計の次で、 本当の書き込みより前の時刻を 「遅くとも」 と言った: レビュー 2 回目 D3)
+        let wall = history::pack(Hlc { wall: now_ms(), logical: 0, peer: 0 });
         for (slot, eid, value, at, deleting) in appends {
             let (time, mut extra) = match at {
                 Some(x) if x & OBSERVED_AT != 0 => (x & !OBSERVED_AT, flag::OBSERVED),
                 Some(x) => (x, 0),
-                None => (h.tick(), flag::OBSERVED),
+                None => (h.tick().max(wall), flag::OBSERVED),
             };
             if deleting {
                 extra |= flag::DELETE;
