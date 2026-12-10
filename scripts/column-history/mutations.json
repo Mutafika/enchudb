@@ -814,5 +814,167 @@
   "file": "crates/enchudb-engine/src/history.rs",
   "find": "        let lo = (self.boundary() >> self.shift).max(hi.saturating_sub(MAX_SECTIONS - 1));",
   "replace": "        let lo = (self.boundary() >> self.shift).max(hi.saturating_sub(MAX_SECTIONS - 1)) + 1;"
+ },
+ {
+  "name": "sync: LWW で負けた書き込みを履歴に入れない",
+  "file": "crates/enchudb-engine/src/engine.rs",
+  "find": "                self.hist_note_lost(local, himo_id, Some(value), hlc);",
+  "replace": "                let _ = value;"
+ },
+ {
+  "name": "sync: LWW で負けた外しを履歴に入れない",
+  "file": "crates/enchudb-engine/src/engine.rs",
+  "find": "                self.hist_note_lost(local, himo_id, None, hlc);",
+  "replace": "                let _ = hlc;"
+ },
+ {
+  "name": "sync: 消えた行への別の peer の削除を足さない",
+  "file": "crates/enchudb-engine/src/engine.rs",
+  "find": "                self.hist_note_dead_delete(local, hlc);",
+  "replace": "                let _ = hlc;"
+ },
+ {
+  "name": "sync: 順に peer を入れない (同じ時刻は届いた順)",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "                        disordered = (time, peer) < (le.time, le.peer);",
+  "replace": "                        disordered = time < le.time;"
+ },
+ {
+  "name": "sync: 繋ぎ直しの並びに peer を入れない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        items.sort_by_cached_key(|&(eid, t, idx)| (first_time[&eid], eid, t, peer_of(idx), idx));",
+  "replace": "        items.sort_by_cached_key(|&(eid, t, idx)| (first_time[&eid], eid, t, idx, peer_of(idx)));"
+ },
+ {
+  "name": "sync: 同じ (時刻, peer, 値) を落とさない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "                            if f.value == v && f.flags & flag::OBSERVED == 0 && extra & flag::OBSERVED == 0 {",
+  "replace": "                            if false {"
+ },
+ {
+  "name": "sync: 値の変わらない書き込みを落とす (sync しない列と同じ)",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "                if !sync && le.value == v && extra & flag::BASE == 0 && time >= le.time {",
+  "replace": "                if le.value == v && extra & flag::BASE == 0 && time >= le.time {"
+ },
+ {
+  "name": "sync: 繋ぎ直しで値の変わらない entry を外す (sync しない列と同じ)",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "                let dup = if sync {",
+  "replace": "                let dup = if false {"
+ },
+ {
+  "name": "sync: 鎖の途中に入れる時、 入れた entry の prev を前に繋がない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        nx.prev = q.0 + 1;",
+  "replace": "        nx.prev = NONE;"
+ },
+ {
+  "name": "sync: 鎖の途中に入れる時、 後ろの深さを上げない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "            ce.depth = q.1.depth + 1;",
+  "replace": "            ce.depth = q.1.depth;"
+ },
+ {
+  "name": "sync: 鎖の途中に入れた後、 頭の写しを置き直さない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        self.set_head(slot, q.0 + 1, Some(&q.1))?;\n        Ok(true)",
+  "replace": "        Ok(true)"
+ },
+ {
+  "name": "sync: 値の行集合の差分を外さない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "                dk.remove(d);",
+  "replace": "                let _ = &dk;"
+ },
+ {
+  "name": "sync: 値の行集合の差分を足さない (時刻の戻る entry)",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "                dk.push(d, kmin);",
+  "replace": "                let _ = (&dk, kmin);"
+ },
+ {
+  "name": "sync: 差分を外した時に後ろの控えを捨てない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "                if self.snaps.last().is_some_and(|(i, _)| *i > p) {\n                    self.snaps.retain(|(i, _)| *i <= p);\n                }",
+  "replace": ""
+ },
+ {
+  "name": "sync: log から読んだ差分に peer を戻さない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "            x.peer = self.valid(x.idx_in >> 1).map_or(0, |e| e.peer);",
+  "replace": "            x.peer = 0;"
+ },
+ {
+  "name": "sync: 遅れて届いた削除の後ろの書き込みを外さない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "            for i in later {\n                let c = self.flags_cell(i);",
+  "replace": "            for i in later.into_iter().take(0) {\n                let c = self.flags_cell(i);"
+ },
+ {
+  "name": "sync: 確定の線を受け取り済みの線にしない (列の時計)",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        if self.is_sync() {\n            return self.fixed();\n        }",
+  "replace": ""
+ },
+ {
+  "name": "sync: 確定済みの線以下の時刻を線の直後に寄せない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        let (time, extra) = if sync && extra & flag::BASE == 0 && time <= self.fixed() { (self.fixed() + 1, extra | flag::OBSERVED) } else { (time, extra) };",
+  "replace": ""
+ },
+ {
+  "name": "sync: 確定済みの線以下の負けた書き込みも入れる",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "        let t = history::pack(hlc);\n        if t <= h.fixed() {\n            return;\n        }",
+  "replace": "        let t = history::pack(hlc);"
+ },
+ {
+  "name": "sync: 受け取り済みの線を詰めた時刻ちょうどにする (同じ ms の peer の大きい record を確定に入れる)",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "        let t = history::pack(line).saturating_sub(1);",
+  "replace": "        let t = history::pack(line);"
+ },
+ {
+  "name": "sync: client が受け取り済みの線を履歴に置かない",
+  "file": "crates/enchudb-sync/src/sync.rs",
+  "find": "            self.engine.set_history_received_line(line);",
+  "replace": "            let _ = line;"
+ },
+ {
+  "name": "sync: client が古い履歴を捨てる求めを当てない",
+  "file": "crates/enchudb-sync/src/sync.rs",
+  "find": "            self.engine.apply_history_trim_requests(&trims);",
+  "replace": "            let _ = trims;"
+ },
+ {
+  "name": "sync: 取り直しで始まりを進めない",
+  "file": "crates/enchudb-sync/src/sync.rs",
+  "find": "            self.engine.history_restart_at(batch.as_of);",
+  "replace": ""
+ },
+ {
+  "name": "sync: ホストが忘れてよい線を履歴に置かない",
+  "file": "crates/enchudb-transport/src/host.rs",
+  "find": "                self.engine.set_history_received_line(f);",
+  "replace": "                let _ = f;"
+ },
+ {
+  "name": "sync: ホストが古い履歴を捨てる求めを配らない",
+  "file": "crates/enchudb-transport/src/host.rs",
+  "find": "                out.extend_from_slice(&encode_history_trims(&host.engine.history_trim_requests()));",
+  "replace": "                out.extend_from_slice(&encode_history_trims(&[]));"
+ },
+ {
+  "name": "sync: ホストで捨てる時に求めを置かない",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "            h.request_trim(t);\n            let at = t.min(h.fixed());",
+  "replace": "            let at = t.min(h.fixed());"
+ },
+ {
+  "name": "sync: 削除優先で捨てた書き込みも履歴に入れる (消えた行)",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "        // 削除優先: 消した行 / 削除より古い書き込み\n        if self.slot_is_dead(local) {\n            return;\n        }",
+  "replace": ""
  }
 ]

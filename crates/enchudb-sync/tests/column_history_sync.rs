@@ -68,6 +68,8 @@ impl Peer {
         let eng = Engine::concurrentize_with_oplog(e, CAP).unwrap();
         eng.set_peer_id(id);
         assert_eq!(eng.declare_history(COL), Ok(true), "sync する DB で履歴を宣言できない");
+        // 値の行集合の控えを小さい間隔で (差分を外す / 足す時に控えを捨てる道を通す)
+        eng.history_set_kmin(COL, 2).unwrap();
         let transport: Arc<dyn Transport> = Arc::new(InMemoryTransport::new());
         let syncer = Syncer::new(eng.clone(), transport.clone());
         Peer { eng, transport, syncer, _dir: Dir(path) }
@@ -95,8 +97,7 @@ impl Peer {
 
     /// 書き手の行 `world` のこの peer での eid。
     fn row(&self, world: EntityId) -> EntityId {
-        let l = self.eng.resolve_remote_eid_existing(world).expect("行が届いていない");
-        l
+        self.eng.resolve_remote_eid_existing(world).expect("行が届いていない")
     }
 
     fn at(&self, world: EntityId, t: u64) -> At {
@@ -310,7 +311,6 @@ fn a_restart_moves_the_start() {
     b.receive(3, &[tie(h(base + 50, 0, 3), 3, world, hid, 2)]);
     assert_eq!(b.at(world, start).value, Some(1));
     assert_eq!(b.eng.get(b.row(world), COL), Some(2));
-    let _ = untie;
 }
 
 /// 書き込みの交ざった列 (書き手 1 と 3、 同じ行)。 `peers_that_receive_..` と同じ形を長くした物。
@@ -326,7 +326,12 @@ fn interleaved(world: EntityId, hid: u16, base: u64) -> (Vec<WireRecord>, Vec<Wi
         if i % 5 == 4 {
             c.push(tie(h(base + 10 * i, 0, 3), 3, world, hid, v + 200)); // 書き手 1 と同じ (wall, logical)
         }
+        if i % 7 == 6 {
+            c.push(untie(h(base + 10 * i + 7, 0, 3), 3, world, hid)); // 外す (負けて届く物もある)
+        }
     }
+    // 書き手の record は HLC の順に届く
+    c.sort_by_key(|r| r.hlc);
     (a, c)
 }
 
@@ -385,9 +390,11 @@ fn the_answers_survive_a_reopen() {
     let before: Vec<At> = {
         let b = Peer::create(path.clone(), 2);
         let (a, c) = interleaved(world, b.hid(), base);
-        b.receive(3, &c);
-        let _ = b.eng.pull_at(COL, 1, times[30]);
-        b.receive(1, &a);
+        b.receive(3, &c[..c.len() / 2]);
+        for v in [0u64, 1, 2, 3, 100, 101, 102, 103, 200, 201, 202, 203] {
+            let _ = b.eng.pull_at(COL, v, times[30]);
+        }
+        b.receive(1, &a[..a.len() / 2]);
         let r: Vec<At> = times.iter().map(|&t| b.at(world, t)).collect();
         std::mem::forget(b._dir); // 閉じても消さない
         r
@@ -395,11 +402,20 @@ fn the_answers_survive_a_reopen() {
     let b = Peer::open(path, 2);
     let after: Vec<At> = times.iter().map(|&t| b.at(world, t)).collect();
     assert_eq!(before, after);
+    // 開き直した後に残りを受ける (log から読む値の行集合に、 時刻の戻る entry の差分の直しを足す)
+    let (a, c) = interleaved(world, b.hid(), base);
+    b.receive(3, &c[c.len() / 2..]);
+    b.receive(1, &a[a.len() / 2..]);
     let r = Peer::new("reopen-ref", 4);
     let (a, c) = interleaved(world, r.hid(), base);
     r.receive(1, &a);
     r.receive(3, &c);
     assert_same_answers(&b, &r, world, &times);
+    for v in [0u64, 1, 2, 3, 100, 101, 102, 103, 200, 201, 202, 203] {
+        for &t in times.iter().step_by(2) {
+            assert_eq!(b.eng.pull_at(COL, v, t).unwrap().len(), r.eng.pull_at(COL, v, t).unwrap().len(), "開き直した後の値 {v} の時点 {t} の行集合が違う");
+        }
+    }
 }
 
 /// `Syncer` の取り直し (書き手の state) を受けた peer は、 宣言した列の始まりを state の `as_of` へ進める。
@@ -420,4 +436,49 @@ fn a_bootstrap_restarts_the_history_at_its_as_of() {
     assert_eq!(start, pack(out.as_of));
     let row = b.row(e);
     assert_eq!(b.eng.value_at(row, COL, start).unwrap().value, Some(5), "始まりの値は state の値");
+}
+
+/// 場所の使い回し: 消えた行 (書き手 1 の行) の場所を新しい行が使った後に、 前の住人宛ての遅い書き込みが届いても、 新しい行の履歴には
+/// 入らない (受信の照合の後に足す)。 前の住人の履歴も変わらない (削除優先で捨てる)。
+#[test]
+fn a_late_write_to_a_previous_resident_does_not_enter_the_new_rows_history() {
+    let path = tmp_path("reuse");
+    cleanup(&path);
+    // 枠 4 の表 + 残りの eid を全部持つ表 (表が枯れると、 消えた行の場所を使い回す)
+    let mut e = Engine::create_with_capacity(&path, 4096).unwrap();
+    e.define_table("notes", 4).unwrap();
+    e.define_himo_in("notes", "note", ValueType::Number, 0).unwrap();
+    e.enable_sync_tables().unwrap();
+    let rest = e.remaining_eid_capacity();
+    if rest > 0 {
+        e.define_table("pad", rest).unwrap();
+    }
+    let eng = Engine::concurrentize_with_oplog(e, CAP).unwrap();
+    eng.set_peer_id(2);
+    eng.declare_history(COL).unwrap();
+    let transport: Arc<dyn Transport> = Arc::new(InMemoryTransport::new());
+    let b = Peer { eng: eng.clone(), transport: transport.clone(), syncer: Syncer::new(eng.clone(), transport.clone()), _dir: Dir(path) };
+    let hid = b.hid();
+    let world = enchudb_oplog::make_eid(1, 0);
+    let base = now_ms() + 5_000;
+    let p = |t: u64| pack(h(t, 0, 0));
+    b.receive(1, &[tie(h(base, 0, 1), 1, world, hid, 1), delete(h(base + 20, 0, 1), 1, world)]);
+    let gone_slot = b.eng.eid_slot(b.row(world));
+    // 表を埋めて場所を使い回させる (枠 4 の表に自分の行を足し続ける)
+    let mut mine = Vec::new();
+    for v in 0..4u32 {
+        let Ok(r) = b.eng.entity_in("notes") else { break };
+        b.eng.tie_to(r, COL, 100 + v);
+        b.eng.oplog_commit();
+        mine.push(r);
+    }
+    let reused: Vec<EntityId> = mine.iter().copied().filter(|&r| b.eng.eid_slot(r) == gone_slot).collect();
+    assert!(!reused.is_empty(), "前提: 消えた行の場所を使い回した");
+    let new_row = *reused.last().unwrap();
+    let before = b.eng.history(new_row, COL).unwrap();
+    // 前の住人宛ての遅い書き込み (削除より前の時刻) と、 削除の後の時刻の書き込み
+    b.receive(3, &[tie(h(base + 10, 0, 3), 3, world, hid, 7), tie(h(base + 30, 0, 3), 3, world, hid, 8)]);
+    assert_eq!(b.eng.history(new_row, COL).unwrap(), before, "前の住人宛ての書き込みが新しい行の履歴に入った");
+    assert_eq!(b.eng.get(new_row, COL), before.last().unwrap().value);
+    let _ = p;
 }

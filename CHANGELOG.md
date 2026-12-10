@@ -3,6 +3,76 @@
 EnchuDB の主要 release ごとの変更を時系列で記録。 0.x 段階につき **semver 厳密
 ではない**が、 patch (z) は非 breaking、 minor (y) は API/format 変更を含む方針。
 
+## Unreleased
+
+列の履歴を sync する DB (ホストも) で使えるようにする。 **sync する DB で履歴を宣言すると file version 17** になり 0.40.0 以前の
+binary で開けない (戻す手順は下の 「互換」)。 宣言の無い DB は 1 byte も変わらず、 oplog・record の wire 形式も 0.40.0 と同じ。
+ホストの pull の返事は、 この版の client が求めた時だけ後ろに古い履歴を捨てる求めが付く (0.40.0 以前の client / ホストとの返事の形は
+変わらない)。
+
+### Added: sync する DB の列の履歴
+
+`enable_sync_tables` (schema は `enable_sync`) の後に宣言した列は、 履歴を 「書き手の HLC の順の書き込みの集まり」 として持つ。
+時点 t の値は t 以前で一番新しい書き込みで、 同じ書き込みの集まりを受けた peer は届いた順によらず同じ答え (`value_at` /
+`versions` / `pull_at`) を返す。
+
+- 受けた書き込みは record の書き手の HLC で刻む (受けた時刻ではない)。 順は (wall, logical, 書き手の peer)。 同じ (wall, logical) の
+  別の peer の書き込みも peer の順で 1 つに決まる
+- LWW で負けた書き込み・外しも履歴に入る (cell は変えない、 時点 t の答えは負けた書き込みも見る)。 同じ record の再配送・再生は重複で
+  落ちる
+- 削除優先で捨てた書き込み (消した行宛て = 受信が捨てる物) は入らない。 削除より後の時刻の書き込みが削除より先に届いた peer では、
+  削除が届いた時にその書き込みを履歴から外す。 2 人が別々に消した行は両方の削除が版に入る。 削除より前の時刻の書き込みが削除の後に
+  届いた peer では捨てる (決めたこと) ので、 その書き込みから削除までの間だけは、 受けた順で答えが違いうる
+- 値の変わらない書き込みも版になる (sync しない列は落とす): 間に後から別の peer の書き込みが届くと変更になるので、 落とすと届いた
+  順で答えが割れる。 `versions` には同じ値の版が並びうる (SQL:2011 の、 同じ値の UPDATE が版を作るのと同じ)
+- 確定の線 (`Engine::history_clock` / schema の `history_now_ms`) は **全 peer が受け取り済みの線** (ホストの削除を忘れてよい線、
+  client はホストから受けた線)。 線を受けるまでは履歴の始まり。 線以下の時刻の答えは後から変わらない: 線を配った後に届いた線以下の
+  時刻の書き込み (戻ってきた client など) は、 LWW で勝てば今の値に当てて履歴は線の直後に 「遅くとも」 (`observed`) で置き、
+  負ければ履歴に入れない。 自分で組んだ形の sync は `Engine::set_history_received_line(hlc)` で線を置く
+- 古い履歴を捨てる (`delete_history_before`): ホストで呼ぶと求めを列に置き、 ホストは pull の返事で client に配る。 各 peer は
+  min(求め, 全 peer が受け取り済みの線) まで捨て、 線が進むたびにその先まで捨て直す。 client で呼んだ求めは配らない (その client
+  だけ)。 長く来ない client はホストの忘れてよい線と同じ扱い (線を止めず、 戻ったら取り直し)
+- 取り直し (truncation → state) を受けた peer は、 宣言した列の始まりを state の `as_of` へ進める (それより前は
+  `BeforeHistoryStart` / `TooOld`: 届かなかった書き込みの分の穴を答えない)。 ホストが client の state を受けた時も同じ
+- 宣言は peer ごと (`tables` の `HIS1`、 揃える仕組みは作らない)。 宣言した peer は、 宣言より前の時刻の書き込みが後から届いても
+  履歴に入れない (勝つ物は始まりの直後に 「遅くとも」)
+- engine の API: `set_history_received_line` / `history_received_line` / `history_trim_requests` / `apply_history_trim_requests` /
+  `history_restart_at`。 `Transport::history_trims` (default は空)
+- 列ごとの宣言 (`enable_sync_tables`) は宣言より先: 宣言した後の `enable_sync_tables` は今まで通り断る
+
+### 形 (wire / file)
+
+- 履歴の entry (64 B) の空き 48..52 に書き手の peer (u32)、 heads の写し (48 B) の eid の後ろの空き 12..16 に同じ。 sync しない列は
+  0 のまま (0.40.0 と同じ byte)。 列の header の 128.. に、 全 peer が受け取り済みの線・古い履歴を捨てる求め・取り直しで進めた始まり
+  (0.40.0 では 0)。 値の行集合の log に差分を外す件 (kind 5、 sync する列だけ)
+- **file version 17**: 列の履歴を宣言した sync する DB。 0.40.0 は sync する DB の宣言を持ち越すだけ (読みは `Unavailable`) で、
+  開いている間の書き込みを履歴に足さずに宣言を残すので、 次にこの版で開くとその間の書き込みの抜けた履歴を気づかずに答える。 それで
+  開かせない。 控え (header の 108) と戻し方は v16 と同じ (宣言を全部外すと宣言の前の version へ)。 sync しない DB の宣言は v16 のまま
+- ホストの pull (`POST /v2/pull`): client が query に `hist=1` を付けた時だけ、 返事の後ろ (`[配り終えの線][忘れてよい線]`) に印の
+  byte (0 / `STALE`) を必ず置き、 その後ろに古い履歴を捨てる求めの列 (`[数 u32]([名前の長さ u16][名前][時刻 u64])*`) を付ける。
+  付けない client (0.40.0 以前) への返事は今まで通り。 0.40.0 以前のホストは `hist` を読まずに今まで通りの返事を返す (この版の
+  client は求めを受けないだけ: 線は今まで通りの忘れてよい線から取る)
+
+### 互換
+
+- 宣言の無い DB: file・WAL・record・ホストの返事 (`hist=1` を付けない client) は 0.40.0 と同じ。 0.40.0 の peer / ホストと混ぜて
+  動く (sync の動きは今まで通り)
+- 宣言した sync する DB を 0.40.0 に戻す: 宣言を全部 `drop_history` してから閉じる (v16 と同じ手順)
+- 0.40.0 の client (`hist=1` を付けない) とこの版のホスト: client は捨てる求めを受けないだけ (0.40.0 の client は sync する DB で
+  宣言できない)。 この版の client と 0.40.0 のホスト: client は捨てる求めを受けない (自分で `delete_history_before` を呼べば、
+  min(t, 線) まで捨てる)。 線は両方の版の返事にある
+
+### 外す物 (この版では作らない)
+
+- 名前で束ねた行 (`pkformer` / `Alias` / #612 の別名) と改名の分けの値の付け替え: 今まで通り 「遅くとも」 の entry (時刻は列の
+  時計)。 束ねた後の行の履歴は、 束ねる前の両方の書き込みを書き手の HLC の順には持たない (届いた順で答えが割れうる)
+- 新しく加わった peer への昔の履歴の配り (履歴の state)。 取り直しを受けた peer は始まりが進む
+- replica (`set_replica_mode`) は今まで通り断る。 Leaf の列、 語を回収する DB の Tag の列、 packed / memory、 wasm も 0.40.0 と同じ
+
+### 値段
+
+(測りの後に足す)
+
 ## 0.40.0 — 2026-12-10
 
 minor。 列の履歴 (system-versioned の列、 sync しない DB だけ) を足す (#1083)。 **履歴を宣言した DB だけ file version 16** になり

@@ -36,6 +36,8 @@ fn db(path: &str, peer: PeerId) -> Arc<Engine> {
     let e = Engine::open_concurrent_with_oplog(path, 16 << 20).unwrap();
     e.set_peer_id(peer);
     assert_eq!(e.declare_history_with_sections(V, 4), Ok(true));
+    // 値の行集合の控えを小さい間隔で (差分を外す / 足す時に控えを捨てる道を通す)
+    e.history_set_kmin(V, 2).unwrap();
     e
 }
 
@@ -124,12 +126,12 @@ fn host_and_clients_keep_the_same_history_of_concurrent_writes() {
         for _ in 0..(rng.next() % 4) {
             let k = (rng.next() % u64::from(ROWS)) as u32;
             let v = (rng.next() % 5) as u32;
-            if rng.next() % 2 == 0 { c1.set(k, v) } else { c2.set(k, v) }
+            if rng.next().is_multiple_of(2) { c1.set(k, v) } else { c2.set(k, v) }
         }
         // 時点 t の値の行集合を途中で見る (並びを作ってから、 時刻の戻る entry を差分で直す道を通す)
         if round % 7 == 3 {
             for e in [&host_eng, &c1.eng, &c2.eng] {
-                let _ = e.pull_at(V, (rng.next() % 5) as u64, pack(Hlc { wall: u64::MAX >> 21, logical: 0, peer: 0 }));
+                let _ = e.pull_at(V, rng.next() % 5, pack(Hlc { wall: u64::MAX >> 21, logical: 0, peer: 0 }));
             }
         }
         match rng.next() % 3 {

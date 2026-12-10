@@ -2287,6 +2287,7 @@ impl HistCol {
     }
 
     /// 足す entry の糸と印を決める (場所 `slot` の鎖を読む)。 足さない (同じ書き込み / 値が変わらない) なら None。
+    #[allow(clippy::too_many_arguments)]
     fn plan(&self, slot: u32, eid: u32, v: u64, time: u64, peer: u32, extra: u32, absent: bool) -> Option<Plan> {
         let sync = self.is_sync();
         let hc = self.head_copy(slot);
@@ -4253,7 +4254,8 @@ impl HistCol {
         let b0 = cur.map_or(0, |c| c.boundary >> self.shift);
         let mut h = self.horizon();
         // identity ごとの捨てる中の最新: 鎖の順 ((時刻, peer, 位置)。 sync しない列の peer は 0)
-        let mut latest: HashMap<u32, ((u64, u32, u64), BaseRec), std::hash::BuildHasherDefault<U64Hash>> = HashMap::default();
+        type ChainKey = (u64, u32, u64);
+        let mut latest: HashMap<u32, (ChainKey, BaseRec), std::hash::BuildHasherDefault<U64Hash>> = HashMap::default();
         let mut k = b0;
         let mut dropped_entries = 0u64;
         while (k + 1) << self.shift <= linked {

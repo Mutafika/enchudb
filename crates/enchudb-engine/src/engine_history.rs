@@ -59,10 +59,9 @@ impl Engine {
         }
         if h.is_sync() {
             // sync する DB の列: 順は (時刻, 書き手の peer)。 cell に当てる書き込み (LWW の勝ち) が確定済みの線 (始まり / 全 peer が
-            // 受け取り済みの線) 以下の時刻なら、 確定した区間は変えずに線の直後に 「遅くとも」 で置く (cell = 履歴の最新を保つ)
+            // 受け取り済みの線) 以下の時刻なら、 確定した区間は変えずに線の直後に 「遅くとも」 で置く (cell = 履歴の最新を保つ。
+            // 寄せるのは `note_raw_by`)
             let peer = if hlc == Hlc::ZERO || hlc == HIST_NO_TIME { 0 } else { hlc.peer };
-            let f = h.fixed();
-            let (time, extra) = if time <= f { (f + 1, extra | flag::OBSERVED) } else { (time, extra) };
             if h.note_raw_by(slot, eid, value, time, extra, peer).is_err() {
                 self.record_fault(FaultKind::DiskSpace, "history: cannot grow the history segment — the change is not in the history");
             }
