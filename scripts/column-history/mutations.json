@@ -1128,15 +1128,27 @@
   "replace": "        if d.path.is_none() {\n            return; // 宣言の無い間 (attach の前)\n        }\n        let new = d.absorb(key, &[known, del], false);\n        d.map.retain(|_, v| v.len() >= 2);"
  },
  {
-  "name": "sync 3: 本体の書き出しで gone.log を prev.seg の段で書き出さない",
-  "file": "crates/enchudb-engine/src/engine.rs",
-  "find": "        self.sync_gone_rows()?;\n        set.flush_where(all || catch_up, prev)?;",
-  "replace": "        set.flush_where(all || catch_up, prev)?;"
- },
- {
   "name": "sync 3: tomb.seg の前に使い回しの門を閉じた後に gone.log を書き出さない",
   "file": "crates/enchudb-engine/src/engine.rs",
-  "find": "            let _closed = prev_slots.close();\n            // 閉じた門の中の使い回しは全部、 消えた行の表に足し終えている (`prepare_reuse` は表に足してから記録を書き、 門の中で\n            // tomb.seg を 0 にする): 0 にした tomb.seg より先に表を disk へ\n            self.sync_gone_rows()?;\n",
+  "find": "            let _closed = prev_slots.close();\n            // 列の履歴を宣言した sync する DB: 消えた行の表 (`hist/gone.log`) と削除の時刻の表 (`hist/dels.log`) を、 0 にした tomb.seg\n            // より先に disk へ。 閉じた門の中の使い回しは全部、 表に足し終えている (`prepare_reuse` は表に足してから記録を書き、 門の中で\n            // tomb.seg を 0 にする)。 表に足すのは前の住人の削除の版数がある時だけで、 その使い回しは tomb.seg を書き換えるのでここを\n            // 素通りしない (早く返るのは tomb.seg に書く物の無い時)。 生きている印・場所の世代はこの後 (`close_deletes` の後) に書き出す:\n            // 使い回しの届いた像には表の件も届いている (`prev.seg` の記録と同じ約束。 前は履歴の置き場と一緒に最後に書き出した)\n            self.sync_gone_rows()?;\n",
   "replace": "            let _closed = prev_slots.close();\n"
+ },
+ {
+  "name": "sync 3: WAL の再生が使い回しをやり直す時に消えた行の表に足さない",
+  "file": "crates/enchudb-engine/src/engine.rs",
+  "find": "                if !ids.is_empty() && self.hist.any() {\n                    self.hist_note_gone_ids(&ids, prev_row, tomb);\n                }\n",
+  "replace": ""
+ },
+ {
+  "name": "sync 3: sidecar の書き出し (consumer の周期) の前に消えた行の表を書き出さない",
+  "file": "crates/enchudb-engine/src/engine.rs",
+  "find": "                if let Err(e) = self.sync_gone_rows() {\n                    moved_ok = false;\n                    self.warn_persist_failure_rate_limited(&e);\n                }\n",
+  "replace": ""
+ },
+ {
+  "name": "sync 3: sidecar の書き出し (`persist_tables`) の前に消えた行の表を書き出さない",
+  "file": "crates/enchudb-engine/src/engine.rs",
+  "find": "        self.sync_gone_rows()?;\n        self.persist_tables_file()?;",
+  "replace": "        self.persist_tables_file()?;"
  }
 ]

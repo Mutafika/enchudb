@@ -1069,7 +1069,8 @@ fn a_fold_after_the_received_line_keeps_the_true_times() {
 /// 場所を使い回した後の本体の書き出しの途中で電源が落ちた像 (page cache を失う) を開き、 削除より前の遅れた書き込みを受ける: 消えた
 /// 行の鎖に入る (時刻の順に受けた peer と同じ答え)。 前は `hist/gone.log` を本体の書き出しの最後 (履歴の置き場と一緒) まで書き出さず、
 /// 使い回し (gen.seg / prev.seg / entities / tomb.seg) だけが届いた像で件を失った。 使い回しは書き出しの前と、 書き出しの途中
-/// (`prev.seg` の段の後 = tomb.seg の前の段で表を書き出す形) の 2 つ。
+/// (`prev.seg` の段の後) の 2 つ。 像は表を書き出す前の段と本体の書き出しの途中。 表を書き出す前の
+/// 像では、 WAL の再生が使い回しをやり直す所 (`redo_reuse_eviction`) で表の件を戻す。
 #[cfg(all(feature = "crashsim", unix))]
 #[test]
 fn a_late_write_after_a_reuse_survives_power_loss() {
@@ -1103,6 +1104,7 @@ fn a_late_write_after_a_reuse_survives_power_loss() {
     let times: Vec<u64> = (0..=45).step_by(2).map(|d| pack(h(base + d, 0, 0))).collect();
     // (像を撮る段, その段の何回目か, 使い回しを書き出しの途中 (`prev.seg` の段の後) でするか)
     let cases = [
+        (Phase::BeforeGoneRows, 1, false),
         (Phase::BeforeGoneRows, 2, false),
         (Phase::DeletesClosed, 1, false),
         (Phase::BeforeVersions, 1, false),
