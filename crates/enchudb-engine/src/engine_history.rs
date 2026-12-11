@@ -306,6 +306,22 @@ impl Engine {
         }
     }
 
+    /// きれいに閉じなかった後に開く時 (宣言した列を開いた後、 `.eidmap` を読む前): `prev.seg` の書き出していない使い回しの記録 `records`
+    /// のうち翻訳した行の物を、 消えた行の表に戻す。 記録は 「identity (相手の peer, 相手の番号) は行 `gone` で、 削除の版数 `tomb`」
+    /// で、 使い回しが disk に届いたかによらず正しい。 表の件は使い回す時に足すが、 書き出す前に電源が落ちると失う: 使い回しの記録
+    /// が届いた像 (開く時の写像の見分け `prev_evicted` が写像を外す像も、 WAL の再生がやり直す前に外れている像も) で戻す。 書き出し
+    /// 済みの周期の記録は、 sidecar の書き出しの頭で表を書き出してある。
+    pub(super) fn hist_restore_gone_rows(&self, records: &[(u32, crate::prev_slots::PrevRecord)]) {
+        if !self.hist.any() || !self.hist_sync() {
+            return;
+        }
+        for (_, r) in records {
+            if r.kind == crate::prev_slots::PrevKind::Translated {
+                self.hist_note_gone_ids(&[(r.peer, r.number)], r.gone, r.tomb);
+            }
+        }
+    }
+
     /// 名前で束ねる時 (`merge_entity_into`、 sync する DB の宣言した列): 消える行 `s` の書き込みを残る行 `d` の鎖へ 1 件ずつ写す
     /// (遅れて届いた書き込みを何件かまとめて当てるのと同じ: 鎖の途中に入る)。 束ねた行の履歴は 2 つの identity の書き込みを書き手の
     /// HLC の順に合わせた物 (束ねを知る時は peer ごとに違う。 名前で最初から束ねた peer では消える側の行が一度も無い)。 写さないのは

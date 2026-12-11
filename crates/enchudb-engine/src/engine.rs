@@ -17585,6 +17585,10 @@ impl Engine {
         }
         // review946c [A]: 書き出していない記録は `.eidmap` を読む前に読む (写像の見分けが、 配列で上書きされた記録も見る)
         let prev_records = if unclean { eng.load_prev_records() } else { Vec::new() };
+        // 列の履歴 (sync する DB、 宣言は上で開いた): 書き出していない使い回しの記録の、 写像を外した identity を消えた行の表に戻す
+        if unclean && !readonly {
+            eng.hist_restore_gone_rows(&prev_records);
+        }
         let prev_by_slot = {
             let mut v = prev_records.clone();
             v.sort_unstable_by_key(|&(slot, r)| (slot, r.gone));

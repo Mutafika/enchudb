@@ -1150,5 +1150,11 @@
   "file": "crates/enchudb-engine/src/engine.rs",
   "find": "        self.sync_gone_rows()?;\n        self.persist_tables_file()?;",
   "replace": "        self.persist_tables_file()?;"
+ },
+ {
+  "name": "sync 3: 開く時に prev.seg の書き出していない記録から消えた行の表を戻さない",
+  "file": "crates/enchudb-engine/src/engine.rs",
+  "find": "            eng.hist_restore_gone_rows(&prev_records);\n",
+  "replace": ""
  }
 ]

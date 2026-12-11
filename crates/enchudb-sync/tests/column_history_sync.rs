@@ -1123,12 +1123,21 @@ fn a_late_write_after_a_reuse_survives_power_loss() {
         if !mid {
             fill(&b);
         }
+        // 失敗した時の手がかり: 像を撮るまでの書き出しの段 (thread: 段) と、 像と生きた DB の `gone.log` の長さ
+        let trail = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured = Arc::new(std::sync::Mutex::new(false));
         {
             let (live, img, eng) = (path.clone(), img.clone(), b.eng.clone());
+            let captured2 = captured.clone();
             let seen = AtomicU32::new(0);
             let filled = std::sync::atomic::AtomicBool::new(!mid);
+            let trail2 = trail.clone();
             write_out_hook::set(Some(Arc::new(move |p: Phase| {
-                if std::thread::current().name() != Some("pl-sync") {
+                let name = std::thread::current().name().map(str::to_string).unwrap_or_default();
+                if !*captured2.lock().unwrap() {
+                    trail2.lock().unwrap().push(format!("{name}:{p:?}"));
+                }
+                if name != "pl-sync" {
                     return;
                 }
                 if p == Phase::PrevWrittenOut && !filled.swap(true, Ordering::Relaxed) {
@@ -1136,6 +1145,9 @@ fn a_late_write_after_a_reuse_survives_power_loss() {
                 }
                 if p == phase && seen.fetch_add(1, Ordering::Relaxed) + 1 == nth {
                     crashsim::capture(std::path::Path::new(&live), std::path::Path::new(&img), Mode::Lost).unwrap();
+                    *captured2.lock().unwrap() = true;
+                    let len = |d: &str| std::fs::metadata(format!("{d}/hist/gone.log")).map(|m| m.len() as i64).unwrap_or(-1);
+                    trail2.lock().unwrap().push(format!("captured: gone.log live {} img {}", len(&live), len(&img)));
                 }
             })));
             let e2 = b.eng.clone();
@@ -1154,7 +1166,7 @@ fn a_late_write_after_a_reuse_survives_power_loss() {
         assert!(b.eng.resolve_remote_eid_existing(world).is_none(), "{what}: 前提: 使い回しが像に届いた (写像が外れた)");
         b.receive(3, &c);
         b.receive(5, &e);
-        assert!(b.eng.history_row_of(world).is_some(), "{what}: 消えた行を引けない (`gone.log` の件を失った)");
+        assert!(b.eng.history_row_of(world).is_some(), "{what}: 消えた行を引けない (`gone.log` の件を失った)。 段 {:?}", trail.lock().unwrap());
         assert_same_everywhere(&b, &r, world, &times, &[1, 2, 3, 4], &what);
     }
 }
