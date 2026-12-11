@@ -658,11 +658,9 @@ fn a_row_deleted_by_three_peers_without_values_answers_the_same_in_every_order()
     assert_eq!(r.at(world, p(base + 30)).value, None);
     assert_eq!(r.versions(world).len(), 4, "t10・3 つの削除: {:?}", r.versions(world));
     let times: Vec<u64> = (0..=50).step_by(5).map(|d| p(base + d)).collect();
-    let mut n = 0;
-    for m in merges(&[2, 2, 1, 1]) {
+    for (n, m) in merges(&[2, 2, 1, 1]).into_iter().enumerate() {
         let fill_at = n % (m.len() + 2); // m.len() + 1 = 埋めない
         let b = small_peer(&format!("d3-{n}"), 2, 4, false);
-        n += 1;
         let recs = mk(&b.eng);
         let mut next = [0usize; 4];
         let mut order = Vec::new();
@@ -706,15 +704,13 @@ fn deletes_at_the_same_wall_and_logical_answer_the_same_in_every_order() {
     };
     let r = small_peer("dsame-ref", 9, 4, false);
     let recs = mk(&r.eng);
-    for k in 0..5 {
-        r.receive(recs[k][0][0].author_peer, &recs[k][0]);
+    for rec in &recs {
+        r.receive(rec[0][0].author_peer, &rec[0]);
     }
     assert_eq!(r.versions(world).len(), 3, "t10・2 つの削除: {:?}", r.versions(world));
     let times: Vec<u64> = (0..=30).step_by(5).map(|d| pack(h(base + d, 0, 0))).chain([pack(h(base + 20, 1, 0))]).collect();
-    let mut n = 0;
-    for m in merges(&[1, 1, 1, 1, 1]) {
+    for (n, m) in merges(&[1, 1, 1, 1, 1]).into_iter().enumerate() {
         let b = small_peer(&format!("dsame-{n}"), 2, 4, false);
-        n += 1;
         let recs = mk(&b.eng);
         for &k in &m {
             b.receive(recs[k][0][0].author_peer, &recs[k][0]);
@@ -1085,7 +1081,7 @@ fn a_late_write_after_a_reuse_survives_power_loss() {
         }
     }
     let world = enchudb_oplog::make_eid(1, 0);
-    let base = now_ms() + 5_000;
+    let base = now_ms() + 300_000; // 像を 6 つ撮る間も始まりより後
     let recs = |hid: u16| {
         (
             vec![tie(h(base, 0, 1), 1, world, hid, 1), delete(h(base + 20, 0, 1), 1, world)],

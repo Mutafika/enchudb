@@ -16,7 +16,7 @@
 //!   が消す: 宣言した列 a に値のある行)、 `mk_nv` / `del_nv` (同じく、 行は宣言しない列 b だけ = 削除が届いた時に宣言した列に値が
 //!   無い)、 `del2_nv` (`del_nv` の後に書き手 5 が別に消す = 2 人目の削除)、 `reuse` (`del` の後に自分の行を n 行作る = 消えた行の場所を
 //!   使い回す。 表の枠は 1 万 + n 行)。 1 回あたりは差し引きで出す (`del` − `mk` など、 `sync_ir.sh`)
-//! - `flush`: 自分の書き込み 1 件 + 本体の書き出し (`flush`) を n 回 (宣言した DB の書き出しは、 消えた行の表と削除の時刻の表を見る)
+//! - `flush`: 自分の書き込み 1 件 + 本体の書き出し (`oplog_sync`) を n 回 (宣言した DB の書き出しは、 消えた行の表と削除の時刻の表を見る)
 use std::sync::Arc;
 
 use enchudb_engine::transport::{InMemoryTransport, Transport, WireRecord};
@@ -227,7 +227,7 @@ fn main() {
             for i in 0..n {
                 eng.tie_to_by_id(rows[(rng.next() % u64::from(ROWS)) as usize], hids[0], (i % 1000) as u32);
                 eng.oplog_commit();
-                eng.flush().unwrap();
+                eng.oplog_sync().unwrap();
             }
         }
         other => panic!("unknown op {other}"),

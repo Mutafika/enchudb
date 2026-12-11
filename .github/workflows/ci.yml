@@ -256,6 +256,10 @@ jobs:
       - name: tables dir fsync order (crashsim)
         run: cargo test -p enchudb-engine --features crashsim --test issue884_tables_dir_sync_order --release
 
+      # 列の履歴 (sync する DB): 使い回しの後の電源断の像で、 消えた行の表 (`hist/gone.log`) が使い回しと一緒に届く
+      - name: power loss simulation, column history of a synced DB (crashsim)
+        run: cargo test -p enchudb-sync --features crashsim --test column_history_sync --release -- power_loss
+
       # review946c [C]: 使い回しの退避の載る sidecar の rename の後に directory を fsync し、 その後に `prev.seg` の書き出した周期を進める順
       - name: prev.seg dir fsync order (crashsim)
         run: cargo test -p enchudb-engine --features crashsim --test prev_seg_dir_sync_order --release

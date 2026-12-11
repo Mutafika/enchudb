@@ -4548,6 +4548,8 @@ pub struct Histories {
     gone: Mutex<GoneRows>,
     /// sync する DB: 2 人以上が別々に消した行の、 削除の時刻の全部 ([`DeleteTimes`])
     dels: Mutex<DeleteTimes>,
+    /// 2 つの表の書き出し ([`Histories::gone_sync`]) を 1 本ずつ (足す側は待たない)
+    gone_sync_lock: Mutex<()>,
 }
 
 /// sync する DB の列の履歴: 2 人以上が別々に消した行の、 受けた削除の時刻の全部 (行の identity (書き手の peer, 書き手の番号) → 削除の
@@ -4782,6 +4784,7 @@ impl Default for Histories {
             test_remove_mid: Mutex::new(None),
             gone: Mutex::new(GoneRows::default()),
             dels: Mutex::new(DeleteTimes::default()),
+            gone_sync_lock: Mutex::new(()),
         }
     }
 }
@@ -4906,10 +4909,12 @@ impl Histories {
         }
     }
 
-    /// 書き出し: 消えた行の表と削除の時刻の表の足した件を fsync する。 本体の書き出しが `prev.seg` と同じ段 (使い回しが 0 にした
-    /// tomb.seg・生きている印より先) と最後に呼ぶ。 lock は fsync の間持たない (使い回しを待たせない): 印を下ろしてから書き出し、
-    /// 失敗したら印を戻す。 印を下ろした後に足した件は印を立て直す (次の書き出しで届く)。
+    /// 書き出し: 消えた行の表と削除の時刻の表の足した件を fsync する。 本体の書き出しが tomb.seg の前 (使い回しの門を閉じた後、 0 にした
+    /// tomb.seg・生きている印より先) と最後に呼ぶ。 表の lock は fsync の間持たない (使い回しを待たせない): 印を下ろしてから書き出し、
+    /// 失敗したら印を戻す。 印を下ろした後に足した件は印を立て直す (次の書き出しで届く)。 書き出す側は 1 本ずつ (`gone_sync_lock`):
+    /// 並んだ書き出し (consumer の周期と `oplog_sync` の呼び手) の後の方が、 前の方の下ろした印を見て fsync の済む前に返らない。
     pub fn gone_sync(&self) -> io::Result<()> {
+        let _one = self.gone_sync_lock.lock().unwrap_or_else(|p| p.into_inner());
         fn sync_one(path: Option<PathBuf>) -> io::Result<()> {
             let Some(p) = path else { return Ok(()) };
             let f = std::fs::OpenOptions::new().append(true).open(&p)?;
