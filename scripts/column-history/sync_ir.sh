@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # sync する DB の命令数 (cachegrind、 全 thread): 前の版 (既定 v0.40.0。 列の履歴の sync の続きは BASE_TAG=d523b340 = #1088 の head) と
 # この tree を、 回数 N と 2N の差で 1 回あたりにする (3 回の中央値)。
-#   BASE_TAG=v0.40.0 [N=20000] [RUNS=3] [HIST_BASE=1] [DELS=1 [N_FLUSH=500]] scripts/column-history/sync_ir.sh
+#   BASE_TAG=v0.40.0 [N=20000] [RUNS=3] [HIST_BASE=1] [DELS=1 [N_FLUSH=500]] [OPS="..."] [HIST_OPS="..."] [UPDATE_MODES="..."] scripts/column-history/sync_ir.sh
 # Linux (valgrind) で回す。 両方の tree は git archive で作業の場所 (`WORK`、 既定 ~/colhist-sync-ir) に書き出し、 target も分ける
 # (別の tree で target を分け合うと古い成果物で組まれることがある)。 example (`column_history_sync_ir.rs`) は前の版の tree にも写す。
 #
@@ -47,10 +47,10 @@ per_op() {
   printf '%s\n' "${vals[@]}" | sort -n | sed -n "$(( (runs + 1) / 2 ))p"
 }
 echo "# base=$tag this=$(git -C "$here" rev-parse --short HEAD) N=$n runs=$runs (全 thread の命令数 / 1 回)"
-for op in write read recv lose late fold; do
+for op in ${OPS-write read recv lose late fold}; do
   echo "nodecl $op: $tag $(per_op "$work/base/target/release/examples/column_history_sync_ir" "$op")  this $(per_op "$work/this/target/release/examples/column_history_sync_ir" "$op")"
 done
-for op in recv lose lose_deep at late fold; do
+for op in ${HIST_OPS-recv lose lose_deep at late fold}; do
   if [ "${HIST_BASE:-0}" = 1 ]; then
     echo "hist   $op: $tag $(per_op "$work/base/target/release/examples/column_history_sync_ir" "$op" hist)  this $(per_op "$work/this/target/release/examples/column_history_sync_ir" "$op" hist)"
   else
@@ -77,7 +77,7 @@ if [ "${DELS:-0}" = 1 ]; then
     done
   done
 fi
-for mode in nowal wal; do
+for mode in ${UPDATE_MODES-nowal wal}; do
   echo "nosync hist update $mode: $tag $(per_op "$work/base/target/release/examples/column_history_ir" update "$mode" hist)  this $(per_op "$work/this/target/release/examples/column_history_ir" update "$mode" hist)"
 done
 rm -rf "$work/db"
