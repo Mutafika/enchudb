@@ -352,3 +352,52 @@ fn rows_bound_by_name_have_one_history_on_every_peer() {
     drop((c1, c2, host));
     cleanup(&[&hp, &p1, &p2]);
 }
+
+/// 2 人が別々に消した行で、 削除が届いた時に宣言した列 (`v`) に値が無い (行は名前の列 `k` だけ)。 c3 はオフラインで、 一番古い削除
+/// (c2) より前と、 2 つの削除の間 (c1 の削除より前) に `v` を書く。 c3 の書き込みは全員に削除の後で届く: 全員の履歴が 「c3 の 1 つ目の
+/// 書き込み + 2 つの削除」 で同じ (前は、 一番古い削除の時刻が削除の版数に残らず、 ホストと c1 / c2 が 2 つ目の書き込みも入れた)。
+#[test]
+fn a_write_between_two_deletes_of_a_row_without_values_stays_out_everywhere() {
+    let (hp, p1, p2, p3) = (tmp("dd-host"), tmp("dd-c1"), tmp("dd-c2"), tmp("dd-c3"));
+    let host_eng = db(&hp, HOST);
+    let host = HttpHost::start("127.0.0.1:0", host_eng.clone(), Some(format!("{hp}.cursors").into())).unwrap();
+    let url = format!("http://{}", host.addr());
+    let (c1, c2, c3) = (client(db(&p1, 1), &url), client(db(&p2, 2), &url), client(db(&p3, 3), &url));
+    let gap = || std::thread::sleep(std::time::Duration::from_millis(3));
+    let e = c1.eng.entity_in("notes").unwrap();
+    c1.eng.tie_to(e, "notes.k", 1u32);
+    c1.eng.oplog_commit();
+    let world = row(&c1.eng, 1);
+    for c in [&c1, &c2, &c3] {
+        c.sync();
+    }
+    gap();
+    c3.set(1, 5);
+    gap();
+    let r2 = row(&c2.eng, 1);
+    c2.eng.delete(r2);
+    c2.eng.oplog_commit();
+    gap();
+    c3.set(1, 6);
+    gap();
+    c1.eng.delete(world);
+    c1.eng.oplog_commit();
+    // 削除が先に全員へ (c3 を除く)、 その後に c3
+    c2.sync();
+    c1.sync();
+    c2.sync();
+    for _ in 0..2 {
+        c3.sync();
+        c1.sync();
+        c2.sync();
+    }
+    let engines = [&host_eng, &c1.eng, &c2.eng, &c3.eng];
+    for e in engines {
+        assert!(e.pull_raw("notes.k", 1).is_empty(), "peer {}: 消えた行が生き返った", e.peer_id());
+    }
+    let vs = assert_one_history(&engines, world);
+    let vals: Vec<(Option<u64>, bool)> = vs.iter().map(|v| (v.1, v.2)).collect();
+    assert_eq!(vals, vec![(Some(5), false), (None, true), (None, true)], "2 つの削除の間の書き込みが入った / 削除が足りない");
+    drop((c1, c2, c3, host));
+    cleanup(&[&hp, &p1, &p2, &p3]);
+}
