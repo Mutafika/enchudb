@@ -1138,17 +1138,5 @@
   "file": "crates/enchudb-engine/src/engine.rs",
   "find": "                if !ids.is_empty() && self.hist.any() {\n                    self.hist_note_gone_ids(&ids, prev_row, tomb);\n                }\n",
   "replace": ""
- },
- {
-  "name": "sync 3: sidecar の書き出し (consumer の周期) の前に消えた行の表を書き出さない",
-  "file": "crates/enchudb-engine/src/engine.rs",
-  "find": "                if let Err(e) = self.sync_gone_rows() {\n                    moved_ok = false;\n                    self.warn_persist_failure_rate_limited(&e);\n                }\n",
-  "replace": ""
- },
- {
-  "name": "sync 3: sidecar の書き出し (`persist_tables`) の前に消えた行の表を書き出さない",
-  "file": "crates/enchudb-engine/src/engine.rs",
-  "find": "        self.sync_gone_rows()?;\n        self.persist_tables_file()?;",
-  "replace": "        self.persist_tables_file()?;"
  }
 ]

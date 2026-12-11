@@ -26,7 +26,7 @@
 //! - 遅れて届いた削除より後の時刻の、 同じ identity の削除でない entry は外す (削除優先: 削除が先に届いた peer では捨てた書き込み)。
 //!   削除より前の時刻の書き込みが削除の後に届いた時は、 消えた行の鎖に入れる (`Engine::hist_note_unapplied`)。 場所が次の住人の
 //!   物なら、 糸なしの entry に `PEND` を立てて鎖の頭にしない (繋ぎ直しは今の住人を頭に保つ)。 場所を使い回した他の peer の消えた
-//!   行は [`GoneRows`] (`hist/gone.log`) で引く
+//!   行は [`GoneRows`] (`hist/gone.log`) で引く。 2 人以上が別々に消した行の一番古い削除は [`DeleteTimes`] (`hist/dels.log`) で引く
 //! - 名前で束ねた行: 消える側の identity の entry を残る側の鎖へ写し ([`HistCol::note_copy`]、 確定の線以下も)、 消える側は外す
 //!   ([`HistCol::void_identity`])
 //! - 確定済みの線 [`HistCol::fixed`] = max(始まり, 全 peer が受け取り済みの線)。 これ以下の時刻の entry は足さない (勝った書き込みは

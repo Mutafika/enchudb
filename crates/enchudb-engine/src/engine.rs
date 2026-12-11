@@ -23402,8 +23402,6 @@ impl Engine {
             self.sidecar_persist_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         // `prev.seg` の周期を進めてから写しを取る (`PrevSlots::begin_persist`)
         let covered = self.generations().prev.begin_persist();
-        // 列の履歴 (sync する DB): 写像を外した `.eidmap` より先に、 外した identity の消えた行の表を disk へ (`sync_gone_rows`)
-        self.sync_gone_rows()?;
         self.persist_tables_file()?;
         // #1018: `eidmap.log` → `pktombs` → `pkformer.log` の追記は 1 つの組で書き出す (最後の 1 つだけ disk まで)
         let mut chain = crate::db_files::SyncChain::default();
@@ -24313,11 +24311,6 @@ impl Engine {
                 // `prev.seg` の周期を進めてから写しを取る (`PrevSlots::begin_persist`)。 使い回しの退避の載る 4 つを全部書けたら進める
                 let covered = self.generations().prev.begin_persist();
                 let mut moved_ok = true;
-                // 列の履歴 (sync する DB): 写像を外した `.eidmap` より先に、 外した identity の消えた行の表を disk へ (`sync_gone_rows`)
-                if let Err(e) = self.sync_gone_rows() {
-                    moved_ok = false;
-                    self.warn_persist_failure_rate_limited(&e);
-                }
                 let tables_ok = match self.persist_tables_file() {
                     Ok(()) => true,
                     Err(e) => {
@@ -40880,9 +40873,9 @@ impl Engine {
     }
 
     /// 列の履歴を宣言した sync する DB の、 消えた行の表と削除の時刻の表を fsync する (足した件がある時だけ。 宣言の無い DB は atomic
-    /// 1 回)。 使い回しが disk に届く道は 2 つで、 どちらの前にも呼ぶ: 写像を外した `.eidmap` の書き出し (sidecar の書き出しの頭、
-    /// `prev.seg` の周期を進めて門の中の使い回しを待った後) と、 0 にした tomb.seg の書き出し (`write_out_tombs` で使い回しの門を
-    /// 閉じた後。 生きている印・場所の世代はその後)。 使い回しは表に足してから門の中の効果に進む。
+    /// 1 回)。 呼ぶのは 0 にした tomb.seg の書き出しの前 (`write_out_tombs` で使い回しの門を閉じた後。 生きている印・場所の世代は
+    /// その後)。 使い回しは表に足してから門の中の効果に進む。 写像を外した `.eidmap` だけが先に届いた像は、 WAL に使い回しが残って
+    /// いて (checkpoint は本体の書き出し = ここを通った後に進む) 再生がやり直す時に表の件を戻す (`redo_reuse_eviction`)。
     #[cfg(not(target_arch = "wasm32"))]
     fn sync_gone_rows(&self) -> io::Result<()> {
         if !self.hist.any() {
