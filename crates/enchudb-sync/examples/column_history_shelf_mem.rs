@@ -87,7 +87,8 @@ fn main() {
         let _ = eng.value_at(eng.resolve_remote_eid_existing(enchudb_oplog::make_eid(1, num(0))).unwrap(), "t.a", u64::MAX >> 1);
         println!("{layout} rows={rows}: RSS after receive +{} MB", (rss_kb() - rss0) / 1024);
         drop(syncer);
-        eng.close().ok();
+        eng.flush_clean().ok();
+        drop(eng);
     }
     let (app, alloc, files) = du(&std::path::Path::new(&dir).join("hist"));
     println!("{layout} rows={rows}: hist/ apparent {:.1} MB, allocated {:.1} MB", app as f64 / 1e6, alloc as f64 / 1e6);
