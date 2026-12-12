@@ -97,10 +97,9 @@ impl Engine {
     #[inline]
     fn hist_world_of(&self, slot: u32, row: u32) -> Option<(enchudb_oplog::PeerId, u32)> {
         let w = self.eid_translator.reverse(slot);
-        if let Some(w) = w
-            && (row == self.generations().local(slot) || row == self.last_local_of_slot(slot))
-        {
-            return Some(w);
+        // 場所の今の行 (生きている行 / 最後の行): 写像が答え (写像が無ければ自分の行)
+        if row == self.generations().local(slot) || row == self.last_local_of_slot(slot) {
+            return w;
         }
         self.hist_world_of_prev(slot, row)
     }

@@ -2,14 +2,14 @@
  {
   "name": "棚 1: 他の peer の行を棚に置かない (場所の配列のまま)",
   "file": "crates/enchudb-engine/src/engine_history.rs",
-  "find": "        let w = self.eid_translator.reverse(slot);\n        if let Some(w) = w\n",
-  "replace": "        let w: Option<(enchudb_oplog::PeerId, u32)> = None;\n        if let Some(w) = w\n"
+  "find": "        let w = self.eid_translator.reverse(slot);\n",
+  "replace": "        let w: Option<(enchudb_oplog::PeerId, u32)> = None;\n"
  },
  {
   "name": "棚 2: 場所の前の住人の行にも今の写像の世界番号を使う (番号を確かめない)",
   "file": "crates/enchudb-engine/src/engine_history.rs",
-  "find": "            && (row == self.generations().local(slot) || row == self.last_local_of_slot(slot))\n",
-  "replace": "            && (row == row)\n"
+  "find": "        if row == self.generations().local(slot) || row == self.last_local_of_slot(slot) {\n            return w;\n",
+  "replace": "        if w.is_some() || row == self.generations().local(slot) || row == self.last_local_of_slot(slot) {\n            return w;\n"
  },
  {
   "name": "棚 3: 場所の前の住人の記録 (prev.seg) から世界番号を引かない",
