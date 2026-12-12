@@ -3,9 +3,9 @@
 EnchuDB の主要 release ごとの変更を時系列で記録。 0.x 段階につき **semver 厳密
 ではない**が、 patch (z) は非 breaking、 minor (y) は API/format 変更を含む方針。
 
-## Unreleased
+## 0.41.1 — 2026-12-12
 
-列の履歴を宣言した sync する DB の、 削除の前後の残り 2 つを直す。 宣言の無い DB は 1 byte も変わらない (file・WAL・record・ホストの
+patch。 列の履歴を宣言した sync する DB の、 削除の前後の残り 2 つを直す。 宣言の無い DB は 1 byte も変わらない (file・WAL・record・ホストの
 返事は 0.41.0 と同じ)。 宣言した sync の DB は file version 17 のまま、 `hist/` に file を 1 つ足す (下の 「形」)。
 
 ### Fixed
