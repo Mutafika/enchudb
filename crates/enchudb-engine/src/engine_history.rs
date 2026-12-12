@@ -177,8 +177,11 @@ impl Engine {
         if t <= h.fixed() {
             return;
         }
-        // 削除の集まり: 削除の版数 (一番新しい削除) と、 宣言した sync の列の削除の entry
+        // 削除の集まり: 削除の版数 (一番新しい削除)・受けた削除の時刻の表 (2 人以上が別々に消した行: 一番古い削除が届いた時に宣言した
+        // 列のどれにも値が無くても残る)・宣言した sync の列の削除の entry
         let mut dels = vec![(history::pack(tomb), tomb.peer)];
+        let key = (enchudb_oplog::eid_peer(world), enchudb_oplog::eid_local(world));
+        dels.extend(self.hist.del_times(key).into_iter().map(|d| (history::pack(d), d.peer)));
         for c in self.hist.declared() {
             if let Some(o) = self.hist.pin(c as usize)
                 && o.is_sync()
@@ -206,6 +209,23 @@ impl Engine {
                 self.record_fault(FaultKind::DiskSpace, "history: cannot grow the history segment — the change is not in the history");
             }
         }
+    }
+
+    /// sync する DB の受信の削除 (宛名 `world`、 版数 `hlc`) を当てる前に: その削除と、 それまでに知っていた削除 (行の削除の版数 /
+    /// 使い回した行の表 / 退避表) を削除の時刻の表に足す (`history::DeleteTimes`)。 2 人以上が別々に消した行の一番古い削除を、 その行の
+    /// 書き込みが届きうる間 (全 peer が受け取り済みの線が一番新しい削除を越えるまで) 引けるようにする: 一番古い削除が届いた時に宣言
+    /// した列のどれにも値が無い (作成より先に削除が届いて、 この DB にまだ行の番号が無いのも) と、 削除の版数 (一番新しい削除だけ) からは
+    /// 消えていた。 宣言の無い DB は呼ばない (呼び手が `hist.any()` を見る)。
+    pub(super) fn hist_note_received_delete(&self, world: enchudb_oplog::EntityId, hlc: Hlc) {
+        if hlc == Hlc::ZERO || !self.hist_sync() {
+            return;
+        }
+        let (peer, number) = (enchudb_oplog::eid_peer(world), enchudb_oplog::eid_local(world));
+        let known = match self.hist_dead_row_of(world) {
+            Some((_, t)) => t,
+            None => self.foreign_tombstone_of(peer, number).unwrap_or(Hlc::ZERO),
+        };
+        self.hist.del_note((peer, number), hlc, known);
     }
 
     /// sync する DB の受信から: 消えて場所を使い回した行 (宛名 `world`) への削除 (2 人が別々に消した)。 値の履歴がある列に、 その
@@ -283,6 +303,22 @@ impl Engine {
         }
         for &key in ids {
             self.hist.gone_note(key, gone, tomb);
+        }
+    }
+
+    /// きれいに閉じなかった後に開く時 (宣言した列を開いた後、 `.eidmap` を読む前): `prev.seg` の書き出していない使い回しの記録 `records`
+    /// のうち翻訳した行の物を、 消えた行の表に戻す。 記録は 「identity (相手の peer, 相手の番号) は行 `gone` で、 削除の版数 `tomb`」
+    /// で、 使い回しが disk に届いたかによらず正しい。 表の件は使い回す時に足すが、 書き出す前に電源が落ちると失う: 使い回しの記録
+    /// が届いた像 (開く時の写像の見分け `prev_evicted` が写像を外す像も、 WAL の再生がやり直す前に外れている像も) で戻す。 書き出し
+    /// 済みの周期の記録は、 sidecar の書き出しの頭で表を書き出してある。
+    pub(super) fn hist_restore_gone_rows(&self, records: &[(u32, crate::prev_slots::PrevRecord)]) {
+        if !self.hist.any() || !self.hist_sync() {
+            return;
+        }
+        for (_, r) in records {
+            if r.kind == crate::prev_slots::PrevKind::Translated {
+                self.hist_note_gone_ids(&[(r.peer, r.number)], r.gone, r.tomb);
+            }
         }
     }
 

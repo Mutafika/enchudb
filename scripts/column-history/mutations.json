@@ -1046,8 +1046,8 @@
  {
   "name": "sync 2: 消えた行の表を開く時に戻さない",
   "file": "crates/enchudb-engine/src/history.rs",
-  "find": "        if let Ok(b) = std::fs::read(&p) {\n            for rec in b.chunks_exact(GONE_REC) {",
-  "replace": "        if let Ok(b) = std::fs::read(p.join(\"none\")) {\n            for rec in b.chunks_exact(GONE_REC) {"
+  "find": "        let p = dir.join(\"hist\").join(\"gone.log\");\n        if let Ok(b) = std::fs::read(&p) {",
+  "replace": "        let p = dir.join(\"hist\").join(\"gone.log\");\n        if let Ok(b) = std::fs::read(p.join(\"none\")) {"
  },
  {
   "name": "sync 2: 再生の当たらなかった Tie を履歴に渡さない",
@@ -1076,7 +1076,85 @@
  {
   "name": "sync 2: 写像を作り直した消えた行への 2 人目の削除を消えた行の鎖に足さない",
   "file": "crates/enchudb-engine/src/engine.rs",
-  "find": "        let mut hist_noted = false;\n        if self.hist.any()\n",
-  "replace": "        let mut hist_noted = false;\n        if false && self.hist.any()\n"
+  "find": "        }\n        if self.hist.any()\n            && enchudb_oplog::eid_peer(foreign_eid) != self.peer_id()\n",
+  "replace": "        }\n        if false && self.hist.any()\n            && enchudb_oplog::eid_peer(foreign_eid) != self.peer_id()\n"
+ },
+ {
+  "name": "sync 3: 当たらなかった書き込みの線に削除の時刻の表を見ない",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "        dels.extend(self.hist.del_times(key).into_iter().map(|d| (history::pack(d), d.peer)));\n",
+  "replace": ""
+ },
+ {
+  "name": "sync 3: 受信の削除を削除の時刻の表に足さない",
+  "file": "crates/enchudb-engine/src/engine.rs",
+  "find": "            self.hist_note_received_delete(foreign_eid, hlc);\n",
+  "replace": ""
+ },
+ {
+  "name": "sync 3: それまでに知っていた削除 (削除の版数など) を足さない",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "        self.hist.del_note((peer, number), hlc, known);",
+  "replace": "        self.hist.del_note((peer, number), hlc, Hlc::ZERO);"
+ },
+ {
+  "name": "sync 3: 削除の時刻の表を file に書かない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        if v.len() < 2 || from_file {\n            return Vec::new();",
+  "replace": "        if true {\n            return Vec::new();"
+ },
+ {
+  "name": "sync 3: 削除の時刻の表を開く時に戻さない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "                d.absorb((u(0), u(4)), &[del], true);\n",
+  "replace": ""
+ },
+ {
+  "name": "sync 3: 線が一番古い削除を越えたら削除の時刻を忘れる",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "            let keep = v.last().is_some_and(|x| pack(x.0) > line);",
+  "replace": "            let keep = v.first().is_some_and(|x| pack(x.0) > line);"
+ },
+ {
+  "name": "sync 3: 削除の時刻を忘れない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "            let keep = v.last().is_some_and(|x| pack(x.0) > line);",
+  "replace": "            let keep = true;"
+ },
+ {
+  "name": "sync 3: 削除の時刻の表の 1 件の行を memory に置かない (2 件目の削除の前を見落とす)",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        if d.path.is_none() {\n            return; // 宣言の無い間 (attach の前)\n        }\n        let new = d.absorb(key, &[known, del], false);",
+  "replace": "        if d.path.is_none() {\n            return; // 宣言の無い間 (attach の前)\n        }\n        let new = d.absorb(key, &[known, del], false);\n        d.map.retain(|_, v| v.len() >= 2);"
+ },
+ {
+  "name": "sync 3: tomb.seg の前に使い回しの門を閉じた後に gone.log を書き出さない",
+  "file": "crates/enchudb-engine/src/engine.rs",
+  "find": "            let _closed = prev_slots.close();\n            // 列の履歴を宣言した sync する DB: 消えた行の表 (`hist/gone.log`) と削除の時刻の表 (`hist/dels.log`) を、 0 にした tomb.seg\n            // より先に disk へ。 閉じた門の中の使い回しは全部、 表に足し終えている (`prepare_reuse` は表に足してから記録を書き、 門の中で\n            // tomb.seg を 0 にする)。 表に足すのは前の住人の削除の版数がある時だけで、 その使い回しは tomb.seg を書き換えるのでここを\n            // 素通りしない (早く返るのは tomb.seg に書く物の無い時)。 生きている印・場所の世代はこの後 (`close_deletes` の後) に書き出す:\n            // 使い回しの届いた像には表の件も届いている (`prev.seg` の記録と同じ約束。 前は履歴の置き場と一緒に最後に書き出した)\n            self.sync_gone_rows()?;\n",
+  "replace": "            let _closed = prev_slots.close();\n"
+ },
+ {
+  "name": "sync 3: WAL の再生が使い回しをやり直す時に消えた行の表に足さない",
+  "file": "crates/enchudb-engine/src/engine.rs",
+  "find": "                if !ids.is_empty() && self.hist.any() {\n                    self.hist_note_gone_ids(&ids, prev_row, tomb);\n                }\n",
+  "replace": ""
+ },
+ {
+  "name": "sync 3: sidecar の書き出し (consumer の周期) の前に消えた行の表を書き出さない",
+  "file": "crates/enchudb-engine/src/engine.rs",
+  "find": "                if let Err(e) = self.sync_gone_rows() {\n                    moved_ok = false;\n                    self.warn_persist_failure_rate_limited(&e);\n                }\n",
+  "replace": ""
+ },
+ {
+  "name": "sync 3: sidecar の書き出し (`persist_tables`) の前に消えた行の表を書き出さない",
+  "file": "crates/enchudb-engine/src/engine.rs",
+  "find": "        self.sync_gone_rows()?;\n        self.persist_tables_file()?;",
+  "replace": "        self.persist_tables_file()?;"
+ },
+ {
+  "name": "sync 3: 開く時に prev.seg の書き出していない記録から消えた行の表を戻さない",
+  "file": "crates/enchudb-engine/src/engine.rs",
+  "find": "            eng.hist_restore_gone_rows(&prev_records);\n",
+  "replace": ""
  }
 ]

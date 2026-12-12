@@ -12,6 +12,11 @@
 //!   で、 書き手 1 の行と同じ名前の行を書き手 3 が値を先に書いて作る = 受け手は別の行を払い出してから名前で畳む。 1 回 = 書き手 1 の
 //!   行を作る 2 件 + 書き手 3 の 2 件 + 畳み 1 回)
 //! - `hist` は列 `p.v` にも宣言する
+//! - 削除と使い回し (1 万行の後に、 書き手 4 の行を n 行受けてから): `mk` (n 行を受けるだけ = 下の差し引きの元)、 `del` (n 行を書き手 1
+//!   が消す: 宣言した列 a に値のある行)、 `mk_nv` / `del_nv` (同じく、 行は宣言しない列 b だけ = 削除が届いた時に宣言した列に値が
+//!   無い)、 `del2_nv` (`del_nv` の後に書き手 5 が別に消す = 2 人目の削除)、 `reuse` (`del` の後に自分の行を n 行作る = 消えた行の場所を
+//!   使い回す。 表の枠は 1 万 + n 行)。 1 回あたりは差し引きで出す (`del` − `mk` など、 `sync_ir.sh`)
+//! - `flush`: 自分の書き込み 1 件 + 本体の書き出し (`oplog_sync`) を n 回 (宣言した DB の書き出しは、 消えた行の表と削除の時刻の表を見る)
 use std::sync::Arc;
 
 use enchudb_engine::transport::{InMemoryTransport, Transport, WireRecord};
@@ -48,7 +53,9 @@ fn main() {
     let op = a.get(3).map_or("write", |s| s.as_str()).to_string();
     let hist = a.get(4).is_some_and(|s| s == "hist");
     let _ = std::fs::remove_dir_all(&dir);
-    let cap = ROWS * 2 + 1024;
+    // 削除と使い回しの op は表の枠を 1 万 + n 行に (使い回しは表が枯れた時)
+    let extra = matches!(op.as_str(), "mk" | "del" | "mk_nv" | "del_nv" | "del2_nv" | "reuse");
+    let cap = if extra { ROWS + n as u32 } else { ROWS * 2 + 1024 };
     let mut eng = Engine::create_with_capacity(&dir, cap * 4).unwrap();
     eng.define_table("t", cap).unwrap();
     for c in ["a", "b", "c"] {
@@ -178,6 +185,50 @@ fn main() {
             let (vals, names): (Vec<WireRecord>, Vec<WireRecord>) = c.into_iter().partition(|r| matches!(r.op, DecodedOp::Tie { himo_id, .. } if himo_id == pv));
             deliver(vals);
             deliver(names);
+        }
+        "mk" | "del" | "mk_nv" | "del_nv" | "del2_nv" | "reuse" => {
+            let nv = op.ends_with("_nv");
+            let w4 = |i: u64| enchudb_oplog::make_eid(4, i as u32);
+            let col = if nv { hids[1] } else { hids[0] };
+            let mk: Vec<WireRecord> = (0..n)
+                .map(|i| {
+                    t1 += 1;
+                    tie(hlc(t1, 4), w4(i), col, i % 1000)
+                })
+                .collect();
+            deliver(mk);
+            if op != "mk" && op != "mk_nv" {
+                let dels: Vec<WireRecord> = (0..n)
+                    .map(|i| {
+                        t1 += 1;
+                        WireRecord::unsigned(hlc(t1, 1), 1, DecodedOp::Delete { eid: w4(i) })
+                    })
+                    .collect();
+                deliver(dels);
+            }
+            if op == "del2_nv" {
+                let dels: Vec<WireRecord> = (0..n)
+                    .map(|i| {
+                        t1 += 1;
+                        WireRecord::unsigned(hlc(t1, 5), 5, DecodedOp::Delete { eid: w4(i) })
+                    })
+                    .collect();
+                deliver(dels);
+            }
+            if op == "reuse" {
+                for i in 0..n {
+                    let r = eng.entity_in("t").unwrap();
+                    eng.tie_to_by_id(r, hids[1], (i % 1000) as u32);
+                }
+                eng.oplog_commit();
+            }
+        }
+        "flush" => {
+            for i in 0..n {
+                eng.tie_to_by_id(rows[(rng.next() % u64::from(ROWS)) as usize], hids[0], (i % 1000) as u32);
+                eng.oplog_commit();
+                eng.oplog_sync().unwrap();
+            }
         }
         other => panic!("unknown op {other}"),
     }

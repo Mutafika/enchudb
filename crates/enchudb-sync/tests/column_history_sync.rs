@@ -492,6 +492,8 @@ fn small_peer_at(path: String, id: PeerId, cap: u32, pk: bool) -> Peer {
     e.define_table("notes", cap).unwrap();
     e.define_himo_in("notes", "note", ValueType::Number, 0).unwrap();
     e.define_himo_in("notes", "aux", ValueType::Number, 0).unwrap();
+    // 履歴を宣言しない列 (宣言した列に値の無いまま消える行を作る)
+    e.define_himo_in("notes", "plain", ValueType::Number, 0).unwrap();
     if pk {
         e.define_himo_in("notes", "key", ValueType::Number, 0).unwrap();
         let k = e.himo_id("notes.key").unwrap() as u16;
@@ -517,10 +519,14 @@ const AUX: &str = "notes.aux";
 
 /// 表を自分の行で埋める (消えた行の場所があれば使い回す)。 値は 100 から (書き手の値と重ならない)。
 fn fill(p: &Peer) {
+    fill_eng(&p.eng);
+}
+
+fn fill_eng(eng: &Engine) {
     for i in 0..8u32 {
-        let Ok(r) = p.eng.entity_in("notes") else { break };
-        p.eng.tie_to(r, COL, 100 + i);
-        p.eng.oplog_commit();
+        let Ok(r) = eng.entity_in("notes") else { break };
+        eng.tie_to(r, COL, 100 + i);
+        eng.oplog_commit();
     }
 }
 
@@ -622,6 +628,189 @@ fn a_write_before_a_delete_enters_the_history_in_every_order() {
             assert_eq!(aux(&b), aux(&r), "{order:?}: aux の版の並びが割れた");
         }
     }
+}
+
+/// 3 人が別々に消した行で、 削除が届いた時に宣言した列のどれにも値が無い (行は宣言しない列 `plain` だけに書かれた。 作成より先に
+/// 削除が届く並びもある)。 書き手 1 が作って (t0) 消し (t20)、 書き手 7 が t25、 書き手 5 が t40 に消す。 書き手 3 は t10 と t30 に
+/// `note` を書く (t30 は一番古い削除より後)。 受け手は書き手ごとの塊を交ぜた全部の並びで受け、 並びごとに途中の 1 か所で表を自分の
+/// 行で埋める (消えていれば場所を使い回す)。 どの並びでも 「t10 + 3 つの削除」 で同じ答え (前は、 一番古い削除の時刻が削除の版数に
+/// 残らず、 削除の後に届いた t30 を入れる並びがあった)。
+#[test]
+fn a_row_deleted_by_three_peers_without_values_answers_the_same_in_every_order() {
+    let world = enchudb_oplog::make_eid(1, 0);
+    let base = now_ms() + 300_000;
+    let p = |t: u64| pack(h(t, 0, 0));
+    let mk = |eng: &Engine| {
+        let (note, plain) = (eng.himo_id(COL).unwrap() as u16, eng.himo_id("notes.plain").unwrap() as u16);
+        vec![
+            vec![vec![tie(h(base, 0, 1), 1, world, plain, 9)], vec![delete(h(base + 20, 0, 1), 1, world)]],
+            vec![vec![tie(h(base + 10, 0, 3), 3, world, note, 2)], vec![tie(h(base + 30, 0, 3), 3, world, note, 4)]],
+            vec![vec![delete(h(base + 40, 0, 5), 5, world)]],
+            vec![vec![delete(h(base + 25, 0, 7), 7, world)]],
+        ]
+    };
+    let r = small_peer("d3-ref", 9, 4, false);
+    let recs = mk(&r.eng);
+    for (k, i) in [(0, 0), (1, 0), (0, 1), (3, 0), (1, 1), (2, 0)] {
+        r.receive(recs[k][i][0].author_peer, &recs[k][i]);
+    }
+    assert_eq!(r.at(world, p(base + 15)).value, Some(2));
+    assert_eq!(r.at(world, p(base + 30)).value, None);
+    assert_eq!(r.versions(world).len(), 4, "t10・3 つの削除: {:?}", r.versions(world));
+    let times: Vec<u64> = (0..=50).step_by(5).map(|d| p(base + d)).collect();
+    for (n, m) in merges(&[2, 2, 1, 1]).into_iter().enumerate() {
+        let fill_at = n % (m.len() + 2); // m.len() + 1 = 埋めない
+        let b = small_peer(&format!("d3-{n}"), 2, 4, false);
+        let recs = mk(&b.eng);
+        let mut next = [0usize; 4];
+        let mut order = Vec::new();
+        for (i, &k) in m.iter().enumerate() {
+            if i == fill_at && b.eng.resolve_remote_eid_existing(world).is_some() {
+                fill(&b);
+                order.push("fill".to_string());
+            }
+            let chunk = &recs[k][next[k]];
+            next[k] += 1;
+            order.push(format!("{}{}", ["a", "c", "e", "g"][k], next[k]));
+            b.receive(chunk[0].author_peer, chunk);
+        }
+        if fill_at == m.len() {
+            fill(&b);
+            order.push("fill".to_string());
+        }
+        assert_eq!(b.eng.get(b.row(world), COL), None, "{order:?}: 消えた行が生き返った");
+        assert_same_everywhere(&b, &r, world, &times, &[2, 4], &format!("{order:?}"));
+        let aux = |x: &Peer| x.eng.history(x.row(world), AUX).unwrap().into_iter().map(|c| (c.time, c.value, c.deleted)).collect::<Vec<_>>();
+        assert_eq!(aux(&b), aux(&r), "{order:?}: aux の版の並びが割れた");
+    }
+}
+
+/// 同じ (wall, logical) の 2 つの削除 (書き手 5 と 7) と、 その間の peer の順の書き込み (書き手 6、 同じ (wall, logical))。 行は宣言
+/// しない列だけに書かれた。 HLC の順は (wall, logical, peer) なので、 書き手 6 の書き込みは 5 の削除より後 = 入らない。 書き手 3 の
+/// 書き込み (それより前) は入る。 どの並びでも同じ答え。
+#[test]
+fn deletes_at_the_same_wall_and_logical_answer_the_same_in_every_order() {
+    let world = enchudb_oplog::make_eid(1, 0);
+    let base = now_ms() + 300_000;
+    let mk = |eng: &Engine| {
+        let (note, plain) = (eng.himo_id(COL).unwrap() as u16, eng.himo_id("notes.plain").unwrap() as u16);
+        vec![
+            vec![vec![tie(h(base, 0, 1), 1, world, plain, 9)]],
+            vec![vec![tie(h(base + 10, 0, 3), 3, world, note, 2)]],
+            vec![vec![delete(h(base + 20, 1, 5), 5, world)]],
+            vec![vec![tie(h(base + 20, 1, 6), 6, world, note, 4)]],
+            vec![vec![delete(h(base + 20, 1, 7), 7, world)]],
+        ]
+    };
+    let r = small_peer("dsame-ref", 9, 4, false);
+    let recs = mk(&r.eng);
+    for rec in &recs {
+        r.receive(rec[0][0].author_peer, &rec[0]);
+    }
+    assert_eq!(r.versions(world).len(), 3, "t10・2 つの削除: {:?}", r.versions(world));
+    let times: Vec<u64> = (0..=30).step_by(5).map(|d| pack(h(base + d, 0, 0))).chain([pack(h(base + 20, 1, 0))]).collect();
+    for (n, m) in merges(&[1, 1, 1, 1, 1]).into_iter().enumerate() {
+        let b = small_peer(&format!("dsame-{n}"), 2, 4, false);
+        let recs = mk(&b.eng);
+        for &k in &m {
+            b.receive(recs[k][0][0].author_peer, &recs[k][0]);
+        }
+        assert_same_everywhere(&b, &r, world, &times, &[2, 4], &format!("{m:?}"));
+    }
+}
+
+/// 削除の時刻の表 (`hist/dels.log`) が、 きれいに閉じた後・落ちた後 (子の process) の開き直しを越える: 値の無いまま 2 人に消された
+/// 行に、 開き直した後で 2 つの削除の間の書き込みが届いても入らない。
+#[test]
+fn the_delete_times_survive_reopen_and_crash() {
+    let base: u64 = std::env::var("COLHIST_DT_BASE").ok().and_then(|b| b.parse().ok()).unwrap_or_else(|| now_ms() + 5_000);
+    let world = enchudb_oplog::make_eid(1, 0);
+    let recs = |eng: &Engine| {
+        let (note, plain) = (eng.himo_id(COL).unwrap() as u16, eng.himo_id("notes.plain").unwrap() as u16);
+        (
+            vec![tie(h(base, 0, 1), 1, world, plain, 9), delete(h(base + 20, 0, 1), 1, world)],
+            vec![delete(h(base + 40, 0, 5), 5, world)],
+            vec![tie(h(base + 10, 0, 3), 3, world, note, 2), tie(h(base + 30, 0, 3), 3, world, note, 4)],
+        )
+    };
+    let open_small = |path: String| -> Peer {
+        let eng = Engine::open_concurrent_with_oplog(&path, CAP).unwrap();
+        eng.set_peer_id(2);
+        let transport: Arc<dyn Transport> = Arc::new(InMemoryTransport::new());
+        let syncer = Syncer::new(eng.clone(), transport.clone());
+        Peer { eng, transport, syncer, _dir: Dir(path) }
+    };
+    if let Ok(path) = std::env::var("COLHIST_DT_CHILD") {
+        // 子: 作る・2 つの削除を受けて落ちる
+        let b = small_peer_at(path, 2, 4, false);
+        let (a, e, _) = recs(&b.eng);
+        b.receive(1, &a);
+        b.receive(5, &e);
+        b.eng.oplog_sync().unwrap();
+        std::process::abort();
+    }
+    let r = small_peer("dt-ref", 9, 4, false);
+    let (a, e, c) = recs(&r.eng);
+    r.receive(1, &a[..1]);
+    r.receive(3, &c[..1]);
+    r.receive(1, &a[1..]);
+    r.receive(3, &c[1..]);
+    r.receive(5, &e);
+    let times: Vec<u64> = (0..=50).step_by(5).map(|d| pack(h(base + d, 0, 0))).collect();
+    {
+        let mut b = small_peer("dt-reopen", 2, 4, false);
+        let (a, e, c) = recs(&b.eng);
+        b.receive(1, &a);
+        b.receive(5, &e);
+        let path = b._dir.0.clone();
+        assert!(std::fs::metadata(format!("{path}/hist/dels.log")).is_ok_and(|m| m.len() == 64), "前提: 2 つの削除を書いた");
+        std::mem::forget(std::mem::replace(&mut b._dir, Dir(String::new())));
+        drop(b);
+        let b = open_small(path);
+        b.receive(3, &c);
+        assert_same_everywhere(&b, &r, world, &times, &[2, 4], "開き直し");
+    }
+    let path = tmp_path("dt-crash");
+    let st = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "the_delete_times_survive_reopen_and_crash", "--nocapture", "--test-threads", "1"])
+        .env("COLHIST_DT_CHILD", &path)
+        .env("COLHIST_DT_BASE", base.to_string())
+        .status()
+        .unwrap();
+    assert!(!st.success(), "前提: 子が落ちた");
+    let b = open_small(path);
+    let (_, _, c) = recs(&b.eng);
+    b.receive(3, &c);
+    assert_same_everywhere(&b, &r, world, &times, &[2, 4], "落ちた後");
+}
+
+/// 削除の時刻の表は、 全 peer が受け取り済みの線が一番新しい削除を越えるまで残る (線が一番古い削除だけを越えた間に届いた、 線より後・
+/// 一番新しい削除より前の書き込みは入らない)。 越えたら忘れて file を書き直す。 その後の新しい削除は前の削除の版数と一緒に足す (線より
+/// 後の書き込みは入らない)。
+#[test]
+fn the_delete_times_are_kept_until_the_line_passes_the_newest_delete() {
+    let world = enchudb_oplog::make_eid(1, 0);
+    let base = now_ms() + 5_000;
+    let b = small_peer("dt-line", 2, 4, false);
+    let (note, plain) = (b.hid(), b.eng.himo_id("notes.plain").unwrap() as u16);
+    let path = b._dir.0.clone();
+    let log = || std::fs::metadata(format!("{path}/hist/dels.log")).map(|m| m.len()).unwrap_or(0);
+    b.receive(1, &[tie(h(base, 0, 1), 1, world, plain, 9), delete(h(base + 20, 0, 1), 1, world)]);
+    b.receive(5, &[delete(h(base + 40, 0, 5), 5, world)]);
+    assert_eq!(log(), 64);
+    // 線が一番古い削除を越え、 一番新しい削除の前: 残る
+    b.eng.set_history_received_line(h(base + 30, 0, 0));
+    assert_eq!(log(), 64, "一番新しい削除の前で忘れた");
+    b.receive(3, &[tie(h(base + 35, 0, 3), 3, world, note, 4)]);
+    assert!(b.eng.history(b.row(world), COL).unwrap().is_empty(), "一番古い削除より後の書き込みが入った: {:?}", b.versions(world));
+    // 越えた: 忘れる
+    b.eng.set_history_received_line(h(base + 45, 0, 0));
+    assert_eq!(log(), 0, "線が一番新しい削除を越えても忘れない");
+    // その後の新しい削除と、 線より後・新しい削除より前の書き込み
+    b.receive(7, &[delete(h(base + 60, 0, 7), 7, world)]);
+    assert_eq!(log(), 64, "新しい削除と前の削除の版数を書く");
+    b.receive(3, &[tie(h(base + 50, 0, 3), 3, world, note, 5)]);
+    assert!(b.eng.history(b.row(world), COL).unwrap().is_empty(), "線より後の書き込みが入った: {:?}", b.versions(world));
 }
 
 /// 場所を使い回した後に、 消えた行宛ての削除より前の書き込みが届き、 その identity に削除を書き戻した新しい死んだ場所が払い出される
@@ -869,4 +1058,115 @@ fn a_fold_after_the_received_line_keeps_the_true_times() {
     assert_eq!(b.at(w1, p(base + 15)).value, Some(1), "線以下の書き込みが本当の時刻で写っていない: {:?}", b.versions(w1));
     let times: Vec<u64> = (0..=50).step_by(5).map(|d| p(base + d)).collect();
     assert_same_everywhere(&b, &r, w1, &times, &[1, 2, 4], "線の後の束ね");
+}
+
+// ─── 電源断 (`--features crashsim`) ───
+
+/// 場所を使い回した後の本体の書き出しの途中で電源が落ちた像 (page cache を失う) を開き、 削除より前の遅れた書き込みを受ける: 消えた
+/// 行の鎖に入る (時刻の順に受けた peer と同じ答え)。 前は `hist/gone.log` を本体の書き出しの最後 (履歴の置き場と一緒) まで書き出さず、
+/// 使い回し (gen.seg / prev.seg / entities / tomb.seg) だけが届いた像で件を失った。 使い回しは書き出しの前と、 書き出しの途中
+/// (`prev.seg` の段の後) の 2 つ。 像は表を書き出す前の段と本体の書き出しの途中。 表を書き出す前の
+/// 像では、 WAL の再生が使い回しをやり直す所 (`redo_reuse_eviction`) で表の件を戻す。
+#[cfg(all(feature = "crashsim", unix))]
+#[test]
+fn a_late_write_after_a_reuse_survives_power_loss() {
+    use enchudb_engine::engine::write_out_hook::{self, Phase};
+    use enchudb_oplog::crashsim::{self, Mode};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    struct Stop;
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            write_out_hook::set(None);
+            crashsim::stop();
+        }
+    }
+    let world = enchudb_oplog::make_eid(1, 0);
+    let base = now_ms() + 300_000; // 像を 6 つ撮る間も始まりより後
+    let recs = |hid: u16| {
+        (
+            vec![tie(h(base, 0, 1), 1, world, hid, 1), delete(h(base + 20, 0, 1), 1, world)],
+            vec![tie(h(base + 10, 0, 3), 3, world, hid, 2), tie(h(base + 30, 0, 3), 3, world, hid, 4)],
+            vec![tie(h(base + 12, 0, 5), 5, world, hid, 3), delete(h(base + 40, 0, 5), 5, world)],
+        )
+    };
+    let r = small_peer("pl-ref", 9, 4, false);
+    let (a, c, e) = recs(r.hid());
+    r.receive(1, &a[..1]);
+    r.receive(3, &c[..1]);
+    r.receive(5, &e[..1]);
+    r.receive(1, &a[1..]);
+    r.receive(3, &c[1..]);
+    r.receive(5, &e[1..]);
+    let times: Vec<u64> = (0..=45).step_by(2).map(|d| pack(h(base + d, 0, 0))).collect();
+    // (像を撮る段, その段の何回目か, 使い回しを書き出しの途中 (`prev.seg` の段の後) でするか)
+    let cases = [
+        (Phase::BeforeGoneRows, 1, false),
+        (Phase::BeforeGoneRows, 2, false),
+        (Phase::DeletesClosed, 1, false),
+        (Phase::BeforeVersions, 1, false),
+        (Phase::BeforeHistory, 1, false),
+        (Phase::BeforeVersions, 1, true),
+        (Phase::BeforeHistory, 1, true),
+    ];
+    for (i, (phase, nth, mid)) in cases.into_iter().enumerate() {
+        let what = format!("電源断 {phase:?} #{nth} 途中の使い回し={mid}");
+        crashsim::start();
+        let _stop = Stop;
+        let b = small_peer(&format!("pl-{i}"), 2, 4, false);
+        let path = b._dir.0.clone();
+        let img = format!("{path}-img");
+        cleanup(&img);
+        let _img_dir = Dir(img.clone());
+        let (a, _, _) = recs(b.hid());
+        b.receive(1, &a);
+        b.eng.oplog_sync().unwrap();
+        if !mid {
+            fill(&b);
+        }
+        // 失敗した時の手がかり: 像を撮るまでの書き出しの段 (thread: 段) と、 像と生きた DB の `gone.log` の長さ
+        let trail = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured = Arc::new(std::sync::Mutex::new(false));
+        {
+            let (live, img, eng) = (path.clone(), img.clone(), b.eng.clone());
+            let captured2 = captured.clone();
+            let seen = AtomicU32::new(0);
+            let filled = std::sync::atomic::AtomicBool::new(!mid);
+            let trail2 = trail.clone();
+            write_out_hook::set(Some(Arc::new(move |p: Phase| {
+                let name = std::thread::current().name().map(str::to_string).unwrap_or_default();
+                if !*captured2.lock().unwrap() {
+                    trail2.lock().unwrap().push(format!("{name}:{p:?}"));
+                }
+                if name != "pl-sync" {
+                    return;
+                }
+                if p == Phase::PrevWrittenOut && !filled.swap(true, Ordering::Relaxed) {
+                    fill_eng(&eng);
+                }
+                if p == phase && seen.fetch_add(1, Ordering::Relaxed) + 1 == nth {
+                    crashsim::capture(std::path::Path::new(&live), std::path::Path::new(&img), Mode::Lost).unwrap();
+                    *captured2.lock().unwrap() = true;
+                    let len = |d: &str| std::fs::metadata(format!("{d}/hist/gone.log")).map(|m| m.len() as i64).unwrap_or(-1);
+                    trail2.lock().unwrap().push(format!("captured: gone.log live {} img {}", len(&live), len(&img)));
+                }
+            })));
+            let e2 = b.eng.clone();
+            std::thread::Builder::new().name("pl-sync".into()).spawn(move || e2.oplog_sync().unwrap()).unwrap().join().unwrap();
+            write_out_hook::set(None);
+        }
+        assert!(std::path::Path::new(&img).exists(), "{what}: 像を撮れなかった");
+        drop(b);
+        crashsim::stop();
+        let eng = Engine::open_concurrent_with_oplog(&img, CAP).unwrap();
+        eng.set_peer_id(2);
+        let transport: Arc<dyn Transport> = Arc::new(InMemoryTransport::new());
+        let syncer = Syncer::new(eng.clone(), transport.clone());
+        let b = Peer { eng, transport, syncer, _dir: Dir(String::new()) };
+        let (_, c, e) = recs(b.hid());
+        assert!(b.eng.resolve_remote_eid_existing(world).is_none(), "{what}: 前提: 使い回しが像に届いた (写像が外れた)");
+        b.receive(3, &c);
+        b.receive(5, &e);
+        assert!(b.eng.history_row_of(world).is_some(), "{what}: 消えた行を引けない (`gone.log` の件を失った)。 段 {:?}", trail.lock().unwrap());
+        assert_same_everywhere(&b, &r, world, &times, &[1, 2, 3, 4], &what);
+    }
 }
