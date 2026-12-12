@@ -1202,9 +1202,16 @@ impl Engine {
         for l in h.lanes() {
             l.drain();
             let lp = l.lane_peer();
-            for w in l.pull_at_e(value, t)? {
-                let world = enchudb_oplog::make_eid(lp, w);
-                out.push(self.history_row_of(world).unwrap_or(world));
+            let ws = l.pull_at_e(value, t)?;
+            // 写像は lock 1 回でまとめて引く (行ごとに引くと束 1000 で 1 回の読みの半分を越えた)
+            for (w, m) in ws.iter().zip(self.eid_translator.get_many(lp, &ws)) {
+                let world = enchudb_oplog::make_eid(lp, *w);
+                out.push(match m {
+                    Some(local) if !self.slot_is_dead(self.slot_unchecked(enchudb_oplog::make_eid(peer, local))) => {
+                        enchudb_oplog::make_eid(peer, self.last_local_of_slot(self.slot_unchecked(enchudb_oplog::make_eid(peer, local))))
+                    }
+                    _ => world,
+                });
             }
         }
         Ok(out)
