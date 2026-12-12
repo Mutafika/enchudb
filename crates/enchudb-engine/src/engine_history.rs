@@ -67,7 +67,9 @@ impl Engine {
             // 受け取り済みの線) 以下の時刻なら、 確定した区間は変えずに線の直後に 「遅くとも」 で置く (cell = 履歴の最新を保つ。
             // 寄せるのは `note_raw_by`)
             let peer = if hlc == Hlc::ZERO || hlc == HIST_NO_TIME { 0 } else { hlc.peer };
-            if h.note_raw_by(slot, eid, value, time, extra, peer).is_err() {
+            // 他の peer の行は書き手の棚 (世界番号で引く)
+            let Some((c, s, e)) = self.hist_shelf(h, slot, eid, true) else { return };
+            if c.note_raw_by(s, e, value, time, extra, peer).is_err() {
                 self.record_fault(FaultKind::DiskSpace, "history: cannot grow the history segment — the change is not in the history");
             }
             return;
@@ -82,6 +84,85 @@ impl Engine {
         if h.note_raw(slot, eid, value, time, extra).is_err() {
             self.record_fault(FaultKind::DiskSpace, "history: cannot grow the history segment — the change is not in the history");
         }
+    }
+
+    // ─── 他の peer の行の棚 (世界番号で引く) ───
+    //
+    // sync する DB の列は、 他の peer の行の履歴を、 この DB の場所 (使い回される) でなく世界番号 (書き手の peer, 書き手の番号) で
+    // 引く棚に置く (`HistCol::lane_or_make`: 書き手の peer ごとの列、 場所 = 書き手の番号の場所)。 消えた行も、 削除だけ届いた行も、
+    // 場所を使い回した後も同じ棚なので、 消えた行を引く表・削除の時刻の表は要らない。 自分の行は今の場所の配列のまま。
+
+    /// 場所 `slot` の行 `row` (この DB の番号) が他の peer の行なら、 その世界番号 (書き手の peer, 書き手の番号)。 写像 (逆写像) は場所の
+    /// 今の行の物: `row` が場所の最後の行でなければ (使い回した場所の前の住人、 WAL の再生) 場所の前の住人の記録 (`prev.seg`) から。
+    #[inline]
+    fn hist_world_of(&self, slot: u32, row: u32) -> Option<(enchudb_oplog::PeerId, u32)> {
+        let w = self.eid_translator.reverse(slot);
+        if let Some(w) = w
+            && (row == self.generations().local(slot) || row == self.last_local_of_slot(slot))
+        {
+            return Some(w);
+        }
+        self.hist_world_of_prev(slot, row)
+    }
+
+    #[cold]
+    fn hist_world_of_prev(&self, slot: u32, row: u32) -> Option<(enchudb_oplog::PeerId, u32)> {
+        let r = self.generations().prev.record_of(slot, row)?;
+        (r.kind == crate::prev_slots::PrevKind::Translated).then_some((r.peer, r.number))
+    }
+
+    /// 列 `h` (sync する DB の列) の、 場所 `slot` の行 `row` の棚: 他の peer の行なら (書き手の棚, 書き手の場所, 書き手の番号)。 自分の
+    /// 行 / sync しない列は (列, 場所, 番号) のまま。 `make` なら棚が無ければ作る (書き手の道)。
+    #[inline]
+    fn hist_shelf<'a>(&self, h: &'a HistCol, slot: u32, row: u32, make: bool) -> Option<(&'a HistCol, u32, u32)> {
+        if !h.is_sync() {
+            return Some((h, slot, row));
+        }
+        match self.hist_world_of(slot, row) {
+            None => Some((h, slot, row)),
+            Some((peer, w)) => self.hist_lane(h, peer, w, make),
+        }
+    }
+
+    /// 世界番号 (`peer`, `w`) の棚。
+    fn hist_lane<'a>(&self, h: &'a HistCol, peer: enchudb_oplog::PeerId, w: u32, make: bool) -> Option<(&'a HistCol, u32, u32)> {
+        let l = if make {
+            match h.lane_or_make(peer) {
+                Ok(l) => l,
+                Err(_) => {
+                    self.record_fault(FaultKind::DiskSpace, "history: cannot make the shelf of a peer — the change is not in the history");
+                    return None;
+                }
+            }
+        } else {
+            h.lane(peer)?
+        };
+        Some((l, HistCol::lane_slot(w), w))
+    }
+
+    /// 世界番号 `world` の棚 (他の peer の行は書き手の棚、 自分の行は場所の配列: 番号 = 世代 | 場所)。 自分の行の場所が次の住人の
+    /// 物なら `PEND` (鎖の頭にしない)。
+    fn hist_world_shelf<'a>(&self, h: &'a HistCol, world: enchudb_oplog::EntityId, make: bool) -> Option<(&'a HistCol, u32, u32, u32)> {
+        let (peer, number) = (enchudb_oplog::eid_peer(world), enchudb_oplog::eid_local(world));
+        if peer != self.peer_id() {
+            return self.hist_lane(h, peer, number, make).map(|(c, s, e)| (c, s, e, 0));
+        }
+        // 自分の行: 畳んだ自分の行は残した行 (別名)
+        let row = match self.resolve_remote_eid_existing(world) {
+            Some(l) => {
+                let slot = self.slot_unchecked(l);
+                if self.eid_translator.reverse(slot).is_some() {
+                    // 自分の行を他の peer の行へ畳んだ (残した行は他の peer の行): その棚
+                    let (p, w) = self.eid_translator.reverse(slot)?;
+                    return self.hist_lane(h, p, w, make).map(|(c, s, e)| (c, s, e, 0));
+                }
+                self.last_local_of_slot(slot)
+            }
+            None => number,
+        };
+        let slot = self.generations().split(row).0;
+        let pend = if self.last_local_of_slot(slot) != row { history::flag::PEND } else { 0 };
+        Some((h, slot, row, pend))
     }
 
     /// sync する DB の受信から (行の lock の下): LWW で負けた書き込み (cell は変えない) を履歴にだけ足す。 履歴は書き込みの集まりで、
@@ -111,28 +192,9 @@ impl Engine {
             return;
         }
         let eid = self.generations().local(local);
-        if h.note_raw_by(local, eid, value, t, 0, hlc.peer).is_err() {
+        let Some((c, s, e)) = self.hist_shelf(&h, local, eid, true) else { return };
+        if c.note_raw_by(s, e, value, t, 0, hlc.peer).is_err() {
             self.record_fault(FaultKind::DiskSpace, "history: cannot grow the history segment — the change is not in the history");
-        }
-    }
-
-    /// sync する DB の受信から (行の lock の下): もう消えている行 `local` (最後の行) への、 別の peer の削除 (2 人が別々に消した)。
-    /// 本体には何もしないが、 履歴は削除の集まりにも順によらない答えを返す: 値の履歴がある列に、 その時刻の 「消えた」 を足す (先に
-    /// 届いた削除より前の時刻なら鎖の途中に入る)。
-    pub(super) fn hist_note_dead_delete(&self, local: u32, hlc: Hlc) {
-        if hlc == Hlc::ZERO || !self.hist.any() {
-            return;
-        }
-        let eid = self.last_local_of_slot(local);
-        let t = history::pack(hlc);
-        for hid in self.hist.declared() {
-            let Some(h) = self.hist.pin(hid as usize) else { continue };
-            if !h.is_sync() || t <= h.fixed() || h.latest_value(local, eid).is_none() {
-                continue;
-            }
-            if h.note_raw_by(local, eid, None, t, flag::DELETE, hlc.peer).is_err() {
-                self.record_fault(FaultKind::DiskSpace, "history: cannot grow the history segment — the change is not in the history");
-            }
         }
     }
 
@@ -147,9 +209,9 @@ impl Engine {
     /// 行の鎖に入れる (削除の後に届いても。 削除より後の時刻の物は入れない)。 よって消えた行の履歴は、 届いた順によらず 「削除より前の
     /// 全部の書き込み + 削除」。
     ///
-    /// 消えた行は宛名から引く ([`Self::history_row_of`]: 写像のある行は場所の最後の行、 場所を使い回した他の peer の行は使い回す時に
-    /// 覚えた表、 自分の行は宛名の番号)。 削除の集まりは、 その行の宣言した sync の列の削除の entry と、 削除の版数 (2 人が別々に消した
-    /// 行は一番新しい削除)。 書き込みが一番古い削除より前の時だけ入れ、 この列に無い削除の entry も足す (この列に値の無い時に消えた行)。
+    /// 消えた行は世界番号の棚で引く (他の peer の行は書き手の棚、 自分の行は宛名の番号の場所)。 削除の集まりは棚の削除の entry (受けた
+    /// 削除・自分の削除は宣言した sync の列の全部の棚に足してある: [`Self::hist_note_delete`]) と削除の版数。 書き込みが一番古い削除
+    /// より前の時だけ入れる。
     ///
     /// 呼び手は `Syncer` の当て込み (Tie / TieRef / TieNamed / Untie が当たらなかった時と、 もう無い自分の行宛ての record) と、 WAL の
     /// 中継の record の再生。 宣言の無い DB は atomic 1 回で戻る。
@@ -166,166 +228,116 @@ impl Engine {
         if hlc == Hlc::ZERO || self.hist.get(hid).is_none_or(|h| !h.is_sync()) {
             return;
         }
-        let Some((row, tomb)) = self.hist_dead_row_of(world) else { return };
-        if tomb == Hlc::ZERO {
-            return;
-        }
-        let slot = self.generations().split(row).0;
-        let t = history::pack(hlc);
-        let _row = self.row_locks.write(slot);
         let Some(h) = self.hist.pin(hid) else { return };
+        let t = history::pack(hlc);
         if t <= h.fixed() {
             return;
         }
-        // 削除の集まり: 削除の版数 (一番新しい削除)・受けた削除の時刻の表 (2 人以上が別々に消した行: 一番古い削除が届いた時に宣言した
-        // 列のどれにも値が無くても残る)・宣言した sync の列の削除の entry
-        let mut dels = vec![(history::pack(tomb), tomb.peer)];
-        let key = (enchudb_oplog::eid_peer(world), enchudb_oplog::eid_local(world));
-        dels.extend(self.hist.del_times(key).into_iter().map(|d| (history::pack(d), d.peer)));
-        for c in self.hist.declared() {
-            if let Some(o) = self.hist.pin(c as usize)
-                && o.is_sync()
-            {
-                dels.extend(o.delete_keys(slot, row));
+        let Some((c, s, e, pend)) = self.hist_world_shelf(&h, world, true) else { return };
+        // 削除の集まり: 棚の削除の entry と削除の版数 (一番新しい削除)
+        let mut dels = c.delete_keys(s, e);
+        if let Some(tomb) = self.hist_tomb_of(world) {
+            dels.push((history::pack(tomb), tomb.peer));
+        }
+        // 削除の無い行 (宛ての行を払い出せなかった等): 入れない
+        let Some(&first) = dels.iter().min() else { return };
+        // 一番古い削除より後の書き込みは入れない (その削除を先に受けた peer は捨てた: 削除優先)
+        if first <= (t, hlc.peer) {
+            return;
+        }
+        let _row = (c.lane_peer() == 0).then(|| self.row_locks.write(s));
+        if c.note_raw_by(s, e, value, t, pend, hlc.peer).is_err() {
+            self.record_fault(FaultKind::DiskSpace, "history: cannot grow the history segment — the change is not in the history");
+        }
+    }
+
+    /// 宛名 `world` の行の削除の版数 (消えていれば)。
+    fn hist_tomb_of(&self, world: enchudb_oplog::EntityId) -> Option<Hlc> {
+        let (peer, number) = (enchudb_oplog::eid_peer(world), enchudb_oplog::eid_local(world));
+        if let Some(l) = self.resolve_remote_eid_existing(world) {
+            let slot = self.slot_unchecked(l);
+            if self.slot_is_dead(slot) {
+                return Some(self.tombstone_version_of(slot)).filter(|&t| t != Hlc::ZERO);
+            }
+            if peer != self.peer_id() {
+                return None;
             }
         }
-        dels.sort_unstable();
-        dels.dedup();
-        // 一番古い削除より後の書き込みは入れない (その削除を先に受けた peer は捨てた: 削除優先。 削除の版数 = 一番新しい削除も
-        // 集まりに居るので、 どの削除よりも後の書き込みもここで落ちる)
-        if dels.first().is_some_and(|&d| d <= (t, hlc.peer)) {
-            return;
-        }
-        // 場所の最後の行でない (使い回した場所の前の住人): 鎖の頭にしない
-        let prev = if self.last_local_of_slot(slot) != row { history::flag::PEND } else { 0 };
-        if h.note_raw_by(slot, row, value, t, prev, hlc.peer).is_err() {
-            self.record_fault(FaultKind::DiskSpace, "history: cannot grow the history segment — the change is not in the history");
-            return;
-        }
-        // この列に無い削除の entry (この列に値の無いまま消えた行): 足す。 確定済みの線以下は足さない (削除はその前に入っている)
-        let have = h.delete_keys(slot, row);
-        for d in dels {
-            if d.0 > h.fixed() && !have.contains(&d) && h.note_raw_by(slot, row, None, d.0, history::flag::DELETE | prev, d.1).is_err() {
+        self.foreign_tombstone_of(peer, number)
+    }
+
+    /// 削除 (版数 `hlc`) を、 宣言した sync の列の全部の棚に足す (値の無い列も: 2 人以上が別々に消した行の一番古い削除を、 後から届く
+    /// 削除より前の書き込みが引く。 削除だけの鎖は読みでは 「何も無い」)。 `at` は棚 (列ごとに引く)。 確定済みの線以下は足さない。
+    fn hist_note_delete_with(&self, hlc: Hlc, at: impl Fn(&HistCol) -> Option<(&HistCol, u32, u32, u32)>) {
+        let t = history::pack(hlc);
+        for hid in self.hist.declared() {
+            let Some(h) = self.hist.pin(hid as usize) else { continue };
+            if !h.is_sync() || t <= h.fixed() {
+                continue;
+            }
+            let Some((c, s, e, pend)) = at(&h) else { continue };
+            if c.note_raw_by(s, e, None, t, flag::DELETE | pend, hlc.peer).is_err() {
                 self.record_fault(FaultKind::DiskSpace, "history: cannot grow the history segment — the change is not in the history");
             }
         }
     }
 
-    /// sync する DB の受信の削除 (宛名 `world`、 版数 `hlc`) を当てる前に: その削除と、 それまでに知っていた削除 (行の削除の版数 /
-    /// 使い回した行の表 / 退避表) を削除の時刻の表に足す (`history::DeleteTimes`)。 2 人以上が別々に消した行の一番古い削除を、 その行の
-    /// 書き込みが届きうる間 (全 peer が受け取り済みの線が一番新しい削除を越えるまで) 引けるようにする: 一番古い削除が届いた時に宣言
-    /// した列のどれにも値が無い (作成より先に削除が届いて、 この DB にまだ行の番号が無いのも) と、 削除の版数 (一番新しい削除だけ) からは
-    /// 消えていた。 宣言の無い DB は呼ばない (呼び手が `hist.any()` を見る)。
+    /// 行 `local` を消す道 (`apply_delete_gated`、 行の lock の下、 自分の削除も受けた削除も): 削除を宣言した sync の列のうち、 値の
+    /// 無い列の棚に足す (値のある列は cell を落とす道 `live_remove` が足す)。 古い削除 (行の削除の版数より前) も足す。
+    pub(super) fn hist_note_delete(&self, local: u32, hlc: Hlc) {
+        if hlc == Hlc::ZERO || !self.hist_sync() {
+            return;
+        }
+        let row = self.last_local_of_slot(local);
+        let live = !self.slot_is_dead(local);
+        self.hist_note_delete_with(hlc, |h| {
+            if live && self.himos[h.hid as usize].get_value(local).is_some() {
+                return None;
+            }
+            self.hist_shelf(h, local, row, true).map(|(c, s, e)| (c, s, e, 0))
+        });
+    }
+
+    /// sync する DB の受信の削除 (宛名 `world`、 版数 `hlc`): この DB に写像の無い行 (作成より先に届いた削除・場所を使い回した消えた
+    /// 行・もう無い自分の行) の削除を、 宣言した sync の列の全部の棚に足す。 写像のある行は消す道 ([`Self::hist_note_delete`]) が足す。
     pub(super) fn hist_note_received_delete(&self, world: enchudb_oplog::EntityId, hlc: Hlc) {
         if hlc == Hlc::ZERO || !self.hist_sync() {
             return;
         }
-        let (peer, number) = (enchudb_oplog::eid_peer(world), enchudb_oplog::eid_local(world));
-        let known = match self.hist_dead_row_of(world) {
-            Some((_, t)) => t,
-            None => self.foreign_tombstone_of(peer, number).unwrap_or(Hlc::ZERO),
-        };
-        self.hist.del_note((peer, number), hlc, known);
-    }
-
-    /// sync する DB の受信から: 消えて場所を使い回した行 (宛名 `world`) への削除 (2 人が別々に消した)。 値の履歴がある列に、 その
-    /// 時刻の 「消えた」 を足す ([`Self::hist_note_dead_delete`] の、 写像の外れた行の形)。
-    pub(super) fn hist_note_gone_delete(&self, world: enchudb_oplog::EntityId, hlc: Hlc) {
-        if hlc == Hlc::ZERO || !self.hist.any() {
+        if self.resolve_remote_eid_existing(world).is_some() {
             return;
         }
-        let Some((row, _)) = self.hist_dead_row_of(world) else { return };
-        let slot = self.generations().split(row).0;
-        let prev = if self.last_local_of_slot(slot) != row { history::flag::PEND } else { 0 };
-        let t = history::pack(hlc);
-        let _row = self.row_locks.write(slot);
-        for hid in self.hist.declared() {
-            let Some(h) = self.hist.pin(hid as usize) else { continue };
-            if !h.is_sync() || t <= h.fixed() || h.latest_value(slot, row).is_none() {
-                continue;
-            }
-            if h.note_raw_by(slot, row, None, t, history::flag::DELETE | prev, hlc.peer).is_err() {
-                self.record_fault(FaultKind::DiskSpace, "history: cannot grow the history segment — the change is not in the history");
-            }
-        }
+        self.hist_note_delete_with(hlc, |h| self.hist_world_shelf(h, world, true));
     }
 
-    /// 宛名 `world` (相手から届いた record の宛名と同じ世界番号) の行の、 この DB の番号 (世代 | 場所)。 消えた行も引く: 履歴の読み
-    /// (`value_at` / `history`) に渡せば、 削除より前の値を聞ける (監査)。 生きた行は今の行、 引けなければ None。
+    /// 宛名 `world` (相手から届いた record の宛名と同じ世界番号) の行の、 この DB の番号。 履歴の読み (`value_at` / `history`) に渡す。
     ///
-    /// - 他の peer の行: 写像があればその場所の最後の行。 場所を使い回して写像が外れた行は、 列の履歴を宣言した sync する DB だけ
-    ///   使い回す時に覚えた表 (`hist/gone.log`、 全 peer が受け取り済みの線が削除を越えるまで)
-    /// - 自分の行: 宛名の番号 (畳んだ自分の行は残した行)
+    /// - 生きている行: この DB の番号 (世代 | 場所)
+    /// - 消えた他の peer の行: 世界番号そのもの (棚は世界番号で引く。 場所を使い回した後も同じ)
+    /// - 消えた自分の行: 宛名の番号 (畳んだ自分の行は残した行)
     pub fn history_row_of(&self, world: enchudb_oplog::EntityId) -> Option<enchudb_oplog::EntityId> {
         let self_peer = self.peer_id();
-        if let Some((row, _)) = self.hist_dead_row_of(world) {
-            return Some(enchudb_oplog::make_eid(self_peer, row));
-        }
-        let l = self.resolve_remote_eid_existing(world)?;
-        let slot = self.slot_unchecked(l);
-        Some(enchudb_oplog::make_eid(self_peer, self.last_local_of_slot(slot)))
-    }
-
-    /// 宛名 `world` の行が消えていれば (行の番号, 削除の版数)。 生きている / 引けなければ None。
-    fn hist_dead_row_of(&self, world: enchudb_oplog::EntityId) -> Option<(u32, Hlc)> {
         let peer = enchudb_oplog::eid_peer(world);
-        let number = enchudb_oplog::eid_local(world);
-        let dead_slot = |slot: u32| -> Option<(u32, Hlc)> {
-            if !self.slot_is_dead(slot) {
-                return None;
+        match self.resolve_remote_eid_existing(world) {
+            Some(l) => {
+                let slot = self.slot_unchecked(l);
+                if peer != self_peer && self.slot_is_dead(slot) {
+                    return Some(world);
+                }
+                Some(enchudb_oplog::make_eid(self_peer, self.last_local_of_slot(slot)))
             }
-            Some((self.last_local_of_slot(slot), self.tombstone_version_of(slot)))
-        };
-        if peer == self.peer_id() {
-            return match self.resolve_remote_eid_existing(world) {
-                Some(l) => dead_slot(self.slot_unchecked(l)),
-                // もう無い自分の行 (場所を使い回した): 宛名の番号が行の番号、 削除の版数は使い回す時に移した物 (#914)
-                None => self.foreign_tombstone_of(peer, number).map(|t| (number, t)),
-            };
-        }
-        // 場所を使い回した他の peer の行 (写像が外れた。 後から写像が作り直されても (作成より先に届いた削除と同じ形の、 退避した
-        // 削除を書き戻した場所) 前の行を指す)
-        if let Some(x) = self.hist.gone_of((peer, number)) {
-            return Some(x);
-        }
-        dead_slot(self.slot_unchecked(self.resolve_remote_eid_existing(world)?))
-    }
-
-    /// 場所を使い回す時 (`prepare_reuse`、 列の履歴を宣言した sync する DB): 写像を外した他の peer の identity `ids` は、 消えた行
-    /// `gone` (削除の版数 `tomb`)。 削除より前の書き込みが後で届いた時に、 その行の鎖を引く ([`Self::hist_dead_row_of`])。
-    pub(super) fn hist_note_gone_ids(&self, ids: &[(enchudb_oplog::PeerId, u32)], gone: u32, tomb: Hlc) {
-        if tomb == Hlc::ZERO || !self.hist.any() || !self.hist_sync() {
-            return;
-        }
-        let fixed = self.hist.declared().into_iter().filter_map(|h| self.hist.get(h as usize).map(|c| c.fixed())).min().unwrap_or(0);
-        if history::pack(tomb) <= fixed {
-            return; // その削除より前の書き込みは、 もう履歴に入らない
-        }
-        for &key in ids {
-            self.hist.gone_note(key, gone, tomb);
-        }
-    }
-
-    /// きれいに閉じなかった後に開く時 (宣言した列を開いた後、 `.eidmap` を読む前): `prev.seg` の書き出していない使い回しの記録 `records`
-    /// のうち翻訳した行の物を、 消えた行の表に戻す。 記録は 「identity (相手の peer, 相手の番号) は行 `gone` で、 削除の版数 `tomb`」
-    /// で、 使い回しが disk に届いたかによらず正しい。 表の件は使い回す時に足すが、 書き出す前に電源が落ちると失う: 使い回しの記録
-    /// が届いた像 (開く時の写像の見分け `prev_evicted` が写像を外す像も、 WAL の再生がやり直す前に外れている像も) で戻す。 書き出し
-    /// 済みの周期の記録は、 sidecar の書き出しの頭で表を書き出してある。
-    pub(super) fn hist_restore_gone_rows(&self, records: &[(u32, crate::prev_slots::PrevRecord)]) {
-        if !self.hist.any() || !self.hist_sync() {
-            return;
-        }
-        for (_, r) in records {
-            if r.kind == crate::prev_slots::PrevKind::Translated {
-                self.hist_note_gone_ids(&[(r.peer, r.number)], r.gone, r.tomb);
-            }
+            None if peer != self_peer => (self.foreign_tombstone_of(peer, enchudb_oplog::eid_local(world)).is_some()
+                || self.hist.cols().iter().any(|h| h.lane(peer).is_some()))
+            .then_some(world),
+            None => Some(world),
         }
     }
 
     /// 名前で束ねる時 (`merge_entity_into`、 sync する DB の宣言した列): 消える行 `s` の書き込みを残る行 `d` の鎖へ 1 件ずつ写す
     /// (遅れて届いた書き込みを何件かまとめて当てるのと同じ: 鎖の途中に入る)。 束ねた行の履歴は 2 つの identity の書き込みを書き手の
     /// HLC の順に合わせた物 (束ねを知る時は peer ごとに違う。 名前で最初から束ねた peer では消える側の行が一度も無い)。 写さないのは
-    /// 宣言の時の値・「遅くとも」 (時刻が peer ごと)・削除と外した entry。 行の lock は呼び手が持たない。
+    /// 宣言の時の値・「遅くとも」 (時刻が peer ごと)・削除と外した entry。 消える側が他の peer の行なら、 その棚の entry はここで外す
+    /// (写像はこの後に外れる)。 行の lock は呼び手が持たない。
     pub(super) fn hist_fold_copy(&self, s: u32, d: u32) {
         if !self.hist.any() {
             return;
@@ -336,18 +348,25 @@ impl Engine {
             if !h.is_sync() {
                 continue;
             }
+            let Some((sc, ss, se)) = self.hist_shelf(&h, s, srow, false) else { continue };
             let entries = {
                 let _r = self.row_locks.write(s);
-                h.identity_entries(s, srow)
+                sc.identity_entries(ss, se)
             };
+            let Some((dc, ds, de)) = self.hist_shelf(&h, d, drow, true) else { continue };
             let _w = self.row_locks.write(d);
             for (time, peer, value, flags) in entries.into_iter().rev() {
                 if flags & (history::flag::BASE | history::flag::OBSERVED | history::flag::DELETE) != 0 {
                     continue;
                 }
-                if h.note_copy(d, drow, value, time, 0, peer).is_err() {
+                if dc.note_copy(ds, de, value, time, 0, peer).is_err() {
                     self.record_fault(FaultKind::DiskSpace, "history: cannot grow the history segment — the change is not in the history");
                 }
+            }
+            if sc.lane_peer() != 0
+                && let Err(e) = sc.void_identity(ss, se)
+            {
+                eprintln!("warning: history of himo {hid}: cannot drop the folded row's entries ({e})");
             }
         }
     }
@@ -400,6 +419,8 @@ impl Engine {
             return;
         }
         let _row = self.row_locks.write(slot);
+        // 他の peer の行は書き手の棚 (record の行が場所の前の住人なら、 その記録の世界番号)
+        let Some((h, slot, eid)) = self.hist_shelf(h, slot, eid, true) else { return };
         if let Some(old) = renamed_from {
             h.void_at(slot, eid, history::pack(hlc), old);
         }
@@ -536,9 +557,6 @@ impl Engine {
         let horizon = history::pack(next) - 1;
         let col = HistCol::create_with(dir, id as u16, horizon, self.max_entities(), shift).map_err(|e| format!("declare_history: {e}"))?;
         col.set_sync(self.hist_sync());
-        if self.hist_sync() {
-            self.hist.gone_attach(dir);
-        }
         let g;
         {
             // 列の書き手を止める (レビュー 1 回目の 5: 前は書き手と並んで走り、 走査の後・登録の前の書き込みを落とした)。 止めている間に
@@ -554,10 +572,14 @@ impl Engine {
                 if !self.entities.is_live(slot) {
                     continue;
                 }
-                col.note_raw(slot, self.generations().local(slot), Some(v), horizon, flag::BASE).map_err(|e| undo(format!("declare_history: {e}")))?;
+                // 他の peer の行は書き手の棚
+                let Some((c, s, e)) = self.hist_shelf(&col, slot, self.generations().local(slot), true) else {
+                    return Err(undo("declare_history: cannot make the shelf of a peer".into()));
+                };
+                c.note_raw(s, e, Some(v), horizon, flag::BASE).map_err(|e| undo(format!("declare_history: {e}")))?;
             }
             // 宣言の時の値を繋いでから登録する (係は登録で動き出す)
-            col.catch_up();
+            col.catch_up_all();
             col.write_out(true).map_err(|e| undo(format!("declare_history: {e}")))?;
             // WAL の無い engine: この session の途中の flush が立てた 「きれい」 の印を倒して書き出す (宣言の後の書き込みは印を倒さない
             // ので、 その後に落ちると開く時の cell と履歴の突き合わせが走らない: レビュー 2 回目 D2)
@@ -622,10 +644,6 @@ impl Engine {
         #[cfg(not(target_arch = "wasm32"))]
         if let Backing::Segments(set) = &self.backing {
             HistCol::remove_files(set.dir(), id as u16);
-        }
-        // 消えた行の表 (sync する DB) も、 宣言が無くなれば消す
-        if !self.hist.any_declared() {
-            self.hist.gone_detach();
         }
         // 外し終えた (宣言・列・file)。 version を戻せなかったのは Err にしない (呼び直すと Ok(false) になり、 「書けなければ何も変えずに
         // Err」 と食い違った: レビュー 2 回目 D8)。 次に書き手で開いた時に戻す
@@ -753,13 +771,10 @@ impl Engine {
                 self.hist.hold(h, horizon);
                 continue;
             }
-            match HistCol::open(set.dir(), h, self.max_entities(), readonly) {
+            match HistCol::open(set.dir(), h, self.max_entities(), readonly).and_then(|c| c.open_lanes().map(|_| c)) {
                 Ok(c) => {
                     // sync する DB の列 (順は (時刻, peer)): 繋ぎ直しより前に決める
                     c.set_sync(self.hist_sync());
-                    if self.hist_sync() && !readonly {
-                        self.hist.gone_attach(set.dir());
-                    }
                     if c.declared_horizon() != horizon {
                         eprintln!("warning: history of himo {h}: the start in the file differs from the declaration");
                     }
@@ -826,7 +841,7 @@ impl Engine {
         for h in self.hist.cols() {
             // 再生で足した entry を繋ぐ
             let a = std::time::Instant::now();
-            h.catch_up();
+            h.catch_up_all();
             let b = std::time::Instant::now();
             if repair {
                 self.reconcile_history(&h);
@@ -858,8 +873,8 @@ impl Engine {
         let hid = h.hid as usize;
         let Some(t) = self.hist_table_of(h.hid) else { return };
         let has_ver = self.has_cell_version();
-        // (場所, eid, 値, 時刻 (None = 遅くとも), 削除)
-        type Append = (u32, u32, Option<u64>, Option<u64>, bool);
+        // (列 (棚), 場所, eid, 値, 時刻 (None = 遅くとも), 削除)
+        type Append<'a> = (&'a HistCol, u32, u32, Option<u64>, Option<u64>, bool);
         let mut appends: Vec<Append> = Vec::new();
         for slot in 0..self.max_entities() {
             if !t.contains(slot) {
@@ -869,16 +884,20 @@ impl Engine {
             let eid = if live { self.generations().local(slot) } else { self.last_local_of_slot(slot) };
             // 前の住人 (今 / 最後の行より前) は消えている: 最新に値が残っていれば削除の 「遅くとも」 を足す (削除の record が再生で
             // 当たらない像: 場所の使い回しまで届いた本体に、 前の住人の削除の entry だけ届かなかった)。 時刻は次の住人の最初の時刻
-            let res = h.residents(slot);
-            for (i, &(r, v, last, _)) in res.iter().enumerate() {
-                if r == eid || v.is_none() {
-                    continue;
+            // 他の peer の行は書き手の棚 (場所の前の住人は場所の配列に居ない)
+            let Some((c, cs, ce)) = self.hist_shelf(h, slot, eid, true) else { continue };
+            if c.lane_peer() == 0 {
+                let res = h.residents(slot);
+                for (i, &(r, v, last, _)) in res.iter().enumerate() {
+                    if r == eid || v.is_none() {
+                        continue;
+                    }
+                    let next_first = i.checked_sub(1).map(|j| res[j].3).filter(|&nf| nf > last);
+                    appends.push((h, slot, r, None, next_first.map(|nf| nf | OBSERVED_AT), true));
                 }
-                let next_first = i.checked_sub(1).map(|j| res[j].3).filter(|&nf| nf > last);
-                appends.push((slot, r, None, next_first.map(|nf| nf | OBSERVED_AT), true));
             }
             let want = if live { self.himos[hid].get_value(slot) } else { None };
-            let top = h.latest_value(slot, eid);
+            let top = c.latest_value(cs, ce);
             match top {
                 Some((v, _)) if v == want => continue,
                 None if want.is_none() => continue,
@@ -887,7 +906,7 @@ impl Engine {
             if !live {
                 let tomb = self.tombstone_version_of(slot);
                 let at = (tomb != Hlc::ZERO).then(|| history::pack(tomb) | OBSERVED_AT).filter(|&x| top.is_some_and(|(_, tt)| x & !OBSERVED_AT > tt));
-                appends.push((slot, eid, None, at, true));
+                appends.push((c, cs, ce, None, at, true));
                 continue;
             }
             // 外さずに足すだけ: entry だけ届いた書き込みも手元で在った書き込み。 cell の値を 「遅くとも」 で足す (時刻は cell の版数が
@@ -899,7 +918,7 @@ impl Engine {
                 .then(|| history::pack(ver))
                 .filter(|&vt| top.is_none_or(|(_, tt)| vt > tt))
                 .map(|vt| vt | OBSERVED_AT);
-            appends.push((slot, eid, want, at, false));
+            appends.push((c, cs, ce, want, at, false));
         }
         if appends.is_empty() && !h.needs_relink() {
             return;
@@ -914,7 +933,7 @@ impl Engine {
         // 時刻の分からない 「遅くとも」 は、 列の時計の次と開いた時の壁時計の遅い方 (本当の書き込みは開く前: 列の時計は落ちた entry の
         // 時刻まで進んでいないことがある。 前は列の時計の次で、 本当の書き込みより前の時刻を 「遅くとも」 と言った: レビュー 2 回目 D3)
         let wall = history::pack(Hlc { wall: now_ms(), logical: 0, peer: 0 });
-        for (slot, eid, value, at, deleting) in appends {
+        for (c, slot, eid, value, at, deleting) in appends {
             let (time, mut extra) = match at {
                 Some(x) if x & OBSERVED_AT != 0 => (x & !OBSERVED_AT, flag::OBSERVED),
                 Some(x) => (x, 0),
@@ -923,9 +942,9 @@ impl Engine {
             if deleting {
                 extra |= flag::DELETE;
             }
-            let _ = h.note_raw(slot, eid, value, time, extra);
+            let _ = c.note_raw(slot, eid, value, time, extra);
         }
-        h.catch_up();
+        h.catch_up_all();
     }
 
     /// WAL を付ける時 (`spawn_consumer_with_oplog`): WAL の時計を、 宣言した列の時計 (見た最大の時刻) より先へ進める。
@@ -945,7 +964,7 @@ impl Engine {
         }
         for h in self.hist.cols() {
             // 場所ごとの最新を置く前に末尾まで繋ぐ
-            h.catch_up();
+            h.catch_up_all();
             if let Err(e) = h.persist_heads() {
                 eprintln!("warning: history of himo {}: heads not stored ({e}); the next open rebuilds them", h.hid);
             }
@@ -962,7 +981,7 @@ impl Engine {
                 h.write_out(all)?;
             }
         }
-        self.hist.gone_sync()
+        Ok(())
     }
 
     fn hist_col(&self, himo: &str) -> Result<history::HistPin<'_>, HistError> {
@@ -1129,20 +1148,39 @@ impl Engine {
     /// 前の住人の eid で前の住人の値を読む。
     pub fn value_at(&self, eid: enchudb_oplog::EntityId, himo: &str, t: u64) -> Result<At, HistError> {
         let h = self.hist_col(himo)?;
+        match self.hist_read_shelf(&h, eid) {
+            Some((c, s, e)) => Ok(c.value_at(s, e, t)?),
+            None => {
+                h.value_at(0, u32::MAX, t)?;
+                Ok(At { value: None, seq: None, uncertain: false })
+            }
+        }
+    }
+
+    /// 読みの棚: 行 `eid` (この DB の番号、 消えた他の peer の行は世界番号 = [`Self::history_row_of`]) の (列, 場所, identity)。
+    /// 他の peer の行は書き手の棚 (無ければ None = 何も無い)。
+    fn hist_read_shelf<'a>(&self, h: &'a HistCol, eid: enchudb_oplog::EntityId) -> Option<(&'a HistCol, u32, u32)> {
+        let peer = enchudb_oplog::eid_peer(eid);
         let local = enchudb_oplog::eid_local(eid);
-        Ok(h.value_at(self.slot_unchecked(eid), local, t)?)
+        if peer != self.peer_id() && peer != 0 {
+            if !h.is_sync() {
+                return Some((h, self.slot_unchecked(eid), local));
+            }
+            return self.hist_lane(h, peer, local, false);
+        }
+        self.hist_shelf(h, self.slot_unchecked(eid), local, false)
     }
 
     /// 行 `eid` の列 `himo` の `n` 回目の変更 (宣言の時の値 / 最初の書き込み = 0)。
     pub fn value_at_seq(&self, eid: enchudb_oplog::EntityId, himo: &str, n: u64) -> Result<Option<Change>, HistError> {
         let h = self.hist_col(himo)?;
-        Ok(h.at_seq(self.slot_unchecked(eid), enchudb_oplog::eid_local(eid), n))
+        Ok(self.hist_read_shelf(&h, eid).and_then(|(c, s, e)| c.at_seq(s, e, n)))
     }
 
     /// 行 `eid` の列 `himo` の変更の一覧 (古い順)。
     pub fn history(&self, eid: enchudb_oplog::EntityId, himo: &str) -> Result<Vec<Change>, HistError> {
         let h = self.hist_col(himo)?;
-        Ok(h.history(self.slot_unchecked(eid), enchudb_oplog::eid_local(eid)))
+        Ok(self.hist_read_shelf(&h, eid).map(|(c, s, e)| c.history(s, e)).unwrap_or_default())
     }
 
     /// 時点 `t` に列 `himo` が `value` だった行 (eid、 順不同)。 値ごとに、 最初に見た時に差分の並びを作り、 後は裏の係が足す。
@@ -1153,7 +1191,17 @@ impl Engine {
         // 今の円柱の近道 (t ≥ 時計) は外した: cell を書いた後・entry を足す前に読むと後の変更を含み、 entry が足された後は消えた (レビュー
         // 1 回目の 6)。 今は entry を cell より先に足し、 確定の線 (`history_clock`) 以下の時点の答えは後から変わらない
         let peer = self.peer_id();
-        Ok(h.pull_at_e(value, t)?.into_iter().map(|l| enchudb_oplog::make_eid(peer, l)).collect())
+        let mut out: Vec<enchudb_oplog::EntityId> = h.pull_at_e(value, t)?.into_iter().map(|l| enchudb_oplog::make_eid(peer, l)).collect();
+        // 他の peer の行 (棚): 世界番号で集め、 生きている行はこの DB の番号に戻す (消えた行は世界番号 = `history_row_of`)
+        for l in h.lanes() {
+            l.drain();
+            let lp = l.lane_peer();
+            for w in l.pull_at_e(value, t)? {
+                let world = enchudb_oplog::make_eid(lp, w);
+                out.push(self.history_row_of(world).unwrap_or(world));
+            }
+        }
+        Ok(out)
     }
 
     /// 列 `himo` の確定の線: この時刻以下の時点の読み (`value_at` / `pull_at`) は後から変わらない。 書きかけが無ければ見た最大の時刻
@@ -1225,6 +1273,10 @@ impl Engine {
             h.request_trim(t);
             let at = t.min(h.fixed());
             let r = h.drop_before(at, || self.hist.quiesce(id)).map_err(|e| format!("delete_history_before: {e}"))?;
+            // 棚 (他の peer の行) も同じ所まで
+            for l in h.lanes() {
+                l.drop_before(at, || self.hist.quiesce(id)).map_err(|e| format!("delete_history_before: {e}"))?;
+            }
             h.note_trim_done(at);
             return Ok(r);
         }
@@ -1261,8 +1313,6 @@ impl Engine {
                 c.advance_line(t);
             }
         }
-        // 線を越えた削除の消えた行は忘れる (その削除より前の書き込みは、 もう履歴に入らない)
-        self.hist.gone_forget_upto(t);
         self.apply_history_trims();
     }
 
@@ -1281,7 +1331,12 @@ impl Engine {
             if c.heads_stale() {
                 continue;
             }
-            match c.drop_before(t, || self.hist.quiesce(id)) {
+            match c.drop_before(t, || self.hist.quiesce(id)).and_then(|r| {
+                for l in c.lanes() {
+                    l.drop_before(t, || self.hist.quiesce(id))?;
+                }
+                Ok(r)
+            }) {
                 Ok(_) => c.note_trim_done(t),
                 Err(e) => eprintln!("warning: history of himo {h}: cannot drop old history before {t}: {e}"),
             }
