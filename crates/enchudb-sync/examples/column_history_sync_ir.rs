@@ -230,6 +230,62 @@ fn main() {
                 eng.oplog_sync().unwrap();
             }
         }
+        "write_own" | "at_own" => {
+            // 自分の行 1 万 (自分で作って a を書く)。 write_own = 自分の行の a の書き換え、 at_own = 自分の行の時点 t の 1 行
+            let own: Vec<u64> = (0..ROWS)
+                .map(|i| {
+                    let r = eng.entity_in("t").unwrap();
+                    eng.tie_to_by_id(r, hids[0], i % 1000);
+                    r
+                })
+                .collect();
+            eng.oplog_commit();
+            let t = enchudb_engine::history::pack(hlc(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64 + 1, 0));
+            for _ in 0..n {
+                let r = rng.next();
+                let e = own[(r % u64::from(ROWS)) as usize];
+                if op == "write_own" {
+                    eng.tie_to_by_id(e, hids[0], (r >> 40) as u32 % 1000);
+                } else if hist {
+                    sum = sum.wrapping_add(eng.value_at(e, "t.a", t).unwrap().value.unwrap_or(0));
+                }
+            }
+        }
+        "at_gone" => {
+            // 書き手 1 が行を全部消した後の、 消えた行の削除より前の時点 t の 1 行 (行は `history_row_of` で引く)
+            let t = enchudb_engine::history::pack(hlc(t1, 0));
+            let dels: Vec<WireRecord> = (0..u64::from(ROWS))
+                .map(|i| {
+                    t1 += 1;
+                    WireRecord::unsigned(hlc(t1, 1), 1, DecodedOp::Delete { eid: world(i) })
+                })
+                .collect();
+            deliver(dels);
+            if hist {
+                let gone: Vec<u64> = (0..u64::from(ROWS)).map(|i| eng.history_row_of(world(i)).unwrap()).collect();
+                for _ in 0..n {
+                    let e = gone[(rng.next() % u64::from(ROWS)) as usize];
+                    sum = sum.wrapping_add(eng.value_at(e, "t.a", t).unwrap().value.unwrap_or(0));
+                }
+            }
+        }
+        "pull" => {
+            // 書き手 1 が 1000 行の a を 7777 にした後の、 時点 t に 7777 だった行 (束 1000) の 1 回
+            let ups: Vec<WireRecord> = (0..1000u64)
+                .map(|i| {
+                    t1 += 1;
+                    tie(hlc(t1, 1), world(i * 7), hids[0], 7777)
+                })
+                .collect();
+            deliver(ups);
+            let t = enchudb_engine::history::pack(hlc(t1, 0));
+            if hist {
+                for _ in 0..n {
+                    sum = sum.wrapping_add(eng.pull_at("t.a", 7777, t).unwrap().len() as u64);
+                }
+                assert_eq!(eng.pull_at("t.a", 7777, t).unwrap().len(), 1000);
+            }
+        }
         other => panic!("unknown op {other}"),
     }
     std::hint::black_box(sum);

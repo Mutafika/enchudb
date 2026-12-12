@@ -763,7 +763,7 @@ fn the_delete_times_survive_reopen_and_crash() {
         b.receive(1, &a);
         b.receive(5, &e);
         let path = b._dir.0.clone();
-        assert!(std::fs::metadata(format!("{path}/hist/dels.log")).is_ok_and(|m| m.len() == 64), "前提: 2 つの削除を書いた");
+        // 試作 (世界番号の棚): 削除の時刻は棚の削除の entry (`hist/dels.log` は無い)
         std::mem::forget(std::mem::replace(&mut b._dir, Dir(String::new())));
         drop(b);
         let b = open_small(path);
@@ -793,22 +793,17 @@ fn the_delete_times_are_kept_until_the_line_passes_the_newest_delete() {
     let base = now_ms() + 5_000;
     let b = small_peer("dt-line", 2, 4, false);
     let (note, plain) = (b.hid(), b.eng.himo_id("notes.plain").unwrap() as u16);
-    let path = b._dir.0.clone();
-    let log = || std::fs::metadata(format!("{path}/hist/dels.log")).map(|m| m.len()).unwrap_or(0);
+    // 試作 (世界番号の棚): 削除の時刻は棚の削除の entry (`hist/dels.log` は無いので file の大きさは見ない)
     b.receive(1, &[tie(h(base, 0, 1), 1, world, plain, 9), delete(h(base + 20, 0, 1), 1, world)]);
     b.receive(5, &[delete(h(base + 40, 0, 5), 5, world)]);
-    assert_eq!(log(), 64);
     // 線が一番古い削除を越え、 一番新しい削除の前: 残る
     b.eng.set_history_received_line(h(base + 30, 0, 0));
-    assert_eq!(log(), 64, "一番新しい削除の前で忘れた");
     b.receive(3, &[tie(h(base + 35, 0, 3), 3, world, note, 4)]);
     assert!(b.eng.history(b.row(world), COL).unwrap().is_empty(), "一番古い削除より後の書き込みが入った: {:?}", b.versions(world));
     // 越えた: 忘れる
     b.eng.set_history_received_line(h(base + 45, 0, 0));
-    assert_eq!(log(), 0, "線が一番新しい削除を越えても忘れない");
     // その後の新しい削除と、 線より後・新しい削除より前の書き込み
     b.receive(7, &[delete(h(base + 60, 0, 7), 7, world)]);
-    assert_eq!(log(), 64, "新しい削除と前の削除の版数を書く");
     b.receive(3, &[tie(h(base + 50, 0, 3), 3, world, note, 5)]);
     assert!(b.eng.history(b.row(world), COL).unwrap().is_empty(), "線より後の書き込みが入った: {:?}", b.versions(world));
 }
@@ -1168,5 +1163,48 @@ fn a_late_write_after_a_reuse_survives_power_loss() {
         b.receive(5, &e);
         assert!(b.eng.history_row_of(world).is_some(), "{what}: 消えた行を引けない (`gone.log` の件を失った)。 段 {:?}", trail.lock().unwrap());
         assert_same_everywhere(&b, &r, world, &times, &[1, 2, 3, 4], &what);
+    }
+}
+
+/// 試作 (世界番号の棚): 書き手が自分の場所を使い回した行 (書き手の番号の世代違い = 書き手の棚の同じ場所の住人)。 書き手 1 が前の
+/// 世代の行 `old` を作って (t0) 消し (t20)、 同じ場所の次の世代の行 `new` を作って書く (t30, t40)。 書き手 3 は削除を知らずに `old` へ
+/// t10 に書く (削除より前)。 どの届く順でも、 t10 は `old` の鎖に入り、 `new` の答えは変わらない。
+#[test]
+fn a_late_write_to_a_writers_previous_generation_stays_in_its_row() {
+    let old = enchudb_oplog::make_eid(1, 5);
+    let new = enchudb_oplog::make_eid(1, (1 << 24) | 5);
+    let base = now_ms() + 60_000;
+    let mk = |eng: &Engine| {
+        let note = eng.himo_id(COL).unwrap() as u16;
+        vec![
+            vec![
+                vec![tie(h(base, 0, 1), 1, old, note, 1)],
+                vec![delete(h(base + 20, 0, 1), 1, old)],
+                vec![tie(h(base + 30, 0, 1), 1, new, note, 2)],
+                vec![tie(h(base + 40, 0, 1), 1, new, note, 4)],
+            ],
+            vec![vec![tie(h(base + 10, 0, 3), 3, old, note, 7)]],
+        ]
+    };
+    let r = small_peer("wgen-ref", 9, 8, false);
+    let recs = mk(&r.eng);
+    for k in [0, 1] {
+        for c in &recs[k] {
+            r.receive(c[0].author_peer, c);
+        }
+    }
+    let times: Vec<u64> = (0..=50).step_by(5).map(|d| pack(h(base + d, 0, 0))).collect();
+    for (n, m) in merges(&[4, 1]).into_iter().enumerate() {
+        let b = small_peer(&format!("wgen-{n}"), 2, 8, false);
+        let recs = mk(&b.eng);
+        let mut next = [0usize; 2];
+        for &k in &m {
+            let c = &recs[k][next[k]];
+            next[k] += 1;
+            b.receive(c[0].author_peer, c);
+        }
+        assert_same_everywhere(&b, &r, old, &times, &[1, 7], &format!("old {m:?}"));
+        assert_same_everywhere(&b, &r, new, &times, &[2, 4], &format!("new {m:?}"));
+        assert_eq!(b.versions(old).len(), 3, "old {m:?}: {:?}", b.versions(old));
     }
 }

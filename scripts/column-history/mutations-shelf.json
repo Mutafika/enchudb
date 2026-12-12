@@ -1,0 +1,86 @@
+[
+ {
+  "name": "棚 1: 他の peer の行を棚に置かない (場所の配列のまま)",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "        let w = self.eid_translator.reverse(slot);\n",
+  "replace": "        let w: Option<(enchudb_oplog::PeerId, u32)> = None;\n"
+ },
+ {
+  "name": "棚 2: 場所の前の住人の行にも今の写像の世界番号を使う (番号を確かめない)",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "        if row == self.generations().local(slot) || row == self.last_local_of_slot(slot) {\n            return w;\n",
+  "replace": "        if w.is_some() || row == self.generations().local(slot) || row == self.last_local_of_slot(slot) {\n            return w;\n"
+ },
+ {
+  "name": "棚 3: 場所の前の住人の記録 (prev.seg) から世界番号を引かない",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "        let r = self.generations().prev.record_of(slot, row)?;\n",
+  "replace": "        let r = self.generations().prev.record_of(slot, row).filter(|_| false)?;\n"
+ },
+ {
+  "name": "棚 4: 棚の前の世代の住人の最初の entry を頭にしない印を立てない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "                    let older = self.lane_peer != 0 && hc.is_some_and(|(_, h)| h.eid > eid);\n",
+  "replace": "                    let older = false;\n"
+ },
+ {
+  "name": "棚 5: 消す道で値の無い列の棚に削除を足さない",
+  "file": "crates/enchudb-engine/src/engine.rs",
+  "find": "        if self.hist.any() {\n            self.hist_note_delete(local, hlc);\n        }\n",
+  "replace": ""
+ },
+ {
+  "name": "棚 6: 写像の無い行の受けた削除を棚に足さない",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "        self.hist_note_delete_with(hlc, |h| self.hist_world_shelf(h, world, true));\n",
+  "replace": ""
+ },
+ {
+  "name": "棚 7: 削除だけの鎖を時点 t の読みで隠さない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "            Some((i, e)) if self.is_sync() && self.only_deletes(i, e) => At { value: None, seq: None, uncertain },\n",
+  "replace": ""
+ },
+ {
+  "name": "棚 8: 削除だけの鎖を変更の一覧で隠さない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "            if self.is_sync() && out.iter().all(|c| c.deleted && c.value.is_none() && !c.base) {\n                out.clear();\n            }\n",
+  "replace": ""
+ },
+ {
+  "name": "棚 9: 古い区間を捨てた後に本体と棚の始まりを揃えない",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "        let m = h.lanes().iter().map(|l| l.horizon()).fold(h.horizon(), u64::max);\n        h.restart_at(m);\n",
+  "replace": "        let _ = h;\n"
+ },
+ {
+  "name": "棚 10: 当たらなかった書き込みの線を棚の削除で引かない (削除の版数だけ)",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "        let mut dels = c.delete_keys(s, e);\n",
+  "replace": "        let mut dels: Vec<(u64, u32)> = Vec::new();\n"
+ },
+ {
+  "name": "棚 11: 名前で束ねる時に消える側の棚の entry を外さない",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "            if sc.lane_peer() != 0\n                && let Err(e) = sc.void_identity(ss, se)\n",
+  "replace": "            if sc.lane_peer() == u32::MAX\n                && let Err(e) = sc.void_identity(ss, se)\n"
+ },
+ {
+  "name": "棚 12: 時点 t の値の行集合に棚の行を入れない",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "        for l in h.lanes() {\n            l.drain();\n",
+  "replace": "        for l in h.lanes().into_iter().take(0) {\n            l.drain();\n"
+ },
+ {
+  "name": "棚 13: 開く時に棚を開かない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "            if entry_path(&ent.path(), self.hid).exists() {\n                found.push(peer);\n",
+  "replace": "            if entry_path(&ent.path(), self.hid).exists() && peer == u32::MAX {\n                found.push(peer);\n"
+ },
+ {
+  "name": "棚 14: 作った棚の dir を fsync しない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        for x in [d.join(\"hist\"), d.clone(), self.dir.join(\"hist\")] {\n",
+  "replace": "        for x in Vec::<PathBuf>::new() {\n"
+ }
+]

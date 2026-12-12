@@ -172,6 +172,12 @@ impl EidTranslator {
         al.get(&local).is_none_or(|keys| !has_alias(keys, key)).then_some(local)
     }
 
+    /// [`Self::get`] を書き手 `author_peer` の番号 `foreign_locals` の全部に (lock を 1 回)。
+    pub fn get_many(&self, author_peer: PeerId, foreign_locals: &[u32]) -> Vec<Option<u32>> {
+        let guard = self.inner.read().unwrap();
+        foreign_locals.iter().map(|&l| guard.get(&(author_peer, l)).copied()).collect()
+    }
+
     /// 既存の写像を引く。 未登録なら None。
     pub fn get(&self, author_peer: PeerId, foreign_local: u32) -> Option<u32> {
         let guard = self.inner.read().unwrap();
