@@ -251,6 +251,13 @@ impl Engine {
         }
     }
 
+    /// 古い区間を捨てた後: 列の始まりを本体と棚で揃える (一番進んだ始まりへ。 それより前の時点はどの行も `TooOld`: 行が他の peer の
+    /// 物かで始まりが割れない)。
+    fn hist_even_starts(h: &HistCol) {
+        let m = h.lanes().iter().map(|l| l.horizon()).fold(h.horizon(), u64::max);
+        h.restart_at(m);
+    }
+
     /// 宛名 `world` の行の削除の版数 (消えていれば)。
     fn hist_tomb_of(&self, world: enchudb_oplog::EntityId) -> Option<Hlc> {
         let (peer, number) = (enchudb_oplog::eid_peer(world), enchudb_oplog::eid_local(world));
@@ -1277,6 +1284,7 @@ impl Engine {
             for l in h.lanes() {
                 l.drop_before(at, || self.hist.quiesce(id)).map_err(|e| format!("delete_history_before: {e}"))?;
             }
+            Self::hist_even_starts(h);
             h.note_trim_done(at);
             return Ok(r);
         }
@@ -1335,6 +1343,7 @@ impl Engine {
                 for l in c.lanes() {
                     l.drop_before(t, || self.hist.quiesce(id))?;
                 }
+                Self::hist_even_starts(c);
                 Ok(r)
             }) {
                 Ok(_) => c.note_trim_done(t),

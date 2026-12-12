@@ -1165,3 +1165,46 @@ fn a_late_write_after_a_reuse_survives_power_loss() {
         assert_same_everywhere(&b, &r, world, &times, &[1, 2, 3, 4], &what);
     }
 }
+
+/// 試作 (世界番号の棚): 書き手が自分の場所を使い回した行 (書き手の番号の世代違い = 書き手の棚の同じ場所の住人)。 書き手 1 が前の
+/// 世代の行 `old` を作って (t0) 消し (t20)、 同じ場所の次の世代の行 `new` を作って書く (t30, t40)。 書き手 3 は削除を知らずに `old` へ
+/// t10 に書く (削除より前)。 どの届く順でも、 t10 は `old` の鎖に入り、 `new` の答えは変わらない。
+#[test]
+fn a_late_write_to_a_writers_previous_generation_stays_in_its_row() {
+    let old = enchudb_oplog::make_eid(1, 5);
+    let new = enchudb_oplog::make_eid(1, (1 << 24) | 5);
+    let base = now_ms() + 60_000;
+    let mk = |eng: &Engine| {
+        let note = eng.himo_id(COL).unwrap() as u16;
+        vec![
+            vec![
+                vec![tie(h(base, 0, 1), 1, old, note, 1)],
+                vec![delete(h(base + 20, 0, 1), 1, old)],
+                vec![tie(h(base + 30, 0, 1), 1, new, note, 2)],
+                vec![tie(h(base + 40, 0, 1), 1, new, note, 4)],
+            ],
+            vec![vec![tie(h(base + 10, 0, 3), 3, old, note, 7)]],
+        ]
+    };
+    let r = small_peer("wgen-ref", 9, 8, false);
+    let recs = mk(&r.eng);
+    for k in [0, 1] {
+        for c in &recs[k] {
+            r.receive(c[0].author_peer, c);
+        }
+    }
+    let times: Vec<u64> = (0..=50).step_by(5).map(|d| pack(h(base + d, 0, 0))).collect();
+    for (n, m) in merges(&[4, 1]).into_iter().enumerate() {
+        let b = small_peer(&format!("wgen-{n}"), 2, 8, false);
+        let recs = mk(&b.eng);
+        let mut next = [0usize; 2];
+        for &k in &m {
+            let c = &recs[k][next[k]];
+            next[k] += 1;
+            b.receive(c[0].author_peer, c);
+        }
+        assert_same_everywhere(&b, &r, old, &times, &[1, 7], &format!("old {m:?}"));
+        assert_same_everywhere(&b, &r, new, &times, &[2, 4], &format!("new {m:?}"));
+        assert_eq!(b.versions(old).len(), 3, "old {m:?}: {:?}", b.versions(old));
+    }
+}
