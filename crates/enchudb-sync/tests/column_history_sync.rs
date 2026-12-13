@@ -1364,6 +1364,68 @@ fn an_own_write_to_a_previous_resident_survives_power_loss() {
     }
 }
 
+/// 名前で束ねた後の本体の書き出しが、 消える側の棚 (書き手 3) の外した印も disk に届ける: 束ねは残る側の棚に entry を足し、 消える側の
+/// 棚の entry は書き足さずに印だけ変える (外す)。 書き出しが 「変わっていない棚」 と見て飛ばすと、 書き出しの後 (WAL の checkpoint が
+/// 束ねを越えた後) の電源断の像で外した印が戻り、 消える側の entry が値の行集合に戻る。 時刻の順に受けた peer と同じ答え。
+#[cfg(all(feature = "crashsim", unix))]
+#[test]
+fn a_fold_survives_power_loss_after_the_write_out() {
+    let _one = CRASHSIM.lock().unwrap_or_else(|p| p.into_inner());
+    use enchudb_oplog::crashsim::{self, Mode};
+    struct Stop;
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            crashsim::stop();
+        }
+    }
+    let w1 = enchudb_oplog::make_eid(1, 0);
+    let w3 = enchudb_oplog::make_eid(3, 0);
+    let base = now_ms() + 300_000;
+    let p = |t: u64| pack(h(t, 0, 0));
+    let mk = |eng: &Engine| {
+        let note = eng.himo_id(COL).unwrap() as u16;
+        let key = eng.himo_id("notes.key").unwrap() as u16;
+        (
+            vec![tie(h(base, 0, 1), 1, w1, key, 7), tie(h(base + 10, 0, 1), 1, w1, note, 1)],
+            vec![tie(h(base + 20, 0, 3), 3, w3, note, 2)],
+            vec![tie(h(base + 30, 0, 3), 3, w3, key, 7), tie(h(base + 40, 0, 3), 3, w3, note, 4)],
+        )
+    };
+    let r = small_peer("fold-pl-ref", 9, 64, true);
+    let (a, c1, c2) = mk(&r.eng);
+    r.receive(1, &a);
+    r.receive(3, &c1);
+    r.receive(3, &c2);
+    crashsim::start();
+    let _stop = Stop;
+    let b = small_peer("fold-pl", 2, 64, true);
+    let path = b._dir.0.clone();
+    let img = format!("{path}-img");
+    cleanup(&img);
+    let _img_dir = Dir(img.clone());
+    let (a, c1, c2) = mk(&b.eng);
+    b.receive(1, &a);
+    b.receive(3, &c1);
+    b.eng.oplog_sync().unwrap();
+    {
+        let _hold = b.eng.hold_consumer();
+        b.receive(3, &c2);
+        assert_eq!(b.row(w1), b.row(w3), "前提: 名前で束ねた");
+        b.eng.oplog_sync().unwrap();
+        // 書き出しの後 (checkpoint は束ねを越えた) の電源断
+        crashsim::capture(std::path::Path::new(&path), std::path::Path::new(&img), Mode::Lost).unwrap();
+    }
+    drop(b);
+    crashsim::stop();
+    let eng = Engine::open_concurrent_with_oplog(&img, CAP).unwrap();
+    eng.set_peer_id(2);
+    let transport: Arc<dyn Transport> = Arc::new(InMemoryTransport::new());
+    let syncer = Syncer::new(eng.clone(), transport.clone());
+    let b = Peer { eng, transport, syncer, _dir: Dir(String::new()) };
+    let times: Vec<u64> = (0..=50).step_by(5).map(|d| p(base + d)).collect();
+    assert_same_everywhere(&b, &r, w1, &times, &[1, 2, 4], "束ねの書き出しの後の電源断");
+}
+
 /// 試作 (世界番号の棚): 書き手が自分の場所を使い回した行 (書き手の番号の世代違い = 書き手の棚の同じ場所の住人)。 書き手 1 が前の
 /// 世代の行 `old` を作って (t0) 消し (t20)、 同じ場所の次の世代の行 `new` を作って書く (t30, t40)。 書き手 3 は削除を知らずに `old` へ
 /// t10 に書く (削除より前)。 どの届く順でも、 t10 は `old` の鎖に入り、 `new` の答えは変わらない。

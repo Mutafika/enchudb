@@ -202,5 +202,11 @@
   "file": "crates/enchudb-engine/src/history.rs",
   "find": "        if self.linked_upto.load(Ordering::Acquire) != m || *self.deck_mark",
   "replace": "        if false || *self.deck_mark"
+ },
+ {
+  "name": "書き出し 1+2+3: 触っていない列を飛ばす時に繋いだ所・値の行集合・heads の変わった場所・区間の印を見ない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        let m = self.mark.load(Ordering::Acquire);\n        if self.linked_upto.load(Ordering::Acquire) != m || *self.deck_mark.lock().unwrap_or_else(|p| p.into_inner()) != Some(m) {\n            return false;\n        }\n        if !self.deck_pending.lock().unwrap_or_else(|p| p.into_inner()).is_empty() || self.head_dirty.lock().unwrap_or_else(|p| p.into_inner()).n != 0 {\n            return false;\n        }\n        if self.meta.flush_pending() || self.live_secs().any(|m| m.flush_pending()) {",
+  "replace": "        if self.meta.flush_pending() {"
  }
 ]
