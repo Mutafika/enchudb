@@ -1,4 +1,4 @@
-//! 32 bit の番号 → 値の疎な表 (3 段の配列: 上 11 bit / 中 11 bit / 葉 10 bit)。 葉と中の段は最初に書く時に作る (触っていない番号の
+//! 32 bit の番号 → 値の疎な表 (3 段の配列: 上 10 bit / 中 14 bit / 葉 8 bit)。 葉と中の段は最初に書く時に作る (触っていない番号の
 //! 塊は memory を取らない)。 値 0 は 「無い」。 読みは lock を取らない (atomic の load 3 回)。 作った塊は落とすまで返さない
 //! (`clear` は 0 で埋めるだけ: 読み手が塊を指したままでよい)。
 //!
@@ -8,8 +8,8 @@
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
-const TOP_BITS: u32 = 11;
-const MID_BITS: u32 = 11;
+const TOP_BITS: u32 = 10;
+const MID_BITS: u32 = 14;
 const LEAF_BITS: u32 = 32 - TOP_BITS - MID_BITS;
 const TOP: usize = 1 << TOP_BITS;
 const MID: usize = 1 << MID_BITS;
@@ -225,8 +225,8 @@ mod tests {
             assert_eq!(r.get(k), k.wrapping_add(7) | 1);
         }
         assert_eq!(r.get(2), 0);
-        // 葉は 4 つ (0..1024 / 1024.. / 2^21.. / 最後)
-        assert_eq!(r.leaves.load(Ordering::Relaxed), 4);
+        // 葉 (256 個ずつ) は 5 つ (0 と 1 / 1023 / 1024 / 2^21 + 5 / 最後)
+        assert_eq!(r.leaves.load(Ordering::Relaxed), 5);
         r.clear();
         assert_eq!(r.get(1023), 0);
         let w: Radix<AtomicU64> = Radix::new();
