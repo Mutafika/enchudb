@@ -536,23 +536,34 @@ impl Heads {
         (!p.is_null()).then(|| unsafe { p.add((u64::from(d) & (CHUNK_SLOTS - 1)) as usize * HEAD) })
     }
 
-    /// 読み手: 場所 `slot` (塊が無ければ None = 空)。
-    #[inline]
+    /// 読み手: 場所 `slot` (塊が無ければ None = 空)。 本体の列 (索引なし) は前と同じ道 (分かれ 1 つ)。
+    #[inline(always)]
     fn slot_ptr(&self, slot: u32) -> Option<*mut u8> {
         match &self.index {
             None => self.dense_ptr(slot),
-            Some(ix) => match ix.get(slot) {
-                0 => None,
-                d => self.dense_ptr(d - 1),
-            },
+            Some(ix) => self.slot_ptr_indexed(ix, slot),
+        }
+    }
+
+    #[inline(never)]
+    fn slot_ptr_indexed(&self, ix: &crate::radix::Radix<std::sync::atomic::AtomicU32>, slot: u32) -> Option<*mut u8> {
+        match ix.get(slot) {
+            0 => None,
+            d => self.dense_ptr(d - 1),
         }
     }
 
     /// 詰めた場所 `d` (塊が無ければ作る)。
+    #[inline]
     fn dense_ptr_mut(&self, d: u32) -> io::Result<*mut u8> {
         if let Some(p) = self.dense_ptr(d) {
             return Ok(p);
         }
+        self.grow_chunk(d)
+    }
+
+    #[cold]
+    fn grow_chunk(&self, d: u32) -> io::Result<*mut u8> {
         let _g = self.grow.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(p) = self.dense_ptr(d) {
             return Ok(p);
@@ -564,8 +575,16 @@ impl Heads {
 
     /// 書く側: 場所 `slot` (塊が無ければ作る)。 作れなければ Err (memory が無い)。 詰めた heads は、 番号に詰めた場所が無ければ
     /// 次の詰めた場所を払い出して番号に載せる (載せ合いに負けた払い出しは空のまま残る: 開き直すと詰め直す)。
+    #[inline(always)]
     fn slot_ptr_mut(&self, slot: u32) -> io::Result<*mut u8> {
-        let Some(ix) = &self.index else { return self.dense_ptr_mut(slot) };
+        match &self.index {
+            None => self.dense_ptr_mut(slot),
+            Some(ix) => self.slot_ptr_mut_indexed(ix, slot),
+        }
+    }
+
+    #[inline(never)]
+    fn slot_ptr_mut_indexed(&self, ix: &crate::radix::Radix<std::sync::atomic::AtomicU32>, slot: u32) -> io::Result<*mut u8> {
         if let Some(p) = self.slot_ptr(slot) {
             return Ok(p);
         }
@@ -2429,7 +2448,7 @@ impl HistCol {
     }
 
     /// heads の写し (書き手、 行の lock の下): (位置, 最新の entry (prev は 0 = 読まない))。
-    #[inline]
+    #[inline(always)]
     fn head_copy(&self, slot: u32) -> Option<(u64, Entry)> {
         let p = self.heads.slot_ptr(slot)?;
         let link = unsafe { AtomicU64::from_ptr(p as *mut u64) }.load(Ordering::Acquire);

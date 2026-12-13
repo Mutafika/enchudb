@@ -1336,7 +1336,15 @@ impl Engine {
             }
             return self.hist_lane(h, peer, local, false);
         }
-        self.hist_shelf(h, self.slot_unchecked(eid), local, false)
+        let slot = self.slot_unchecked(eid);
+        // 速い道 (sync する DB の列): 場所の今の行は写像の鏡だけで決まる (他の peer の行は書き手の棚、 写像が無ければ自分の行)
+        if h.is_sync() && self.eid_translator.has_mirror() && local == self.generations().local(slot) {
+            return match self.eid_translator.reverse_fast(slot) {
+                Some((p, w)) => Some((h.lane(p)?, HistCol::lane_slot(w), w)),
+                None => Some((h, slot, local)),
+            };
+        }
+        self.hist_shelf(h, slot, local, false)
     }
 
     /// 行 `eid` の列 `himo` の `n` 回目の変更 (宣言の時の値 / 最初の書き込み = 0)。
@@ -1365,15 +1373,26 @@ impl Engine {
             l.drain();
             let lp = l.lane_peer();
             let ws = l.pull_at_e(value, t)?;
-            // 写像は lock 1 回でまとめて引く (行ごとに引くと束 1000 で 1 回の読みの半分を越えた)
-            for (w, m) in ws.iter().zip(self.eid_translator.get_many(lp, &ws)) {
-                let world = enchudb_oplog::make_eid(lp, *w);
-                out.push(match m {
-                    Some(local) if !self.slot_is_dead(self.slot_unchecked(enchudb_oplog::make_eid(peer, local))) => {
-                        enchudb_oplog::make_eid(peer, self.last_local_of_slot(self.slot_unchecked(enchudb_oplog::make_eid(peer, local))))
+            // 生きている場所の今の行はその世代 (写像の先は場所)。 消えていれば世界番号
+            let row_of = |w: u32, m: Option<u32>| match m {
+                Some(slot) if self.entities.is_live(slot) => enchudb_oplog::make_eid(peer, self.generations().local(slot)),
+                Some(slot) if !self.slot_is_dead(slot) => enchudb_oplog::make_eid(peer, self.last_local_of_slot(slot)),
+                _ => enchudb_oplog::make_eid(lp, w),
+            };
+            out.reserve(ws.len());
+            match self.eid_translator.mirror_fwd(lp) {
+                // 写像の配列の鏡 (宣言した sync の DB): 行ごとに配列を引く
+                Some(r) => {
+                    for &w in &ws {
+                        out.push(row_of(w, r.and_then(|r| r.get(w).checked_sub(1))));
                     }
-                    _ => world,
-                });
+                }
+                // 写像は lock 1 回でまとめて引く
+                None => {
+                    for (&w, m) in ws.iter().zip(self.eid_translator.get_many(lp, &ws)) {
+                        out.push(row_of(w, m));
+                    }
+                }
             }
         }
         Ok(out)

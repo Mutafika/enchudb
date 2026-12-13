@@ -279,6 +279,16 @@ impl EidTranslator {
         self.get(author_peer, foreign_local)
     }
 
+    /// 鏡の、 書き手 `author_peer` の前向きの表 (書き手の番号 → 場所 + 1、 0 = 無い)。 鏡が無い / 載せられない写像がある時は None
+    /// (呼び手は [`Self::get_many`] を引く)。 列の履歴の時点の行集合が、 行ごとに表を引く所で使う。
+    pub(crate) fn mirror_fwd(&self, author_peer: PeerId) -> Option<Option<&crate::radix::Radix<std::sync::atomic::AtomicU32>>> {
+        let m = self.mirror.get()?;
+        if m.partial.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        Some(m.fwd_of(author_peer))
+    }
+
     /// 写像を変えた後 (`inner` の write lock の下): key の前向きの中身を鏡へ。
     #[inline]
     fn mirror_key(&self, fwd: &HashMap<Key, u32>, key: Key) {
@@ -349,8 +359,14 @@ impl EidTranslator {
 
     /// [`Self::get`] を書き手 `author_peer` の番号 `foreign_locals` の全部に (lock を 1 回)。
     pub fn get_many(&self, author_peer: PeerId, foreign_locals: &[u32]) -> Vec<Option<u32>> {
-        if self.mirror.get().is_some() {
-            return foreign_locals.iter().map(|&l| self.get_fast(author_peer, l)).collect();
+        if let Some(m) = self.mirror.get()
+            && !m.partial.load(std::sync::atomic::Ordering::Acquire)
+        {
+            // peer の表を 1 回引く (無ければ全部 None)
+            return match m.fwd_of(author_peer) {
+                Some(r) => foreign_locals.iter().map(|&l| r.get(l).checked_sub(1)).collect(),
+                None => vec![None; foreign_locals.len()],
+            };
         }
         let guard = self.inner.read().unwrap();
         foreign_locals.iter().map(|&l| guard.get(&(author_peer, l)).copied()).collect()
