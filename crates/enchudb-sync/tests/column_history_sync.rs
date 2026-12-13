@@ -1255,3 +1255,35 @@ fn rows_whose_writer_slots_exceed_24_bits_stay_apart() {
         assert_same_everywhere(&b, &r, top, &times, &[6], &format!("top {m:?}"));
     }
 }
+
+/// 他の peer の行を受けた後に履歴を宣言する (写像の配列の鏡は宣言の時に今の写像を写す): 宣言の時の値が棚に入り、 この DB の番号で
+/// 時点の値・行集合を引ける。 その後の書き込みも。
+#[test]
+fn a_declaration_after_rows_arrived_reads_them_by_the_local_number() {
+    let path = tmp_path("decl-after");
+    cleanup(&path);
+    let mut e = Engine::create_with_capacity(&path, 4096).unwrap();
+    e.define_table("notes", 16).unwrap();
+    e.define_himo_in("notes", "note", ValueType::Number, 0).unwrap();
+    e.enable_sync_tables().unwrap();
+    let eng = Engine::concurrentize_with_oplog(e, CAP).unwrap();
+    eng.set_peer_id(2);
+    let transport: Arc<dyn Transport> = Arc::new(InMemoryTransport::new());
+    let syncer = Syncer::new(eng.clone(), transport.clone());
+    let b = Peer { eng, transport, syncer, _dir: Dir(path) };
+    let hid = b.eng.himo_id(COL).unwrap() as u16;
+    let now = now_ms();
+    let (x, y) = (enchudb_oplog::make_eid(1, 0), enchudb_oplog::make_eid(1, 1));
+    b.receive(1, &[tie(h(now - 500, 0, 1), 1, x, hid, 3), tie(h(now - 400, 0, 1), 1, y, hid, 4)]);
+    assert_eq!(b.eng.declare_history(COL), Ok(true));
+    let later = now + 5_000;
+    b.receive(1, &[tie(h(later, 0, 1), 1, y, hid, 5)]);
+    let rx = b.eng.resolve_remote_eid_existing(x).expect("行 x");
+    let ry = b.eng.resolve_remote_eid_existing(y).expect("行 y");
+    let t = pack(h(later - 1, 0, 0));
+    assert_eq!(b.eng.value_at(rx, COL, t).unwrap().value, Some(3), "宣言の時の値");
+    assert_eq!(b.eng.value_at(ry, COL, t).unwrap().value, Some(4));
+    assert_eq!(b.eng.value_at(ry, COL, pack(h(later + 1, 0, 0))).unwrap().value, Some(5));
+    assert_eq!(b.eng.pull_at(COL, 3, t).unwrap(), vec![rx], "行集合はこの DB の番号");
+    assert_eq!(b.eng.pull_at(COL, 5, pack(h(later + 1, 0, 0))).unwrap(), vec![ry]);
+}

@@ -999,6 +999,10 @@ impl Engine {
             h.void_identity(slot, eid)?;
             rep.rows += 1;
         }
+        // 本体の土台から移した identity を外す (値の行集合が本体と棚の両方から数えない)
+        let mut moved: Vec<u32> = moves.iter().map(|m| m.3).collect();
+        moved.sort_unstable();
+        h.drop_bases(&moved)?;
         // 0.41 の削除の時刻の表: 削除の entry として棚 (自分の行は場所の配列) に足す
         if let Ok(b) = std::fs::read(dir.join("dels.log")) {
             for r in b.chunks_exact(32) {

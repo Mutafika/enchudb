@@ -46,9 +46,6 @@ fn make(dir: &str, trim: bool) -> (u64, Vec<EntityId>) {
     }
     let eng = Engine::concurrentize_with_oplog(e, CAP).unwrap();
     eng.set_peer_id(2);
-    for c in COLS {
-        assert_eq!(eng.declare_history(c), Ok(true));
-    }
     let transport: Arc<dyn Transport> = Arc::new(InMemoryTransport::new());
     let syncer = Syncer::new(eng.clone(), transport.clone());
     let recv = |recs: Vec<WireRecord>| {
@@ -57,7 +54,16 @@ fn make(dir: &str, trim: bool) -> (u64, Vec<EntityId>) {
         syncer.pull_once(author);
     };
     let (note, aux, plain) = (eng.himo_id(COLS[0]).unwrap() as u16, eng.himo_id(COLS[1]).unwrap() as u16, eng.himo_id("notes.plain").unwrap() as u16);
-    let base = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64 + 5_000;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    // P (9 の行): 宣言より前に届いた行 (宣言の時の値が棚の最初の entry)
+    let p = enchudb_oplog::make_eid(9, 0);
+    recv(vec![tie(h(now - 1_000, 9), p, note, 11), tie(h(now - 999, 9), p, aux, 12)]);
+    // trim: 区間を小さく (16 件) して、 古い履歴を捨てると区間が本当に落ちる
+    for c in COLS {
+        let r = if trim { eng.declare_history_with_sections(c, 4) } else { eng.declare_history(c) };
+        assert_eq!(r, Ok(true));
+    }
+    let base = now + 5_000;
     let (a, b, c, d) = (enchudb_oplog::make_eid(1, 0), enchudb_oplog::make_eid(1, 1), enchudb_oplog::make_eid(3, 0), enchudb_oplog::make_eid(1, 2));
     // 書き手ごとに HLC の順で受ける (書き手の流れが戻ると受け手は落とす)。
     // A (1 の行): 1 が作って (note 1, aux 9) t20 に消す。 3 は t10 に書く。 場所を使い回した後に 7 の遅れた書き込み (aux t12、 削除より前)
@@ -80,16 +86,27 @@ fn make(dir: &str, trim: bool) -> (u64, Vec<EntityId>) {
         eng.tie_to(r, COLS[0], 120u32);
         eng.oplog_commit();
     }
+    // 自分の行を 1 つ残して消し、 もう一度埋める (A / D の場所は 2 回使い回す: 場所の前の住人の記録は自分の行、 A / D は gone.log だけ)
+    for &r in own.iter().skip(1) {
+        eng.delete(r);
+        eng.oplog_commit();
+    }
+    for i in 0..8u32 {
+        let Ok(r) = eng.entity_in("notes") else { break };
+        eng.tie_to(r, COLS[0], 110 + i);
+        eng.oplog_commit();
+        own.push(r);
+    }
     recv(vec![tie(h(base + 12, 7), a, aux, 2), tie(h(base + 28, 7), d, note, 3)]);
     recv(vec![delete(h(base + 35, 5), d), delete(h(base + 40, 5), a)]);
     eng.oplog_sync().unwrap();
     if trim {
-        eng.set_history_received_line(h(base + 22, 0));
+        eng.set_history_received_line(h(base + 45, 0));
         for c in COLS {
-            eng.delete_history_before(c, pack(h(base + 22, 0))).unwrap();
+            eng.delete_history_before(c, pack(h(base + 45, 0))).unwrap();
         }
     }
-    let mut worlds = vec![a, b, c, d];
+    let mut worlds = vec![a, b, c, d, p];
     worlds.extend(own.iter().copied());
     drop(syncer);
     eng.flush_clean().unwrap();
@@ -122,7 +139,7 @@ fn answers(eng: &Engine, base: u64, worlds: &[EntityId]) -> Vec<String> {
             };
             out.push(format!("history {col} {w:x} {hs}"));
         }
-        for v in (1..=9u64).chain(100..=120) {
+        for v in (1..=12u64).chain(100..=120) {
             for d in (0..=50u64).step_by(2) {
                 let t = pack(h(base + d, 0));
                 let p = match eng.pull_at(col, v, t) {

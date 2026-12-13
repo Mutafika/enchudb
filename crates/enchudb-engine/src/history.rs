@@ -1963,6 +1963,27 @@ impl HistCol {
         Ok(())
     }
 
+    /// 移す道 (本体、 開く時の 1 本の道で): 棚へ移した identity `moved` (番号の順) の土台を外す (外さないと、 値の行集合が土台から
+    /// その行を本体でも数え、 棚の行と 2 回返す)。 土台の file を書き出してから付け替える。
+    pub fn drop_bases(&self, moved: &[u32]) -> io::Result<()> {
+        let Some(t) = self.trim_state() else { return Ok(()) };
+        if self.readonly || !t.base.iter().any(|b| moved.binary_search(&b.eid).is_ok()) {
+            return Ok(());
+        }
+        let next = Trimmed {
+            boundary: t.boundary,
+            horizon: t.horizon,
+            base: t.base.iter().filter(|b| moved.binary_search(&b.eid).is_err()).map(|b| BaseRec { eid: b.eid, fd: b.fd, time: b.time, value: b.value }).collect(),
+        };
+        next.store(&self.dir, self.hid, || {})?;
+        let old = self.trim.swap(Box::into_raw(Box::new(next)), Ordering::AcqRel);
+        if !old.is_null() {
+            self.retired_trims.lock().unwrap_or_else(|p| p.into_inner()).push(old as usize);
+        }
+        self.forget_decks();
+        Ok(())
+    }
+
     /// 移す道: 書き込みを移す ([`Self::note_copy`] と同じだが、 始まりちょうどの entry (宣言の時の値) と印 (削除・「遅くとも」・宣言の時の
     /// 値) を残す)。 足したら true。
     pub fn note_moved(&self, slot: u32, eid: u32, value: Option<u64>, time: u64, flags: u32, peer: u32) -> io::Result<bool> {
