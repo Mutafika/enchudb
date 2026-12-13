@@ -1837,12 +1837,9 @@ impl HistCol {
         self.lanes.get()?.find(peer)
     }
 
-    /// 棚を全部。
-    pub fn lanes(&self) -> Vec<&HistCol> {
-        match self.lanes.get() {
-            Some(l) => l.all().collect(),
-            None => Vec::new(),
-        }
+    /// 棚を全部 (集めずに回す: 書き出しと裏の係が周ごとに呼ぶ)。
+    pub fn lanes(&self) -> impl Iterator<Item = &HistCol> + '_ {
+        self.lanes.get().into_iter().flat_map(|l| l.all())
     }
 
     /// 棚の列なら書き手の peer (本体は 0)。
@@ -2535,7 +2532,7 @@ impl HistCol {
     /// 測り用: 棚の heads の索引 (書き手の番号 → 詰めた場所) の memory の byte 数 (全部の棚の和)。
     #[doc(hidden)]
     pub fn lanes_index_bytes(&self) -> u64 {
-        self.lanes().iter().map(|l| l.heads.index_bytes()).sum()
+        self.lanes().map(|l| l.heads.index_bytes()).sum()
     }
 
     /// heads の持てる場所の数 (塊を書く時に作るので、 いつも場所の全部 = 2^32)。
@@ -4085,7 +4082,7 @@ impl HistCol {
     }
 
     pub fn has_dirty(&self) -> bool {
-        self.lanes().iter().any(|l| l.has_dirty()) || self.linked_upto.load(Ordering::Acquire) != self.mark.load(Ordering::Acquire)
+        self.lanes().any(|l| l.has_dirty()) || self.linked_upto.load(Ordering::Acquire) != self.mark.load(Ordering::Acquire)
             || !self.deck_pending.lock().unwrap_or_else(|p| p.into_inner()).is_empty()
             || self.meta.flush_pending()
             || self.live_secs().any(|m| m.flush_pending())
@@ -4258,7 +4255,7 @@ impl HistCol {
 
     /// 繋ぎ直しが要るか (時刻の戻る entry を足した / `VOID` にした)。
     pub fn needs_relink(&self) -> bool {
-        self.voided.load(Ordering::Acquire) || self.lanes().iter().any(|l| l.needs_relink())
+        self.voided.load(Ordering::Acquire) || self.lanes().any(|l| l.needs_relink())
     }
 
     /// 鎖と heads を entry から作り直す (書き手の居ない時、 開く道だけ)。 header の `len` より後でも flags の立った entry は拾う

@@ -50,7 +50,7 @@
  {
   "name": "棚 9: 古い区間を捨てた後に本体と棚の始まりを揃えない",
   "file": "crates/enchudb-engine/src/engine_history.rs",
-  "find": "        let m = h.lanes().iter().map(|l| l.horizon()).fold(h.horizon(), u64::max);\n        h.restart_at(m);\n",
+  "find": "        let m = h.lanes().map(|l| l.horizon()).fold(h.horizon(), u64::max);\n        h.restart_at(m);\n",
   "replace": "        let _ = h;\n"
  },
  {

@@ -264,7 +264,7 @@ impl Engine {
     /// 古い区間を捨てた後: 列の始まりを本体と棚で揃える (一番進んだ始まりへ。 それより前の時点はどの行も `TooOld`: 行が他の peer の
     /// 物かで始まりが割れない)。
     fn hist_even_starts(h: &HistCol) {
-        let m = h.lanes().iter().map(|l| l.horizon()).fold(h.horizon(), u64::max);
+        let m = h.lanes().map(|l| l.horizon()).fold(h.horizon(), u64::max);
         h.restart_at(m);
     }
 
