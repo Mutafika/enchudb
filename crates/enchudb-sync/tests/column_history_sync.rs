@@ -1288,6 +1288,9 @@ fn an_own_write_to_a_previous_resident_survives_power_loss() {
         let _img_dir = Dir(img.clone());
         b.receive(1, &[tie(h(base, 0, 1), 1, world, hid, 1)]);
         b.eng.oplog_sync().unwrap();
+        // consumer の周期の書き出しを止める: 自分の record の entry は像を撮る書き出しまで disk に届かない (届くと WAL の checkpoint が
+        // 進み、 再生の道を通らない)
+        let hold = b.eng.hold_consumer();
         let row = b.row(world);
         let gone_slot = b.eng.eid_slot(row);
         // 自分の record (WAL にだけ在り、 履歴の置き場は次の書き出しまで届かない)
@@ -1335,6 +1338,7 @@ fn an_own_write_to_a_previous_resident_survives_power_loss() {
             write_out_hook::set(None);
         }
         assert!(*captured.lock().unwrap(), "{what}: 像を撮れなかった。 段 {:?}", trail.lock().unwrap());
+        drop(hold);
         drop(b);
         crashsim::stop();
         let eng = Engine::open_concurrent_with_oplog(&img, CAP).unwrap();
