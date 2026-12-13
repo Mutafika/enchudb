@@ -16,7 +16,8 @@
 //!   が消す: 宣言した列 a に値のある行)、 `mk_nv` / `del_nv` (同じく、 行は宣言しない列 b だけ = 削除が届いた時に宣言した列に値が
 //!   無い)、 `del2_nv` (`del_nv` の後に書き手 5 が別に消す = 2 人目の削除)、 `reuse` (`del` の後に自分の行を n 行作る = 消えた行の場所を
 //!   使い回す。 表の枠は 1 万 + n 行)。 1 回あたりは差し引きで出す (`del` − `mk` など、 `sync_ir.sh`)
-//! - `flush`: 自分の書き込み 1 件 + 本体の書き出し (`oplog_sync`) を n 回 (宣言した DB の書き出しは、 消えた行の表と削除の時刻の表を見る)
+//! - `flush`: 自分の書き込み 1 件 + 本体の書き出し (`oplog_sync`) を n 回 (宣言した DB の書き出しは、 消えた行の表と削除の時刻の表を見る)。
+//!   `FLUSH_PEERS=k` で書き手を k 人に (書き手 10.. の行を 1 行ずつ足す)、 `FLUSH_TOUCH=all` で書き出しごとに k 人の行に 1 件ずつ書く
 use std::sync::Arc;
 
 use enchudb_engine::transport::{InMemoryTransport, Transport, WireRecord};
@@ -224,8 +225,23 @@ fn main() {
             }
         }
         "flush" => {
+            // FLUSH_PEERS=k (既定 1): 書き手 1 の行に加えて、 書き手 10.. の k − 1 人の行を 1 行ずつ受けておく (宣言した列の棚が k 本)。
+            // FLUSH_TOUCH=all なら書き出しごとに k 人の行に 1 件ずつ書く (全部の棚を触る)、 でなければ書き手 1 の行に 1 件
+            let peers: u32 = std::env::var("FLUSH_PEERS").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
+            let all = std::env::var("FLUSH_TOUCH").is_ok_and(|v| v == "all");
+            let mut extra = Vec::new();
+            for p in 1..peers {
+                let w = enchudb_oplog::make_eid(9 + p, 0);
+                deliver(vec![tie(hlc(t1 + 1, 9 + p), w, hids[0], 1)]);
+                extra.push(eng.resolve_remote_eid_existing(w).unwrap());
+            }
             for i in 0..n {
                 eng.tie_to_by_id(rows[(rng.next() % u64::from(ROWS)) as usize], hids[0], (i % 1000) as u32);
+                if all {
+                    for &r in &extra {
+                        eng.tie_to_by_id(r, hids[0], (i % 1000) as u32);
+                    }
+                }
                 eng.oplog_commit();
                 eng.oplog_sync().unwrap();
             }

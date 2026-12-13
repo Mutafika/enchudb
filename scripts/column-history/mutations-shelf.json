@@ -184,5 +184,23 @@
   "file": "crates/enchudb-engine/src/engine_history.rs",
   "find": "        self.hist_replayed_renamed(slot, eid, hid, value, renamed_from, hlc, deleting);\n    }\n\n    /// [`Self::hist_replayed`] の、",
   "replace": "        let _ = (slot, value, renamed_from, deleting);\n    }\n\n    /// [`Self::hist_replayed`] の、"
+ },
+ {
+  "name": "書き出し 1: 触っていない列を飛ばす時に区間の印を見ない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        if self.meta.flush_pending() || self.live_secs().any(|m| m.flush_pending()) {\n            return false;\n        }\n        let h = unsafe",
+  "replace": "        if self.meta.flush_pending() {\n            return false;\n        }\n        let h = unsafe"
+ },
+ {
+  "name": "書き出し 2: 触っていない列を飛ばす時に heads の変わった場所を見ない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": " || self.head_dirty.lock().unwrap_or_else(|p| p.into_inner()).n != 0 {",
+  "replace": " || false {"
+ },
+ {
+  "name": "書き出し 3: 触っていない列を飛ばす時に繋いだ所を見ない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        if self.linked_upto.load(Ordering::Acquire) != m || *self.deck_mark",
+  "replace": "        if false || *self.deck_mark"
  }
 ]

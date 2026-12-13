@@ -3959,6 +3959,11 @@ impl HistCol {
             l.write_out(all)?;
         }
         let _ck = self.ckpt_lock.lock().unwrap_or_else(|p| p.into_inner());
+        // 前の書き出しから何も変わっていない列 (書き手の触らなかった棚・本体) は飛ばす: 区間・値の行集合の log・heads の差分の log・
+        // header のどれも書くことが無い (header の msync と log の stat を列ごとに払わない)。 全域の書き出し (`all`) は飛ばさない
+        if !all && self.unchanged_since_write_out() {
+            return Ok(());
+        }
         if self.heads_stale() {
             // 繋げなかった entry がある: heads の file は置かない (次に開く時に entry から全部を繋ぎ直す)。 entry と header だけ書く
             return self.write_out_stale(all);
@@ -3980,9 +3985,10 @@ impl HistCol {
             let ops = std::mem::take(&mut *self.deck_pending.lock().unwrap_or_else(|p| p.into_inner()));
             (l, slots, recs, ops)
         };
+        let grew = !recs.is_empty() || self.mark.load(Ordering::Acquire) != l;
         let res = self.write_out_inner(all, l, &recs, &ops);
         // 差分の log が heads 全体より大きくなったら土台を置き直す (log を空に): 書き出しのたびの書き足しが heads の大きさを越えて溜まらない
-        if res.is_ok() {
+        if res.is_ok() && grew {
             let hsize = std::fs::metadata(hlog_path(&self.dir, self.hid)).map(|m| m.len()).unwrap_or(0);
             let used = self.heads.hi.load(Ordering::Acquire) * HEAD as u64;
             if hsize > used.max(1 << 20) {
@@ -4015,7 +4021,9 @@ impl HistCol {
         self.reset_hlog(u64::MAX)?;
         self.flush_sections(all)?;
         self.write_header(self.len());
-        self.meta.flush_all()?;
+        // header の page の書き込みは全部 page に印を付ける (`write_header` / 求めの書き足し) ので、 印の page だけを書き出して印を
+        // 消す (印が残ると、 次の書き出しが 「書くことの無い列」 を見分けられない)
+        self.meta.flush_dirty()?;
         Ok(())
     }
 
@@ -4050,8 +4058,30 @@ impl HistCol {
         }
         // 4. header (len)
         self.write_header(self.len());
-        self.meta.flush_all()?;
+        // header の page の書き込みは全部 page に印を付ける (`write_header` / 求めの書き足し) ので、 印の page だけを書き出して印を
+        // 消す (印が残ると、 次の書き出しが 「書くことの無い列」 を見分けられない)
+        self.meta.flush_dirty()?;
         Ok(())
+    }
+
+    /// 前の書き出しの後に、 この列 (棚は含めない) に書き出す物が無い: heads が entry と合っていて、 繋いだ所が印のまま、 heads の
+    /// 変わった場所・値の行集合の書き足しが無く、 区間と header の page に印が無く、 header の数が今の数。 `ckpt_lock` の下で呼ぶ。
+    fn unchanged_since_write_out(&self) -> bool {
+        if self.heads_stale() {
+            return false;
+        }
+        let m = self.mark.load(Ordering::Acquire);
+        if self.linked_upto.load(Ordering::Acquire) != m || *self.deck_mark.lock().unwrap_or_else(|p| p.into_inner()) != Some(m) {
+            return false;
+        }
+        if !self.deck_pending.lock().unwrap_or_else(|p| p.into_inner()).is_empty() || self.head_dirty.lock().unwrap_or_else(|p| p.into_inner()).n != 0 {
+            return false;
+        }
+        if self.meta.flush_pending() || self.live_secs().any(|m| m.flush_pending()) {
+            return false;
+        }
+        let h = unsafe { std::slice::from_raw_parts(self.meta.base(), 24) };
+        &h[0..4] == MAGIC && u64::from_le_bytes(h[16..24].try_into().unwrap()) == self.len()
     }
 
     pub fn has_dirty(&self) -> bool {
