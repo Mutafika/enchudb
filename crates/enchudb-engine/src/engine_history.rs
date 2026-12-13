@@ -412,6 +412,21 @@ impl Engine {
         self.hist_replayed_renamed(slot, eid, hid, value, None, hlc, deleting);
     }
 
+    /// WAL の再生が当てない record (`replay_slot` が `None`: 場所を使い回した前の住人宛て) のうち、 他の peer の行宛ての自分の
+    /// record を書き手の棚に足す (世界番号は場所の前の住人の記録 `prev.seg` から)。 本体の書き出しが場所の世代と記録を disk に届け、
+    /// 履歴の置き場を届ける前に落ちた像で、 自分の書き込み / 削除が他の peer の行の履歴から抜けた (cell は当てないが書き込みは在った)。
+    /// 記録の無い行 (同じ書き出しの窓で 2 回使い回した場所の前の前の住人) と自分の行は足さない (module doc の 「塞いでいない窓」)。
+    pub(super) fn hist_replayed_gone(&self, eid: u32, hid: usize, value: Option<u64>, renamed_from: Option<u64>, hlc: Hlc, deleting: bool) {
+        if self.hist.get(hid).is_none_or(|h| !h.is_sync()) {
+            return;
+        }
+        let slot = self.generations().split(eid).0;
+        if eid == self.generations().local(slot) || eid == self.last_local_of_slot(slot) || self.hist_world_of_prev(slot, eid).is_none() {
+            return;
+        }
+        self.hist_replayed_renamed(slot, eid, hid, value, renamed_from, hlc, deleting);
+    }
+
     /// [`Self::hist_replayed`] の、 再生が語の番号を `renamed_from` から付け替えた書き込み: 前の番号で足してあった entry (落ちる前に
     /// 履歴だけ届いた) を外す (残すと、 後からその番号に入った別の語として読める。 レビュー B7)。
     #[allow(clippy::too_many_arguments)]

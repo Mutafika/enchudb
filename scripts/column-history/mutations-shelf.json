@@ -80,8 +80,8 @@
  {
   "name": "棚 14: 作った棚の dir を fsync しない",
   "file": "crates/enchudb-engine/src/history.rs",
-  "find": "        for x in [d.join(\"hist\"), d.clone(), self.dir.join(\"hist\")] {\n",
-  "replace": "        for x in Vec::<PathBuf>::new() {\n"
+  "find": "        for x in [d.join(\"hist\"), d.clone(), self.dir.join(\"hist\")] {\n            crate::db_files::sync_dir_plain(&x, \"hist.lane_dir_sync\")?;\n",
+  "replace": "        for x in Vec::<PathBuf>::new() {\n            crate::db_files::sync_dir_plain(&x, \"hist.lane_dir_sync\")?;\n"
  },
  {
   "name": "鏡 1: 場所を手放す時に鏡の写像を外さない",
@@ -178,5 +178,11 @@
   "file": "crates/enchudb-oplog/src/crashsim.rs",
   "find": "    (md.dev(), md.ino(), born)",
   "replace": "    let _ = born;\n    (md.dev(), md.ino(), 0)"
+ },
+ {
+  "name": "再生: 場所の前の住人 (他の peer の行) 宛ての自分の record を棚に足さない",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "        self.hist_replayed_renamed(slot, eid, hid, value, renamed_from, hlc, deleting);\n    }\n\n    /// [`Self::hist_replayed`] の、",
+  "replace": "        let _ = (slot, value, renamed_from, deleting);\n    }\n\n    /// [`Self::hist_replayed`] の、"
  }
 ]

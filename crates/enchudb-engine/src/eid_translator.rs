@@ -988,6 +988,68 @@ mod tests {
         }
     }
 
+    /// 列の履歴の写像の鏡: 写像を変える 5 つの所 (`insert` / `alias` / `unalias` / `remove_local` / `remove_local_below`) を小さな
+    /// key と場所の空間で乱数で並べ、 操作ごとに鏡の答え (`get_fast` / `reverse_fast`) が hash の写像 (`get` / `reverse`) と同じ。
+    /// 別名を張り替える (前の場所の逆写像が外れる) 所と、 別名を外す所 (束ねを解く・開く時の後始末) も通る。
+    #[test]
+    fn mirror_answers_like_the_map() {
+        let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n) as u32
+        };
+        let (mut aliased_over, mut unaliased) = (0, 0);
+        for round in 0..300 {
+            let t = EidTranslator::new();
+            // 半分は途中で鏡を作る (作る前の写像を写す)
+            let late = round % 2 == 1;
+            if !late {
+                t.enable_mirror();
+            }
+            for step in 0..60 {
+                if late && step == 20 {
+                    t.enable_mirror();
+                }
+                let (peer, fl, local) = (1 + next(2), next(5), next(6));
+                let op = next(5);
+                match op {
+                    0 => t.insert(peer, fl, local, 0),
+                    1 => {
+                        if t.reverse(t.get(peer, fl).unwrap_or(u32::MAX)) == Some((peer, fl)) && t.get(peer, fl) != Some(local) {
+                            aliased_over += 1;
+                        }
+                        t.alias(peer, fl, local, 0)
+                    }
+                    2 => {
+                        if t.unalias(peer, fl) {
+                            unaliased += 1;
+                        }
+                    }
+                    3 => {
+                        let _ = t.remove_local(local);
+                    }
+                    _ => {
+                        let _ = t.remove_local_below(local, next(3));
+                    }
+                }
+                if !t.has_mirror() {
+                    continue;
+                }
+                for p in 1..=2 {
+                    for f in 0..5 {
+                        assert_eq!(t.get_fast(p, f), t.get(p, f), "round {round} step {step} op {op}: 前向きの鏡 ({p}, {f})");
+                    }
+                }
+                for l in 0..6 {
+                    assert_eq!(t.reverse_fast(l), t.reverse(l), "round {round} step {step} op {op}: 逆向きの鏡 {l}");
+                }
+            }
+        }
+        assert!(aliased_over > 0 && unaliased > 0, "前提: 逆写像を別名に張り替えた / 別名を外した ({aliased_over} / {unaliased})");
+    }
+
     /// #993 / #994: 別名は張った時に渡した世代 (指す行の世代) を持ち、 snapshot に出る。 張り直すと世代も替わる。
     /// `remove_local_below` は世代が下の別名だけを外し (逆写像も外す)、 上の別名 (次の住人に張った物) を残す。
     #[test]

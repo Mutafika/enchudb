@@ -1,7 +1,8 @@
 //! 列の履歴 (sync する DB) の移行の fixture: 0.41 の DB を作って答えを控え (`make`)、 新しい版で開いて同じ答えか確かめる (`check`)。
 //!
 //! - `column_history_fixture make <dir> [trim]`: 受け手 (peer 2) の DB を `<dir>` に作り、 書き手 1 / 3 / 5 の record を受けて (場所の
-//!   使い回し・削除より前の遅れた書き込み・2 人の削除・値の無いまま消えた行・LWW で負けた書き込み・自分の行)、 きれいに閉じる。 答え
+//!   使い回し・削除より前の遅れた書き込み・2 人の削除 (削除の時刻が `dels.log` にだけ在る行も)・値の無いまま消えた行・LWW で負けた
+//!   書き込み・自分の行)、 きれいに閉じる。 答え
 //!   (行ごとの時点の値と版の並び、 値ごとの時点の行集合) を `<dir>.answers` に置く。 `trim` なら確定の線を置いて古い履歴を捨てる
 //! - `column_history_fixture check <dir>`: `<dir>` を開き (0.41 の DB なら他の peer の行を棚へ移す)、 答えを `<dir>.answers` と比べる。
 //!   違えば行を出して exit 1
@@ -35,7 +36,7 @@ fn delete(at: Hlc, world: EntityId) -> WireRecord {
 fn make(dir: &str, trim: bool) -> (u64, Vec<EntityId>) {
     let _ = std::fs::remove_dir_all(dir);
     let mut e = Engine::create_with_capacity(dir, 4096).unwrap();
-    e.define_table("notes", 6).unwrap();
+    e.define_table("notes", 7).unwrap();
     e.define_himo_in("notes", "note", ValueType::Number, 0).unwrap();
     e.define_himo_in("notes", "aux", ValueType::Number, 0).unwrap();
     e.define_himo_in("notes", "plain", ValueType::Number, 0).unwrap();
@@ -65,14 +66,22 @@ fn make(dir: &str, trim: bool) -> (u64, Vec<EntityId>) {
     }
     let base = now + 5_000;
     let (a, b, c, d) = (enchudb_oplog::make_eid(1, 0), enchudb_oplog::make_eid(1, 1), enchudb_oplog::make_eid(3, 0), enchudb_oplog::make_eid(1, 2));
+    let e = enchudb_oplog::make_eid(1, 3);
     // 書き手ごとに HLC の順で受ける (書き手の流れが戻ると受け手は落とす)。
     // A (1 の行): 1 が作って (note 1, aux 9) t20 に消す。 3 は t10 に書く。 場所を使い回した後に 7 の遅れた書き込み (aux t12、 削除より前)
     // と 5 の削除 (t40) が届く。 B (1 の行): 生きている行、 5 の LWW で負ける書き込み (t24)。 C (3 の行): 5 の負ける書き込み (t12)。
-    // D (1 の行): 宣言した列に値の無いまま 1 (t30) と 5 (t35) に消され、 使い回した後に 7 の遅れた書き込み (note t28)
-    recv(vec![tie(h(base, 1), a, note, 1), tie(h(base + 1, 1), a, aux, 9), tie(h(base + 2, 1), d, plain, 9), tie(h(base + 5, 1), b, note, 5)]);
+    // D (1 の行): 宣言した列に値の無いまま 1 (t30) と 5 (t35) に消され、 使い回した後に 7 の遅れた書き込み (note t28)。
+    // E (1 の行): 宣言した列に値の無いまま 1 (t31) と 5 (t36) に消され、 遅れた書き込みは来ない (削除の時刻は `dels.log` にだけ在る)
+    recv(vec![
+        tie(h(base, 1), a, note, 1),
+        tie(h(base + 1, 1), a, aux, 9),
+        tie(h(base + 2, 1), d, plain, 9),
+        tie(h(base + 3, 1), e, plain, 8),
+        tie(h(base + 5, 1), b, note, 5),
+    ]);
     recv(vec![tie(h(base + 10, 3), a, note, 2), tie(h(base + 15, 3), c, note, 7), tie(h(base + 16, 3), c, aux, 4)]);
     recv(vec![tie(h(base + 12, 5), c, note, 8), tie(h(base + 24, 5), b, note, 7)]);
-    recv(vec![delete(h(base + 20, 1), a), tie(h(base + 25, 1), b, note, 6), tie(h(base + 26, 1), b, aux, 3), delete(h(base + 30, 1), d)]);
+    recv(vec![delete(h(base + 20, 1), a), tie(h(base + 25, 1), b, note, 6), tie(h(base + 26, 1), b, aux, 3), delete(h(base + 30, 1), d), delete(h(base + 31, 1), e)]);
     // 自分の行で表を埋める (消えた A / D の場所を使い回す)
     let mut own = Vec::new();
     for i in 0..8u32 {
@@ -98,7 +107,7 @@ fn make(dir: &str, trim: bool) -> (u64, Vec<EntityId>) {
         own.push(r);
     }
     recv(vec![tie(h(base + 12, 7), a, aux, 2), tie(h(base + 28, 7), d, note, 3)]);
-    recv(vec![delete(h(base + 35, 5), d), delete(h(base + 40, 5), a)]);
+    recv(vec![delete(h(base + 35, 5), d), delete(h(base + 36, 5), e), delete(h(base + 40, 5), a)]);
     eng.oplog_sync().unwrap();
     if trim {
         eng.set_history_received_line(h(base + 45, 0));
@@ -106,7 +115,7 @@ fn make(dir: &str, trim: bool) -> (u64, Vec<EntityId>) {
             eng.delete_history_before(c, pack(h(base + 45, 0))).unwrap();
         }
     }
-    let mut worlds = vec![a, b, c, d, p];
+    let mut worlds = vec![a, b, c, d, e, p];
     worlds.extend(own.iter().copied());
     drop(syncer);
     eng.flush_clean().unwrap();

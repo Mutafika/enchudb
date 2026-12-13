@@ -38784,16 +38784,22 @@ impl Engine {
         match op {
             DecodedOp::Tie { eid, himo_id, value } => {
                 let hid = *himo_id as usize;
-                let Some(local) = self.replay_slot(*eid, true) else { return };
+                // #431: 辞書の番号を持つ列は、 再生で入れ直した語の番号に引き直す
+                let (value, renamed_from) = match replay.vids.get(&(*value as u32)) {
+                    Some(&v) if hid < self.himos.len() && self.uses_vocab(hid) => (u64::from(v), Some(*value)),
+                    _ => (*value, None),
+                };
+                // 語を入れ直せなかった (辞書が満杯: 番号は u32::MAX): 履歴は前の番号の entry を外さず、 偽の値の entry を足さない
+                // (レビュー 2 回目 D11)
+                let word_lost = renamed_from.is_some() && value == u64::from(u32::MAX);
+                let Some(local) = self.replay_slot(*eid, true) else {
+                    // 場所を使い回した前の住人 (他の peer の行) 宛ての自分の書き込み: cell は当てず、 履歴 (書き手の棚) にだけ足す
+                    if hid < self.himos.len() && !word_lost {
+                        self.hist_replayed_gone(enchudb_oplog::eid_local(*eid), hid, Some(value), renamed_from, hlc, false);
+                    }
+                    return;
+                };
                 if hid < self.himos.len() {
-                    // #431: 辞書の番号を持つ列は、 再生で入れ直した語の番号に引き直す
-                    let (value, renamed_from) = match replay.vids.get(&(*value as u32)) {
-                        Some(&v) if self.uses_vocab(hid) => (u64::from(v), Some(*value)),
-                        _ => (*value, None),
-                    };
-                    // 語を入れ直せなかった (辞書が満杯: 番号は u32::MAX): 履歴は前の番号の entry を外さず、 偽の値の entry を足さない
-                    // (レビュー 2 回目 D11)
-                    let word_lost = renamed_from.is_some() && value == u64::from(u32::MAX);
                     // request17 step 4: replay も版数付きで書く。 不採用 (= cell に
                     // より新しい版数が載っている、 または同じ版数で値も同じ) なら
                     // 値を戻さない — 戻すと新しい write を古い record で潰す。
@@ -38811,7 +38817,12 @@ impl Engine {
             }
             DecodedOp::Untie { eid, himo_id } => {
                 let hid = *himo_id as usize;
-                let Some(local) = self.replay_slot(*eid, false) else { return };
+                let Some(local) = self.replay_slot(*eid, false) else {
+                    if hid < self.himos.len() {
+                        self.hist_replayed_gone(enchudb_oplog::eid_local(*eid), hid, None, None, hlc, false);
+                    }
+                    return;
+                };
                 if hid < self.himos.len() {
                     self.clear_cell_local(local, *himo_id, hlc);
                     self.hist_replayed(local, enchudb_oplog::eid_local(*eid), hid, None, hlc, false);
@@ -38821,7 +38832,13 @@ impl Engine {
                 // replay は冪等でなければならない — 同じ record を二度食っても
                 // 本体が落ちる (`apply_delete_local`)。 旧実装は同値 HLC を
                 // `set_tombstone_local` で弾いて本体を残していた。
-                let Some(local) = self.replay_slot(*eid, false) else { return };
+                let Some(local) = self.replay_slot(*eid, false) else {
+                    // 前の住人 (他の peer の行) を自分で消した削除: 履歴 (宣言した sync の列の書き手の棚) にだけ足す
+                    for h in self.hist.declared() {
+                        self.hist_replayed_gone(enchudb_oplog::eid_local(*eid), h as usize, None, None, hlc, true);
+                    }
+                    return;
+                };
                 self.apply_delete_local(local, hlc);
                 // 履歴: 本体の cell が先に落ちていた像でも削除は在った (宣言した列ごとに、 値が残っていれば 「消えた」 を足す)
                 for h in self.hist.declared() {

@@ -36,9 +36,12 @@
 //! - 0.41 の DB (他の peer の行を場所の配列と `hist/gone.log` / `hist/dels.log` で引いた、 file v17) は、 書き手で開く時に棚へ移して
 //!   v18 にする (`Engine::hist_move_to_lanes`)。 移せないのは、 0.41 が使い回しを記録していなかった場所の前の住人 (2 回使い回した
 //!   場所の前の前の住人で `gone.log` に無い行): 場所の配列に残り、 この DB の番号で読めるが世界番号では引けない
+//! - 場所を使い回した後に落ちた像の WAL の再生: 場所の前の住人 (他の peer の行) 宛ての自分の record (書き込み・削除) は、 cell には
+//!   当てず (`replay_slot`)、 世界番号を場所の前の住人の記録 (`prev.seg`) から引いて書き手の棚に足す (`Engine::hist_replayed_gone`)
 //! - 塞いでいない窓: 本体を書き出す前 (同じ書き出しの窓) に同じ場所を 2 回使い回し、 その前の前の住人 (他の peer の行) への自分の
 //!   書き込みの entry が disk に届く前に落ちると、 WAL の再生はその書き込みの世界番号を引けない (場所の前の住人の記録 `prev.seg` は
-//!   場所ごとに最後の使い回し 1 件)。 その entry は場所の配列に入り、 世界番号の読みに入らない
+//!   場所ごとに最後の使い回し 1 件)。 その entry は世界番号の読みに入らない (場所の今の住人が自分の行なら場所の配列に入り、 この DB の
+//!   古い番号で読める。 他の peer の行なら履歴に入らない)
 //! - 名前で束ねた行: 消える側の identity の entry を残る側の鎖へ写し ([`HistCol::note_copy`]、 確定の線以下も)、 消える側は外す
 //!   ([`HistCol::void_identity`])
 //! - 確定済みの線 [`HistCol::fixed`] = max(始まり, 全 peer が受け取り済みの線)。 これ以下の時刻の entry は足さない (勝った書き込みは
@@ -1869,10 +1872,11 @@ impl HistCol {
         c.request_trim(self.trim_request());
         c.top.fetch_max(self.horizon(), Ordering::AcqRel);
         c.meta.flush(0, HEADER)?;
+        // 棚の dir (中の `hist/`、 棚、 本体の `hist/`) を fsync: 棚の dir の項目が、 後で書き出す棚の entry より先に disk に届く (届かない
+        // と、 entry を書き出して WAL の checkpoint が進んだ後の電源断で棚ごと戻り、 再生も足し直さない)。 I/O の点は試験が順を見る
+        #[cfg(not(target_arch = "wasm32"))]
         for x in [d.join("hist"), d.clone(), self.dir.join("hist")] {
-            if let Ok(f) = std::fs::File::open(&x) {
-                let _ = f.sync_all();
-            }
+            crate::db_files::sync_dir_plain(&x, "hist.lane_dir_sync")?;
         }
         lanes.push(peer, c)
     }
