@@ -892,7 +892,8 @@ fn a_late_write_to_an_own_row_that_was_deleted_and_reused() {
 /// 後に届く形 (消えた行の表 `hist/gone.log` を開き直しで戻す)。
 #[test]
 fn a_late_write_after_a_reuse_survives_reopen_and_crash() {
-    let base: u64 = std::env::var("COLHIST_BD_BASE").ok().and_then(|b| b.parse().ok()).unwrap_or_else(|| now_ms() + 5_000);
+    // 子の process は後で DB を作って宣言する (宣言の始まりより後の時刻にする: file の試験を並べて重いと 5 秒では越えた)
+    let base: u64 = std::env::var("COLHIST_BD_BASE").ok().and_then(|b| b.parse().ok()).unwrap_or_else(|| now_ms() + 60_000);
     let world = enchudb_oplog::make_eid(1, 0);
     let recs = |hid: u16| {
         (
@@ -1131,6 +1132,10 @@ fn a_fold_after_the_received_line_keeps_the_true_times() {
 
 // ─── 電源断 (`--features crashsim`) ───
 
+/// 電源断の模擬 (`crashsim`) と書き出しの段の hook は process に 1 つ: それを使う試験は 1 本ずつ
+#[cfg(all(feature = "crashsim", unix))]
+static CRASHSIM: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// 場所を使い回した後の本体の書き出しの途中で電源が落ちた像 (page cache を失う) を開き、 削除より前の遅れた書き込みを受ける: 消えた
 /// 行の鎖に入る (時刻の順に受けた peer と同じ答え)。 前は `hist/gone.log` を本体の書き出しの最後 (履歴の置き場と一緒) まで書き出さず、
 /// 使い回し (gen.seg / prev.seg / entities / tomb.seg) だけが届いた像で件を失った。 使い回しは書き出しの前と、 書き出しの途中
@@ -1139,6 +1144,7 @@ fn a_fold_after_the_received_line_keeps_the_true_times() {
 #[cfg(all(feature = "crashsim", unix))]
 #[test]
 fn a_late_write_after_a_reuse_survives_power_loss() {
+    let _one = CRASHSIM.lock().unwrap_or_else(|p| p.into_inner());
     use enchudb_engine::engine::write_out_hook::{self, Phase};
     use enchudb_oplog::crashsim::{self, Mode};
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -1247,6 +1253,7 @@ fn a_late_write_after_a_reuse_survives_power_loss() {
 #[cfg(all(feature = "crashsim", unix))]
 #[test]
 fn an_own_write_to_a_previous_resident_survives_power_loss() {
+    let _one = CRASHSIM.lock().unwrap_or_else(|p| p.into_inner());
     use enchudb_engine::engine::write_out_hook::{self, Phase};
     use enchudb_oplog::crashsim::{self, Mode};
     use std::sync::atomic::{AtomicU32, Ordering};
