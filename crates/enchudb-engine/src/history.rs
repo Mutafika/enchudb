@@ -327,8 +327,11 @@ struct Heads {
     chunks: Box<[AtomicPtr<u8>]>,
     /// 塊を作るのは 1 本ずつ
     grow: Mutex<()>,
-    /// 触った場所の上限 + 1
+    /// 触った場所の上限 + 1 (詰めた heads は払い出した詰めた場所の数)
     hi: AtomicU64,
+    /// 他の peer の行の棚: 場所 (書き手の番号、 32 bit 全部) → 詰めた場所 + 1。 書き手の番号は飛び飛びなので、 heads は払い出した順に
+    /// 詰めて置き、 番号から引く (触っていない番号の塊は memory も file も取らない)。 本体の列は None (場所がそのまま詰めた場所)
+    index: Option<Box<crate::radix::Radix<std::sync::atomic::AtomicU32>>>,
     /// Windows: 塊の anon の map (落とすと返る)
     #[cfg(windows)]
     maps: Mutex<Vec<memmap2::MmapMut>>,
@@ -344,11 +347,12 @@ const CHUNK_BYTES: usize = (CHUNK_SLOTS as usize) * HEAD;
 
 impl Heads {
     #[cfg(not(target_arch = "wasm32"))]
-    fn new() -> io::Result<Heads> {
+    fn new(indexed: bool) -> io::Result<Heads> {
         Ok(Heads {
             chunks: (0..(1u64 << (32 - CHUNK_SHIFT))).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect(),
             grow: Mutex::new(()),
             hi: AtomicU64::new(0),
+            index: indexed.then(|| Box::new(crate::radix::Radix::new())),
             #[cfg(windows)]
             maps: Mutex::new(Vec::new()),
         })
@@ -356,7 +360,7 @@ impl Heads {
 
     /// wasm は履歴を持てない (置き場は DB の隣の file)。 宣言は断る。
     #[cfg(target_arch = "wasm32")]
-    fn new() -> io::Result<Heads> {
+    fn new(_indexed: bool) -> io::Result<Heads> {
         Err(io::Error::new(io::ErrorKind::Unsupported, "history is not supported on this platform (it keeps files next to the DB)"))
     }
 
@@ -463,6 +467,19 @@ impl Heads {
             self.chunks[c].store(p, Ordering::Release);
         }
         self.hi.store(used, Ordering::Release);
+        // 詰めた heads: 番号 → 詰めた場所を、 置いた場所の写し (identity = 棚の場所) から作り直す (空の場所は飛ばす)
+        if let Some(ix) = &self.index {
+            for d in 0..used as u32 {
+                let Some(p) = self.dense_ptr(d) else { continue };
+                if unsafe { AtomicU64::from_ptr(p as *mut u64) }.load(Ordering::Relaxed) == NONE {
+                    continue;
+                }
+                let w = unsafe { std::ptr::read(p.add(H_EID) as *const u32) };
+                if !ix.set(w, d + 1) {
+                    return None;
+                }
+            }
+        }
         Some(got)
     }
 
@@ -497,28 +514,76 @@ impl Heads {
                 unsafe { std::ptr::write_bytes(p, 0, CHUNK_BYTES) };
             }
         }
+        if let Some(ix) = &self.index {
+            ix.clear();
+        }
         self.hi.store(0, Ordering::Release);
+    }
+
+    /// 詰めた場所 `d` (塊が無ければ None)。
+    #[inline]
+    fn dense_ptr(&self, d: u32) -> Option<*mut u8> {
+        let p = self.chunks[(d >> CHUNK_SHIFT) as usize].load(Ordering::Acquire);
+        (!p.is_null()).then(|| unsafe { p.add((u64::from(d) & (CHUNK_SLOTS - 1)) as usize * HEAD) })
     }
 
     /// 読み手: 場所 `slot` (塊が無ければ None = 空)。
     #[inline]
     fn slot_ptr(&self, slot: u32) -> Option<*mut u8> {
-        let p = self.chunks[(slot >> CHUNK_SHIFT) as usize].load(Ordering::Acquire);
-        (!p.is_null()).then(|| unsafe { p.add((u64::from(slot) & (CHUNK_SLOTS - 1)) as usize * HEAD) })
+        match &self.index {
+            None => self.dense_ptr(slot),
+            Some(ix) => match ix.get(slot) {
+                0 => None,
+                d => self.dense_ptr(d - 1),
+            },
+        }
     }
 
-    /// 書く側: 場所 `slot` (塊が無ければ作る)。 作れなければ Err (memory が無い)。
-    fn slot_ptr_mut(&self, slot: u32) -> io::Result<*mut u8> {
-        if let Some(p) = self.slot_ptr(slot) {
+    /// 詰めた場所 `d` (塊が無ければ作る)。
+    fn dense_ptr_mut(&self, d: u32) -> io::Result<*mut u8> {
+        if let Some(p) = self.dense_ptr(d) {
             return Ok(p);
         }
         let _g = self.grow.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(p) = self.slot_ptr(slot) {
+        if let Some(p) = self.dense_ptr(d) {
             return Ok(p);
         }
         let p = self.anon_chunk()?;
-        self.chunks[(slot >> CHUNK_SHIFT) as usize].store(p, Ordering::Release);
-        Ok(self.slot_ptr(slot).expect("chunk"))
+        self.chunks[(d >> CHUNK_SHIFT) as usize].store(p, Ordering::Release);
+        Ok(self.dense_ptr(d).expect("chunk"))
+    }
+
+    /// 書く側: 場所 `slot` (塊が無ければ作る)。 作れなければ Err (memory が無い)。 詰めた heads は、 番号に詰めた場所が無ければ
+    /// 次の詰めた場所を払い出して番号に載せる (載せ合いに負けた払い出しは空のまま残る: 開き直すと詰め直す)。
+    fn slot_ptr_mut(&self, slot: u32) -> io::Result<*mut u8> {
+        let Some(ix) = &self.index else { return self.dense_ptr_mut(slot) };
+        if let Some(p) = self.slot_ptr(slot) {
+            return Ok(p);
+        }
+        let oom = || io::Error::new(io::ErrorKind::OutOfMemory, "history: cannot grow the heads index");
+        let cell = ix.cell_mut(slot).ok_or_else(oom)?;
+        let d = self.hi.fetch_add(1, Ordering::AcqRel);
+        if d >= u64::from(u32::MAX) {
+            return Err(oom());
+        }
+        let p = self.dense_ptr_mut(d as u32)?;
+        match crate::radix::Word::cas(cell, 0, d as u32 + 1) {
+            Ok(_) => Ok(p),
+            Err(cur) => self.dense_ptr(cur - 1).ok_or_else(oom),
+        }
+    }
+
+    /// 書いた場所 `slot` を 「触った場所の上限」 に数える (詰めた heads は払い出しで数える)。
+    #[inline]
+    fn touch(&self, slot: u32) {
+        if self.index.is_none() && self.hi.load(Ordering::Relaxed) <= u64::from(slot) {
+            self.hi.fetch_max(u64::from(slot) + 1, Ordering::AcqRel);
+        }
+    }
+
+    /// 番号 → 詰めた場所の索引の memory (本体の列は 0)。
+    fn index_bytes(&self) -> u64 {
+        self.index.as_ref().map_or(0, |ix| ix.bytes())
     }
 }
 
@@ -649,6 +714,12 @@ mod wasm {
             match self.0 {}
         }
     }
+}
+
+/// 0.41 の `hist/gone.log` / `hist/dels.log` の 1 件 (32 B) の検査 (末尾 4 B = 前 28 B の和 | 1)。 棚へ移す道 (`Engine::hist_move_to_lanes`)
+/// が読む。
+pub fn legacy_record_ok(r: &[u8]) -> bool {
+    r.len() == 32 && u32::from_le_bytes(r[28..32].try_into().unwrap()) == ((sum64(&r[..28]) as u32) | 1)
 }
 
 /// 差分の並びの表の hash (値は u64 そのもの。 SipHash は書き手の道に重い)。
@@ -896,14 +967,12 @@ pub struct HistCol {
     /// sync する DB の列: 他の peer の行の棚 (書き手の peer ごとの列、 [`Lanes`])。 本体の列だけが持つ (宣言の無い DB / sync しない
     /// 列は作らない)
     lanes: OnceLock<Box<Lanes>>,
-    /// 棚の列なら書き手の peer (本体の列は 0)。 棚の場所 = 書き手の番号の場所 ([`LANE_SLOT_MASK`])、 identity = 書き手の番号
+    /// 棚の列なら書き手の peer (本体の列は 0)。 棚の場所 = identity = 書き手の番号 ([`Self::lane_slot`])
     lane_peer: u32,
 }
 
 /// 棚の数の上限 (他の peer の数)。
 pub const MAX_LANES: usize = 64;
-/// 棚の場所 = 書き手の番号 (世代 | 場所) の下の 24 bit (場所の bit の下限 `MIN_SLOT_BITS`)。 世代の違う行は同じ場所の住人
-pub const LANE_SLOT_MASK: u32 = (1 << 24) - 1;
 
 /// sync する DB の列の、 他の peer の行の棚: 書き手の peer → 列 (同じ形の [`HistCol`]、 場所 = 書き手の場所、 identity = 書き手の番号)。
 /// 他の peer の行の履歴を、 この DB の場所 (使い回される) でなく世界番号 (書き手の peer, 書き手の番号) で引く: 消えた行・削除だけ
@@ -956,6 +1025,9 @@ fn lane_dir(dir: &Path, peer: u32) -> PathBuf {
 const H_LINE: usize = 128;
 const H_TRIM_REQ: usize = 136;
 const H_RESTART: usize = 144;
+/// sync する DB の列: 他の peer の行を書き手の棚に置く形 (1)。 0.41 の列 (0) は他の peer の行を場所の配列に置いた: 開く時に棚へ移す
+/// (`Engine::hist_move_to_lanes`)。 sync しない列は書かない (file を変えない)
+const H_LANES: usize = 152;
 
 impl Drop for HistCol {
     fn drop(&mut self) {
@@ -1505,13 +1577,18 @@ impl HistCol {
 
     /// 区間の大きさ (entry 2^`shift` 件) を決めて作る。
     pub fn create_with(dir: &Path, hid: u16, horizon: u64, slots: u32, shift: u32) -> io::Result<Self> {
+        Self::create_in(dir, hid, horizon, slots, shift, false)
+    }
+
+    /// `lane`: 他の peer の行の棚 (heads を詰めて置き、 書き手の番号から引く)。
+    fn create_in(dir: &Path, hid: u16, horizon: u64, slots: u32, shift: u32, lane: bool) -> io::Result<Self> {
         let shift = shift.clamp(MIN_SECTION_SHIFT, 31);
         std::fs::create_dir_all(dir.join("hist"))?;
         Self::remove_files(dir, hid);
         let meta = SegmentMap::create(&entry_path(dir, hid), HEADER, HEADER)?;
         // heads は塊を最初に書く時に作る (宣言の後に engine の枠が伸びても (`grow_entity_cap`) どの場所も heads を持つ)
         let _ = slots;
-        let heads = Heads::new()?;
+        let heads = Heads::new(lane)?;
         let c = HistCol::new(dir, hid, meta, shift, heads, horizon, false);
         c.write_header(0);
         c.meta.flush(0, HEADER)?;
@@ -1530,9 +1607,13 @@ impl HistCol {
     /// 開く。 header が読めなければ Err (呼び手は宣言を捨てる)。 土台の file があれば読み、 その境より前の区間の file (捨てる途中で
     /// 落ちた残り) を消す。
     pub fn open(dir: &Path, hid: u16, slots: u32, readonly: bool) -> io::Result<Self> {
+        Self::open_in(dir, hid, slots, readonly, false)
+    }
+
+    fn open_in(dir: &Path, hid: u16, slots: u32, readonly: bool, lane: bool) -> io::Result<Self> {
         let meta = SegmentMap::open(&entry_path(dir, hid), HEADER, readonly)?;
         let _ = slots;
-        let heads = Heads::new()?;
+        let heads = Heads::new(lane)?;
         if meta.committed() < HEADER {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "hist: short header"));
         }
@@ -1753,7 +1834,7 @@ impl HistCol {
             return Ok(l);
         }
         let d = lane_dir(&self.dir, peer);
-        let mut c = HistCol::create_with(&d, self.hid, self.horizon(), 0, self.shift)?;
+        let mut c = HistCol::create_in(&d, self.hid, self.horizon(), 0, self.shift, true)?;
         c.lane_peer = peer;
         c.set_sync(self.is_sync());
         c.advance_line(self.line());
@@ -1790,7 +1871,7 @@ impl HistCol {
             if lanes.find(peer).is_some() {
                 continue;
             }
-            let mut c = HistCol::open(&lane_dir(&self.dir, peer), self.hid, 0, self.readonly)?;
+            let mut c = HistCol::open_in(&lane_dir(&self.dir, peer), self.hid, 0, self.readonly, true)?;
             c.lane_peer = peer;
             c.set_sync(self.is_sync());
             lanes.push(peer, c)?;
@@ -1798,10 +1879,80 @@ impl HistCol {
         Ok(())
     }
 
-    /// 棚の場所 (書き手の番号の場所)。
+    /// sync する DB の列が、 他の peer の行を書き手の棚に置く形か (0.41 の列は false: 開く時に移す)。
+    pub fn lanes_form(&self) -> bool {
+        self.meta_u64(H_LANES) == 1
+    }
+
+    /// 棚に置く形の印を置く (宣言した時 / 移し終えた時。 header を書き出す)。
+    pub fn set_lanes_form(&self) -> io::Result<()> {
+        if self.readonly || self.lanes_form() {
+            return Ok(());
+        }
+        self.put_meta_u64(H_LANES, 1);
+        self.meta.flush(0, HEADER)
+    }
+
+    /// 移す道 (0.41 の列、 開く時): 鎖に繋いだ entry か土台を持つ identity の全部 (番号の順)。
+    pub fn identities(&self) -> Vec<u32> {
+        self.drain();
+        let mut v: Vec<u32> = (self.boundary()..self.len()).filter_map(|i| self.valid(i)).filter(|e| e.flags & flag::VOID == 0).map(|e| e.eid).collect();
+        if let Some(t) = self.trim_state() {
+            v.extend(t.base.iter().map(|b| b.eid));
+        }
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    /// 移す道: identity `eid` の土台 (古い区間を捨てた列の、 捨てた区間の最新: (flags | 深さ, 時刻, 値))。
+    pub fn base_raw(&self, eid: u32) -> Option<(u64, u64, u64)> {
+        self.base_of(eid).map(|b| (b.fd, b.time, b.value))
+    }
+
+    /// 移す道 (棚、 開く時の 1 本の道で entry を足す前): 移す identity の土台 (identity, flags | 深さ, 時刻, 値) を棚の土台に置く
+    /// (土台の file を書き出してから付け替える)。 回の数 (seq) は土台の深さから続く。
+    pub fn adopt_bases(&self, mut recs: Vec<(u32, u64, u64, u64)>) -> io::Result<()> {
+        if recs.is_empty() || self.readonly {
+            return Ok(());
+        }
+        if let Some(t) = self.trim_state() {
+            recs.extend(t.base.iter().map(|b| (b.eid, b.fd, b.time, b.value)));
+        }
+        recs.sort_unstable_by_key(|r| r.0);
+        recs.dedup_by_key(|r| r.0);
+        let next = Trimmed {
+            boundary: self.boundary(),
+            horizon: self.horizon(),
+            base: recs.into_iter().map(|(eid, fd, time, value)| BaseRec { eid, fd, time, value }).collect(),
+        };
+        next.store(&self.dir, self.hid, || {})?;
+        let old = self.trim.swap(Box::into_raw(Box::new(next)), Ordering::AcqRel);
+        if !old.is_null() {
+            self.retired_trims.lock().unwrap_or_else(|p| p.into_inner()).push(old as usize);
+        }
+        self.trimmed.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// 移す道: 書き込みを移す ([`Self::note_copy`] と同じだが、 始まりちょうどの entry (宣言の時の値) と印 (削除・「遅くとも」・宣言の時の
+    /// 値) を残す)。 足したら true。
+    pub fn note_moved(&self, slot: u32, eid: u32, value: Option<u64>, time: u64, flags: u32, peer: u32) -> io::Result<bool> {
+        if !self.is_sync() || time < self.horizon() {
+            return Ok(false);
+        }
+        let idx = self.alloc()?;
+        let v = value.unwrap_or(ABSENT);
+        let extra = flags & (flag::DELETE | flag::OBSERVED | flag::BASE);
+        self.write_body(idx, &Entry { flags: flag::VALID | flag::LAZY | extra, depth: 0, eid, prev: NONE, jump: u64::from(slot), time, value: v, peer });
+        Ok(true)
+    }
+
+    /// 棚の場所 = 書き手の番号 (世代 | 場所、 32 bit 全部)。 書き手の場所の bit を知らなくてよい (世代の違う行は別の場所)。 heads は
+    /// 詰めて置く (`Heads::index`) ので、 番号が飛び飛びでも memory と file は触った行の数に比例する。
     #[inline]
     pub fn lane_slot(w: u32) -> u32 {
-        w & LANE_SLOT_MASK
+        w
     }
 
     /// sync する DB の列か。
@@ -2323,11 +2474,15 @@ impl HistCol {
             AtomicU64::from_ptr(p as *mut u64).store(if e.is_some() { link } else { NONE }, Ordering::Release);
         }
         // 場所の最大は大体変わらない: 読んで越える時だけ RMW
-        if self.heads.hi.load(Ordering::Relaxed) <= u64::from(slot) {
-            self.heads.hi.fetch_max(u64::from(slot) + 1, Ordering::AcqRel);
-        }
+        self.heads.touch(slot);
         self.head_dirty.lock().unwrap_or_else(|p| p.into_inner()).insert(slot);
         Ok(())
+    }
+
+    /// 測り用: 棚の heads の索引 (書き手の番号 → 詰めた場所) の memory の byte 数 (全部の棚の和)。
+    #[doc(hidden)]
+    pub fn lanes_index_bytes(&self) -> u64 {
+        self.lanes().iter().map(|l| l.heads.index_bytes()).sum()
     }
 
     /// heads の持てる場所の数 (塊を書く時に作るので、 いつも場所の全部 = 2^32)。
@@ -2549,7 +2704,7 @@ impl HistCol {
                     if !sync && b.value == v && extra & flag::BASE == 0 {
                         return None; // 土台と同じ値 = 変更ではない
                     }
-                    if hc.is_some_and(|(_, h)| h.eid != eid && !(self.lane_peer != 0 && eid > h.eid)) {
+                    if hc.is_some_and(|(_, h)| h.eid != eid) {
                         // 前の住人 (鎖の頭は今の住人): 頭にはできない。 足した後にその場所を繋ぎ直す (レビュー 2 回目 C8)
                         disordered = true;
                     }
@@ -2559,10 +2714,7 @@ impl HistCol {
                     if absent && !sync {
                         return None; // 値の無い所を外す = 変更ではない (sync する列は足す: 後から前に届く書き込みがありうる)
                     }
-                    // 棚 (他の peer の行): 場所の住人は書き手の世代の順。 書き手の番号の小さい (前の世代の) identity の最初の entry は
-                    // 頭にしない (`PEND` と同じ)
-                    let older = self.lane_peer != 0 && hc.is_some_and(|(_, h)| h.eid > eid);
-                    if sync && (extra & flag::PEND != 0 || older) && hc.is_some() {
+                    if sync && extra & flag::PEND != 0 && hc.is_some() {
                         // sync する DB の列: 前の住人 (消えた行) の最初の entry (削除より前の書き込みが削除の後に届いた・場所はもう
                         // 次の住人の物)。 鎖の頭にはできない: 足した後にその場所を繋ぎ直す
                         disordered = true;
@@ -3268,7 +3420,7 @@ impl HistCol {
                     }
                     AtomicU64::from_ptr(p as *mut u64).store(link, Ordering::Release);
                 }
-                self.heads.hi.fetch_max(u64::from(slot) + 1, Ordering::AcqRel);
+                self.heads.touch(slot);
             }
             m = to;
             if relinked.is_some_and(|r| to > r) {

@@ -14676,11 +14676,16 @@ const FILE_VERSION_HISTORY: u32 = 16;
 /// 書き込みを履歴に足さずに残す (次にこの版で開くと、 その間の書き込みの抜けた履歴を気づかずに答える) ので開かせない。 控え
 /// (`H_HISTORY_BELOW`) と戻し方は v16 と同じ。
 const FILE_VERSION_HISTORY_SYNC: u32 = 17;
+/// v18: 列の履歴を宣言した sync する DB の、 他の peer の行の履歴を書き手の棚 (`hist/lane-PPPPPPPP/`、 世界番号で引く) に置く形。
+/// 0.41.x (v17) は他の peer の行を場所の配列と `hist/gone.log` / `hist/dels.log` で引くので、 棚へ移した後の DB を開くと他の peer の
+/// 行の履歴を答えず、 開いている間の書き込みを場所の配列に足す (次にこの版で開くと棚と場所の配列に割れる) ので開かせない。 v17 の
+/// DB はこの版が開く時に棚へ移して v18 にする (`Engine::hist_move_to_lanes`)。 控え (`H_HISTORY_BELOW`) と戻し方は v16 と同じ。
+const FILE_VERSION_HISTORY_LANES: u32 = 18;
 
-/// 履歴の宣言で上げた version (v16 / v17) か。
+/// 履歴の宣言で上げた version (v16 / v17 / v18) か。
 #[inline]
 fn is_history_version(v: u32) -> bool {
-    v == FILE_VERSION_HISTORY || v == FILE_VERSION_HISTORY_SYNC
+    v == FILE_VERSION_HISTORY || v == FILE_VERSION_HISTORY_SYNC || v == FILE_VERSION_HISTORY_LANES
 }
 /// v8 (0.15.0〜0.18.x)。 v9 binary で writer open すると version stamp は 9 に上がる
 /// (layout は変わらない — v9 領域は `H_CELL_VERSION` flag で管理)。
@@ -18079,7 +18084,7 @@ impl Engine {
         let version = u32::from_le_bytes(buf[H_VERSION..H_VERSION + 4].try_into().unwrap());
         let legacy_packed = allow_legacy_packed
             && (FILE_VERSION_LEGACY_V8..=FILE_VERSION_LEGACY_V9).contains(&version);
-        if !(FILE_VERSION..=FILE_VERSION_HISTORY_SYNC).contains(&version) && !legacy_packed {
+        if !(FILE_VERSION..=FILE_VERSION_HISTORY_LANES).contains(&version) && !legacy_packed {
             return Err(format!(
                 "unsupported EnchuDB file version {} (this build reads v{}; v8 / v9 single-file \
                  databases must be migrated with Engine::migrate_v9_to_v10, older ones are not supported)",

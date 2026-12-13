@@ -32,6 +32,17 @@ use enchudb_oplog::Hlc;
 /// 突き合わせの足す entry の時刻に立てる 「遅くとも」 の bit (時刻は 2^63 未満)。
 const OBSERVED_AT: u64 = 1 << 63;
 
+/// 0.41 の sync する DB の列を棚へ移した数 ([`Engine::hist_move_to_lanes`])。
+#[derive(Default, Debug)]
+pub(super) struct MoveReport {
+    /// 棚へ移した他の peer の行
+    pub rows: u64,
+    /// 写した entry
+    pub entries: u64,
+    /// 世界番号を引けずに場所の配列に残した、 場所の前の住人の行
+    pub kept_unknown: u64,
+}
+
 /// 時刻を運べない engine の中の道が履歴に渡す印 (`ZERO` は WAL の無い session のユーザの書き込み = engine の時計)。
 pub(super) const HIST_NO_TIME: Hlc = Hlc { wall: 0, logical: 1, peer: u32::MAX };
 
@@ -96,7 +107,7 @@ impl Engine {
     /// 今の行の物: `row` が場所の最後の行でなければ (使い回した場所の前の住人、 WAL の再生) 場所の前の住人の記録 (`prev.seg`) から。
     #[inline]
     fn hist_world_of(&self, slot: u32, row: u32) -> Option<(enchudb_oplog::PeerId, u32)> {
-        let w = self.eid_translator.reverse(slot);
+        let w = self.eid_translator.reverse_fast(slot);
         // 場所の今の行 (生きている行 / 最後の行): 写像が答え (写像が無ければ自分の行)
         if row == self.generations().local(slot) || row == self.last_local_of_slot(slot) {
             return w;
@@ -150,9 +161,9 @@ impl Engine {
         let row = match self.resolve_remote_eid_existing(world) {
             Some(l) => {
                 let slot = self.slot_unchecked(l);
-                if self.eid_translator.reverse(slot).is_some() {
+                if self.eid_translator.reverse_fast(slot).is_some() {
                     // 自分の行を他の peer の行へ畳んだ (残した行は他の peer の行): その棚
-                    let (p, w) = self.eid_translator.reverse(slot)?;
+                    let (p, w) = self.eid_translator.reverse_fast(slot)?;
                     return self.hist_lane(h, p, w, make).map(|(c, s, e)| (c, s, e, 0));
                 }
                 self.last_local_of_slot(slot)
@@ -448,7 +459,7 @@ impl Engine {
     /// - 断る: Leaf の列・語を回収する DB の Tag の列・表に属さない紐 / 予約の表の紐・packed / memory の DB・readonly・replica
     /// - sync する DB (`enable_sync_tables` を宣言より先に呼ぶ) は、 受けた書き込みを書き手の HLC で刻み、 LWW で負けた書き込みも
     ///   入れる (届いた順によらない答え)。 確定の線は全 peer が受け取り済みの線まで (module doc の 「sync する DB」)
-    /// - 宣言のある DB は format v16 (sync する DB は v17、 0.39 以前の binary は v16 を、 0.40 以前は v17 を開かない)。 宣言を全部外すと
+    /// - 宣言のある DB は format v16 (sync する DB は v18、 0.39 以前の binary は v16 を、 0.41 以前は v18 を開かない)。 宣言を全部外すと
     ///   ([`Self::drop_history`]) 元の format に戻る
     /// - 宣言は `{db}/tables` (`HIS1`、 ANS1 の後ろ) に保存する。 置き場は `{db}/hist/NNNN.seg` と `NNNN.head.seg`
     pub fn declare_history(&self, himo: &str) -> Result<bool, String> {
@@ -563,6 +574,11 @@ impl Engine {
         let horizon = history::pack(next) - 1;
         let col = HistCol::create_with(dir, id as u16, horizon, self.max_entities(), shift).map_err(|e| format!("declare_history: {e}"))?;
         col.set_sync(self.hist_sync());
+        // 写像の配列の鏡 (履歴の読みが行ごとに写像を引く所を hash なしに)。 新しい列は他の peer の行を初めから棚に置く
+        if self.hist_sync() {
+            self.eid_translator.enable_mirror();
+            col.set_lanes_form().map_err(|e| format!("declare_history: {e}"))?;
+        }
         let g;
         {
             // 列の書き手を止める (レビュー 1 回目の 5: 前は書き手と並んで走り、 走査の後・登録の前の書き込みを落とした)。 止めている間に
@@ -659,7 +675,7 @@ impl Engine {
         Ok(true)
     }
 
-    /// header の version を履歴の宣言に合わせる: `on` なら v16 (sync する DB は v17、 上げる前の version を控える)、 でなければ控えた
+    /// header の version を履歴の宣言に合わせる: `on` なら v16 (sync する DB は v18、 上げる前の version を控える)、 でなければ控えた
     /// version に戻す。 既に合っていれば何もしない。 header の他の書き手 (紐の定義・枠の伸ばし・世代への移り) と並べる。
     pub(super) fn stamp_history_version(&self, on: bool) -> io::Result<()> {
         #[cfg(not(target_arch = "wasm32"))]
@@ -670,7 +686,7 @@ impl Engine {
             let layout = self.layout.write().unwrap();
             let buf = self.backing.header_mut(layout.header_size);
             let cur = u32::from_le_bytes(buf[H_VERSION..H_VERSION + 4].try_into().unwrap());
-            let target = if self.hist_sync() { FILE_VERSION_HISTORY_SYNC } else { FILE_VERSION_HISTORY };
+            let target = if self.hist_sync() { FILE_VERSION_HISTORY_LANES } else { FILE_VERSION_HISTORY };
             if (on && cur == target) || (!on && !is_history_version(cur)) {
                 return Ok(());
             }
@@ -679,7 +695,7 @@ impl Engine {
                 return Err(io::Error::other("test: version not set back"));
             }
             if on {
-                // もう履歴の version (v16 ↔ v17 の付け替え) なら控えはそのまま
+                // もう履歴の version (v16 ↔ v18 の付け替え、 v17 → v18) なら控えはそのまま
                 if !is_history_version(cur) {
                     buf[H_HISTORY_BELOW..H_HISTORY_BELOW + 4].copy_from_slice(&cur.to_le_bytes());
                 }
@@ -781,6 +797,9 @@ impl Engine {
                 Ok(c) => {
                     // sync する DB の列 (順は (時刻, peer)): 繋ぎ直しより前に決める
                     c.set_sync(self.hist_sync());
+                    if self.hist_sync() {
+                        self.eid_translator.enable_mirror();
+                    }
                     if c.declared_horizon() != horizon {
                         eprintln!("warning: history of himo {h}: the start in the file differs from the declaration");
                     }
@@ -844,6 +863,42 @@ impl Engine {
         }
         let repair = self.hist.repair.swap(false, std::sync::atomic::Ordering::AcqRel);
         let timing = std::env::var_os("ENCHU_HIST_TIMING").is_some();
+        // 0.41 の sync する DB: 他の peer の行の entry を場所の配列から書き手の棚へ移す (列ごと。 移し終えたら `gone.log` / `dels.log` を消す)
+        let mut moved_all = true;
+        let mut moved_any = false;
+        for h in self.hist.cols() {
+            if !h.is_sync() || h.lanes_form() {
+                continue;
+            }
+            h.catch_up_all();
+            let a = std::time::Instant::now();
+            match self.hist_move_to_lanes(&h) {
+                Ok(r) => {
+                    moved_any = true;
+                    if timing || r.kept_unknown > 0 {
+                        eprintln!(
+                            "[hist] himo {}: moved {} rows of other peers ({} entries) to the per-peer shelves in {:.0} ms; {} former residents of reused slots were not found (their history stays under their local number)",
+                            h.hid,
+                            r.rows,
+                            r.entries,
+                            a.elapsed().as_secs_f64() * 1e3,
+                            r.kept_unknown
+                        );
+                    }
+                }
+                Err(e) => {
+                    moved_all = false;
+                    eprintln!("warning: history of himo {}: cannot move the rows of other peers to the per-peer shelves ({e}); history reads are unavailable until the next open", h.hid);
+                }
+            }
+        }
+        if moved_any && moved_all {
+            if let Backing::Segments(set) = &self.backing {
+                for f in ["gone.log", "dels.log"] {
+                    let _ = std::fs::remove_file(set.dir().join("hist").join(f));
+                }
+            }
+        }
         for h in self.hist.cols() {
             // 再生で足した entry を繋ぐ
             let a = std::time::Instant::now();
@@ -867,6 +922,106 @@ impl Engine {
                 eprintln!("[hist timing] settle: catch_up {:.0} ms, reconcile {:.0} ms, relink again ({relink}) {:.0} ms", ms(a, b), ms(b, c), ms(c, d));
             }
         }
+    }
+
+    /// 0.41 の sync する DB の列 `h` (開く道、 書き手、 WAL の再生の後): 他の peer の行の entry を、 場所の配列から書き手の棚へ移す。
+    ///
+    /// - identity (この DB の行の番号 = 世代 | 場所) ごとに世界番号を引く: 場所の今の行 / 最後の行は写像 (逆写像)、 場所の前の住人は
+    ///   0.41 の `hist/gone.log` (世界番号 → 行の番号) と `prev.seg` の記録 (場所ごとに最後の使い回し 1 件)。 写像の無い今の行は自分の行
+    ///   (場所の配列に残す)
+    /// - 世界番号の引けた他の peer の行は、 土台 (古い区間を捨てた列) を棚の土台に置き、 entry を古い順に棚へ写して (時刻・peer・値・
+    ///   削除 / 「遅くとも」 / 宣言の時の値の印をそのまま)、 場所の配列の entry を外す (`VOID`)
+    /// - 場所の前の住人で、 `gone.log` にも `prev.seg` にも無い行 (2 回以上使い回した場所の前の前の住人 / 0.41.0 で `gone.log` の無い
+    ///   使い回し) は自分の行か他の peer の行か分からない: 場所の配列に残す (この DB の行の番号では今までどおり読める。 世界番号では
+    ///   引けない)
+    /// - `hist/dels.log` (2 人以上が別々に消した行の削除の時刻) は、 宣言した sync の列の棚に削除の entry として足す
+    ///
+    /// 落ちた時: 移した印 (header の `H_LANES`) は書き出してから置くので、 次に開く時に残りを移し直す (写した entry の重複は同じ
+    /// (時刻, peer, 値) の entry を落とす所で落ちる)。
+    pub(super) fn hist_move_to_lanes(&self, h: &HistCol) -> io::Result<MoveReport> {
+        let Backing::Segments(set) = &self.backing else { return Ok(MoveReport::default()) };
+        let dir = set.dir().join("hist");
+        let self_peer = self.peer_id();
+        // 0.41 の消えた行の表: 行の番号 → 世界番号 (行の番号の順の並び、 二分探索)
+        let mut gone: Vec<(u32, u32, u32)> = Vec::new();
+        if let Ok(b) = std::fs::read(dir.join("gone.log")) {
+            for r in b.chunks_exact(32) {
+                if !history::legacy_record_ok(r) {
+                    continue;
+                }
+                let u = |o: usize| u32::from_le_bytes(r[o..o + 4].try_into().unwrap());
+                gone.push((u(8), u(0), u(4)));
+            }
+        }
+        gone.sort_unstable();
+        let mut rep = MoveReport::default();
+        // (peer, 書き手の番号, 場所, 行の番号)
+        let mut moves: Vec<(u32, u32, u32, u32)> = Vec::new();
+        for eid in h.identities() {
+            let slot = self.generations().split(eid).0;
+            let world = if eid == self.generations().local(slot) || eid == self.last_local_of_slot(slot) {
+                self.eid_translator.reverse_fast(slot)
+            } else {
+                let g = gone.binary_search_by_key(&eid, |x| x.0).ok().map(|i| (gone[i].1, gone[i].2));
+                match g {
+                    Some(w) => Some(w),
+                    None => match self.generations().prev.record_of(slot, eid) {
+                        Some(r) if r.kind == crate::prev_slots::PrevKind::Translated => Some((r.peer, r.number)),
+                        Some(_) => None,
+                        None => {
+                            rep.kept_unknown += 1;
+                            None
+                        }
+                    },
+                }
+            };
+            if let Some((p, w)) = world
+                && p != self_peer
+            {
+                moves.push((p, w, slot, eid));
+            }
+        }
+        moves.sort_unstable();
+        // 土台を先に (棚の鎖の回の数は土台の深さから続く)
+        for group in moves.chunk_by(|a, b| a.0 == b.0) {
+            let lane = h.lane_or_make(group[0].0)?;
+            let bases: Vec<(u32, u64, u64, u64)> = group.iter().filter_map(|&(_, w, _, eid)| h.base_raw(eid).map(|(fd, t, v)| (w, fd, t, v))).collect();
+            lane.adopt_bases(bases)?;
+        }
+        for &(p, w, slot, eid) in &moves {
+            let lane = h.lane_or_make(p)?;
+            let entries = h.identity_entries(slot, eid);
+            for &(time, peer, value, flags) in entries.iter().rev() {
+                if lane.note_moved(HistCol::lane_slot(w), w, value, time, flags, peer)? {
+                    rep.entries += 1;
+                }
+            }
+            h.void_identity(slot, eid)?;
+            rep.rows += 1;
+        }
+        // 0.41 の削除の時刻の表: 削除の entry として棚 (自分の行は場所の配列) に足す
+        if let Ok(b) = std::fs::read(dir.join("dels.log")) {
+            for r in b.chunks_exact(32) {
+                if !history::legacy_record_ok(r) {
+                    continue;
+                }
+                let u = |o: usize| u32::from_le_bytes(r[o..o + 4].try_into().unwrap());
+                let hlc = Hlc { peer: u(8), logical: u(12), wall: u64::from_le_bytes(r[16..24].try_into().unwrap()) };
+                let world = enchudb_oplog::make_eid(u(0), u(4));
+                let t = history::pack(hlc);
+                if t <= h.fixed() {
+                    continue;
+                }
+                if let Some((c, s, e, pend)) = self.hist_world_shelf(h, world, true) {
+                    c.note_raw_by(s, e, None, t, flag::DELETE | pend, hlc.peer)?;
+                }
+            }
+        }
+        h.catch_up_all();
+        // 写した entry・外した印を書き出してから印を置く
+        h.write_out(true)?;
+        h.set_lanes_form()?;
+        Ok(rep)
     }
 
     /// cell (今の値) と集まりの最新を場所ごとに突き合わせる (電源断の後。 門に頼らず開く時に揃える)。 cell が正しい:
@@ -996,8 +1151,9 @@ impl Engine {
             // 持ち越した宣言 (開けなかった / 条件に合わない): 宣言はあるが答えない
             return Err(if self.hist.is_held(id) { HistError::Unavailable } else { HistError::NotDeclared });
         };
-        // heads が entry と合わない (readonly で戻せなかった / 書き手で繋げなかった): 答えない
-        if h.heads_stale() {
+        // heads が entry と合わない (readonly で戻せなかった / 書き手で繋げなかった): 答えない。 0.41 の sync する DB の列を readonly で
+        // 開いた (他の peer の行をまだ棚へ移していない: 移すのは書き手で開いた時) 時も答えない
+        if h.heads_stale() || (h.is_sync() && !h.lanes_form()) {
             return Err(HistError::Unavailable);
         }
         Ok(h)
@@ -1117,6 +1273,12 @@ impl Engine {
     #[doc(hidden)]
     pub fn history_heads_reserved(&self, himo: &str) -> Result<u64, HistError> {
         Ok(self.hist_col(himo)?.heads_reserved_slots())
+    }
+
+    /// 測り用: (列 `himo` の棚の heads の索引の memory, 写像の配列の鏡の memory) の byte 数。
+    #[doc(hidden)]
+    pub fn history_index_bytes(&self, himo: &str) -> Result<(u64, u64), HistError> {
+        Ok((self.hist_col(himo)?.lanes_index_bytes(), self.eid_translator.mirror_bytes()))
     }
 
     /// 試験用 (crashsim の build だけ): 列 `himo` の次の 1 回の cell の書き込みを書けなかった事にする (履歴は cell の値に戻す道を通る)。

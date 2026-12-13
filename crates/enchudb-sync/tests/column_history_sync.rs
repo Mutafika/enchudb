@@ -1149,7 +1149,7 @@ fn a_late_write_after_a_reuse_survives_power_loss() {
             std::thread::Builder::new().name("pl-sync".into()).spawn(move || e2.oplog_sync().unwrap()).unwrap().join().unwrap();
             write_out_hook::set(None);
         }
-        assert!(std::path::Path::new(&img).exists(), "{what}: 像を撮れなかった");
+        assert!(std::path::Path::new(&img).exists(), "{what}: 像を撮れなかった。 段 {:?}", trail.lock().unwrap());
         drop(b);
         crashsim::stop();
         let eng = Engine::open_concurrent_with_oplog(&img, CAP).unwrap();
@@ -1206,5 +1206,52 @@ fn a_late_write_to_a_writers_previous_generation_stays_in_its_row() {
         assert_same_everywhere(&b, &r, old, &times, &[1, 7], &format!("old {m:?}"));
         assert_same_everywhere(&b, &r, new, &times, &[2, 4], &format!("new {m:?}"));
         assert_eq!(b.versions(old).len(), 3, "old {m:?}: {:?}", b.versions(old));
+    }
+}
+
+/// 書き手の場所の bit が 24 を越える書き手 (書き手の `max_entities` > 2^24): 下の 24 bit が同じで上の bit だけ違う 2 つの生きている行
+/// (書き手の別の場所) と、 番号の 32 bit の端の行。 棚の場所は書き手の番号の 32 bit 全部なので、 互いの履歴・行集合に混ざらない。
+/// どの届く順でも、 時刻の順に受けた peer と同じ答え。
+#[test]
+fn rows_whose_writer_slots_exceed_24_bits_stay_apart() {
+    let lo = enchudb_oplog::make_eid(1, 5);
+    let hi = enchudb_oplog::make_eid(1, (1 << 24) | 5);
+    let top = enchudb_oplog::make_eid(1, u32::MAX);
+    let base = now_ms() + 60_000;
+    let mk = |eng: &Engine| {
+        let note = eng.himo_id(COL).unwrap() as u16;
+        vec![
+            vec![
+                vec![tie(h(base, 0, 1), 1, lo, note, 1)],
+                vec![tie(h(base + 10, 0, 1), 1, hi, note, 2)],
+                vec![tie(h(base + 20, 0, 1), 1, lo, note, 3), tie(h(base + 21, 0, 1), 1, top, note, 6)],
+                vec![delete(h(base + 30, 0, 1), 1, hi)],
+            ],
+            vec![vec![tie(h(base + 15, 0, 3), 3, hi, note, 4)], vec![tie(h(base + 25, 0, 3), 3, lo, note, 5)]],
+        ]
+    };
+    let r = small_peer("wide-ref", 9, 8, false);
+    let recs = mk(&r.eng);
+    let mut all: Vec<&Vec<WireRecord>> = recs.iter().flatten().collect();
+    all.sort_by_key(|c| c[0].hlc);
+    for c in all {
+        r.receive(c[0].author_peer, c);
+    }
+    assert_eq!(r.at(lo, pack(h(base + 22, 0, 0))).value, Some(3));
+    assert_eq!(r.at(hi, pack(h(base + 22, 0, 0))).value, Some(4));
+    assert_eq!(r.at(top, pack(h(base + 22, 0, 0))).value, Some(6));
+    let times: Vec<u64> = (0..=40).step_by(5).map(|d| pack(h(base + d, 0, 0))).collect();
+    for (n, m) in merges(&[4, 2]).into_iter().enumerate() {
+        let b = small_peer(&format!("wide-{n}"), 2, 8, false);
+        let recs = mk(&b.eng);
+        let mut next = [0usize; 2];
+        for &k in &m {
+            let c = &recs[k][next[k]];
+            next[k] += 1;
+            b.receive(c[0].author_peer, c);
+        }
+        assert_same_everywhere(&b, &r, lo, &times, &[1, 3, 5], &format!("lo {m:?}"));
+        assert_same_everywhere(&b, &r, hi, &times, &[2, 4], &format!("hi {m:?}"));
+        assert_same_everywhere(&b, &r, top, &times, &[6], &format!("top {m:?}"));
     }
 }

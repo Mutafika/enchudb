@@ -2,7 +2,8 @@
 //!
 //! `column_history_shelf_mem <dir> <rows> <layout>`: sync の表と WAL 付きの DB (peer 2)、 列 a に履歴を宣言し、 書き手 1 の行を
 //! `rows` 行受ける (1 行 1 件)。 layout: `dense` (書き手の番号 0..rows)、 `stride16` (番号 = i * 16: 書き手の場所 16M に散る)、
-//! `gens` (番号 = (i % 8) << 24 | i / 8: 書き手の世代 0..8 の行が同じ場所に住む)。 受けた後と、 きれいに閉じて開き直した後の
+//! `gens` (番号 = (i % 8) << 24 | i / 8: 書き手の世代 0..8 の行)、 `wide` (番号 = i * 4099: 書き手の場所の bit が 24 を越え、
+//! 番号が 32 bit 全部に散る)。 受けた後と、 きれいに閉じて開き直した後の
 //! RSS (VmRSS)、 履歴の置き場の file の大きさ (見かけ / 割り当て) を出す。
 use std::sync::Arc;
 
@@ -66,6 +67,8 @@ fn main() {
         let num = |i: u32| match layout.as_str() {
             "stride16" => i * 16,
             "gens" => ((i % 8) << 24) | (i / 8),
+            // 書き手の場所の bit が 24 を越える (番号が 32 bit 全部に散る)
+            "wide" => i.wrapping_mul(4099),
             _ => i,
         };
         let mut recs = Vec::with_capacity(1000);
@@ -86,6 +89,9 @@ fn main() {
         let _ = eng.history_clock("t.a");
         let _ = eng.value_at(eng.resolve_remote_eid_existing(enchudb_oplog::make_eid(1, num(0))).unwrap(), "t.a", u64::MAX >> 1);
         println!("{layout} rows={rows}: RSS after receive +{} MB", (rss_kb() - rss0) / 1024);
+        if let Ok((ix, mirror)) = eng.history_index_bytes("t.a") {
+            println!("{layout} rows={rows}: shelf heads index {:.1} MB, mapping mirror {:.1} MB", ix as f64 / 1e6, mirror as f64 / 1e6);
+        }
         drop(syncer);
         eng.flush_clean().ok();
         drop(eng);
