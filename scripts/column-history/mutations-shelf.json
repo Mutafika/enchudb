@@ -2,7 +2,7 @@
  {
   "name": "棚 1: 他の peer の行を棚に置かない (場所の配列のまま)",
   "file": "crates/enchudb-engine/src/engine_history.rs",
-  "find": "        let w = self.eid_translator.reverse(slot);\n",
+  "find": "        let w = self.eid_translator.reverse_fast(slot);\n",
   "replace": "        let w: Option<(enchudb_oplog::PeerId, u32)> = None;\n"
  },
  {
@@ -18,10 +18,10 @@
   "replace": "        let r = self.generations().prev.record_of(slot, row).filter(|_| false)?;\n"
  },
  {
-  "name": "棚 4: 棚の前の世代の住人の最初の entry を頭にしない印を立てない",
+  "name": "棚 4: 棚の場所を書き手の番号の下 24 bit にする (1 周目の決め打ち)",
   "file": "crates/enchudb-engine/src/history.rs",
-  "find": "                    let older = self.lane_peer != 0 && hc.is_some_and(|(_, h)| h.eid > eid);\n",
-  "replace": "                    let older = false;\n"
+  "find": "    pub fn lane_slot(w: u32) -> u32 {\n        w\n    }",
+  "replace": "    pub fn lane_slot(w: u32) -> u32 {\n        w & ((1 << 24) - 1)\n    }"
  },
  {
   "name": "棚 5: 消す道で値の無い列の棚に削除を足さない",
@@ -82,5 +82,101 @@
   "file": "crates/enchudb-engine/src/history.rs",
   "find": "        for x in [d.join(\"hist\"), d.clone(), self.dir.join(\"hist\")] {\n",
   "replace": "        for x in Vec::<PathBuf>::new() {\n"
+ },
+ {
+  "name": "鏡 1: 場所を手放す時に鏡の写像を外さない",
+  "file": "crates/enchudb-engine/src/eid_translator.rs",
+  "find": "        if let Some(m) = self.mirror.get() {\n            m.put_local(local, None);\n            for &key in &out {\n                self.mirror_key(&fwd, key);\n            }\n        }\n        drop(fwd);",
+  "replace": "        drop(fwd);"
+ },
+ {
+  "name": "鏡 2: 写像を載せる時に鏡を書かない",
+  "file": "crates/enchudb-engine/src/eid_translator.rs",
+  "find": "        if self.mirror.get().is_some() {\n            self.mirror_key(&fwd, key);\n            self.mirror_local(&rev, local);",
+  "replace": "        if false {\n            self.mirror_key(&fwd, key);\n            self.mirror_local(&rev, local);"
+ },
+ {
+  "name": "鏡 3: 別名にした時に前の場所の逆写像を鏡から外さない",
+  "file": "crates/enchudb-engine/src/eid_translator.rs",
+  "find": "            if let Some(old) = prior {\n                self.mirror_local(&rev, old);\n            }",
+  "replace": ""
+ },
+ {
+  "name": "鏡 4: 鏡を作る時に今の前向きの写像を写さない",
+  "file": "crates/enchudb-engine/src/eid_translator.rs",
+  "find": "        for (&key, &local) in fwd.iter() {\n            m.put_key(key, Some(local));\n        }\n",
+  "replace": ""
+ },
+ {
+  "name": "鏡 5: 別名を外す時に鏡を書かない",
+  "file": "crates/enchudb-engine/src/eid_translator.rs",
+  "find": "        drop_alias(&mut al, old, key);\n        self.mirror_key(&fwd, key);",
+  "replace": "        drop_alias(&mut al, old, key);"
+ },
+ {
+  "name": "heads 1: 開く時に棚の heads の索引を作り直さない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "                if !ix.set(w, d + 1) {",
+  "replace": "                if false && !ix.set(w, d + 1) {"
+ },
+ {
+  "name": "heads 2: 繋ぎ直しの前に棚の heads の索引を空にしない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        if let Some(ix) = &self.index {\n            ix.clear();\n        }",
+  "replace": ""
+ },
+ {
+  "name": "移行 1: 0.41 の DB の他の peer の行を棚へ移さない",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "        for &(p, w, slot, eid) in &moves {",
+  "replace": "        for &(p, w, slot, eid) in moves.iter().take(0) {"
+ },
+ {
+  "name": "移行 2: 場所の前の住人の世界番号を gone.log から引かない",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "                let g = gone.binary_search_by_key(&eid, |x| x.0).ok().map(|i| (gone[i].1, gone[i].2));",
+  "replace": "                let g: Option<(u32, u32)> = None;"
+ },
+ {
+  "name": "移行 3: 古い区間を捨てた列の土台を棚に置かない",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "            lane.adopt_bases(bases)?;",
+  "replace": "            let _ = bases;"
+ },
+ {
+  "name": "移行 4: dels.log の削除を足さない",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "        if let Ok(b) = std::fs::read(dir.join(\"dels.log\")) {",
+  "replace": "        if let Ok(b) = std::fs::read(dir.join(\"dels.log.none\")) {"
+ },
+ {
+  "name": "移行 5: 削除の印を写さない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        let extra = flags & (flag::DELETE | flag::OBSERVED | flag::BASE);",
+  "replace": "        let extra = flags & (flag::OBSERVED | flag::BASE);"
+ },
+ {
+  "name": "移行 6: 始まりちょうどの entry (宣言の時の値) を写さない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        if !self.is_sync() || time < self.horizon() {\n            return Ok(false);\n        }\n        let idx = self.alloc()?;\n        let v = value.unwrap_or(ABSENT);\n        let extra",
+  "replace": "        if !self.is_sync() || time <= self.horizon() {\n            return Ok(false);\n        }\n        let idx = self.alloc()?;\n        let v = value.unwrap_or(ABSENT);\n        let extra"
+ },
+ {
+  "name": "移行 7: 移した後に 0.41 の表を消さない",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "                    let _ = std::fs::remove_file(set.dir().join(\"hist\").join(f));",
+  "replace": "                    let _ = f;"
+ },
+ {
+  "name": "manifest: UTF-8 でない manifest で開けない (前の形)",
+  "file": "crates/enchudb-engine/src/segments.rs",
+  "find": "    let Ok(text) = String::from_utf8(bytes) else { return Ok(None) };",
+  "replace": "    let text = String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;"
+ },
+ {
+  "name": "電源断の模擬: 控えの鍵に作った時刻を入れない (前の形)",
+  "file": "crates/enchudb-oplog/src/crashsim.rs",
+  "find": "    (md.dev(), md.ino(), born)",
+  "replace": "    let _ = born;\n    (md.dev(), md.ino(), 0)"
  }
 ]
