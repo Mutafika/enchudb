@@ -1195,6 +1195,8 @@ fn a_late_write_after_a_reuse_survives_power_loss() {
         let (a, _, _) = recs(b.hid());
         b.receive(1, &a);
         b.eng.oplog_sync().unwrap();
+        // consumer の周期の書き出しを止める (並んだ書き出しが段を先に通ると、 像を撮る書き出しが段を数え損ねた)
+        let hold = b.eng.hold_consumer();
         if !mid {
             fill(&b);
         }
@@ -1230,6 +1232,7 @@ fn a_late_write_after_a_reuse_survives_power_loss() {
             write_out_hook::set(None);
         }
         assert!(std::path::Path::new(&img).exists(), "{what}: 像を撮れなかった。 段 {:?}", trail.lock().unwrap());
+        drop(hold);
         drop(b);
         crashsim::stop();
         let eng = Engine::open_concurrent_with_oplog(&img, CAP).unwrap();
