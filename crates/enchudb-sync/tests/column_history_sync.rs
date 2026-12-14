@@ -1723,11 +1723,14 @@ fn a_shelf_being_made_survives_power_loss() {
     {
         let (on, k, path) = (on.clone(), k.clone(), path.clone());
         crashsim::set_after_copy_hook(Some(Arc::new(move |what| {
+            // hook は process に 1 つ (並んだ他の試験の書き出しでも呼ばれる)。 一時の dir の rename と重なって撮れなかった像は捨てる
             if what == Copied::Segment && on.load(Ordering::Acquire) {
                 let i = k.fetch_add(1, Ordering::AcqRel);
                 let img = format!("{path}-img{i}");
                 cleanup(&img);
-                crashsim::capture(std::path::Path::new(&path), std::path::Path::new(&img), Mode::Lost).unwrap();
+                if crashsim::capture(std::path::Path::new(&path), std::path::Path::new(&img), Mode::Lost).is_err() {
+                    cleanup(&img);
+                }
             }
         })));
     }
@@ -1744,6 +1747,9 @@ fn a_shelf_being_made_survives_power_loss() {
     crashsim::stop();
     for i in 0..n {
         let img = format!("{path}-img{i}");
+        if !std::path::Path::new(&img).exists() {
+            continue;
+        }
         let _d = Dir(img.clone());
         let b = Peer::open(img.clone(), 2);
         assert_eq!(b.eng.history(own, COL).map(|h| h.len()), Ok(1), "像 {i}: 自分の行の履歴");
