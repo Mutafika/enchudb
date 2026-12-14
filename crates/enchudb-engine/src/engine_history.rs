@@ -537,7 +537,10 @@ impl Engine {
         let col = HistCol::create_with(dir, id as u16, horizon, self.max_entities(), shift).map_err(|e| format!("declare_history: {e}"))?;
         col.set_sync(self.hist_sync());
         if self.hist_sync() {
-            self.hist.gone_attach(dir);
+            self.hist.try_gone_attach(dir).map_err(|e| {
+                HistCol::remove_files(dir, id as u16);
+                format!("declare_history: {e}")
+            })?;
         }
         let g;
         {
@@ -758,7 +761,7 @@ impl Engine {
                     // sync する DB の列 (順は (時刻, peer)): 繋ぎ直しより前に決める
                     c.set_sync(self.hist_sync());
                     if self.hist_sync() && !readonly {
-                        self.hist.gone_attach(set.dir());
+                        self.hist.try_gone_attach(set.dir())?;
                     }
                     if c.declared_horizon() != horizon {
                         eprintln!("warning: history of himo {h}: the start in the file differs from the declaration");

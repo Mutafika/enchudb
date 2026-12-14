@@ -1170,3 +1170,21 @@ fn a_late_write_after_a_reuse_survives_power_loss() {
         assert_same_everywhere(&b, &r, world, &times, &[1, 2, 3, 4], &what);
     }
 }
+
+/// 電源断で長さだけ届き、末尾の 2 件が 0 でも DB を開いて履歴を使い続けられる。
+#[test]
+fn open_with_two_unwritten_history_records() {
+    let Peer { eng, transport, syncer, _dir: dir } = Peer::new("torn-logs", 2);
+    eng.oplog_sync().unwrap();
+    drop((syncer, transport, eng));
+    for name in ["gone.log", "dels.log"] {
+        std::fs::write(format!("{}/hist/{name}", dir.0), [0u8; 64]).unwrap();
+    }
+    let eng = Engine::open_concurrent_with_oplog(&dir.0, CAP).unwrap();
+    assert!(eng.history_declarations().iter().any(|c| c == COL));
+    eng.oplog_sync().unwrap();
+    drop(eng);
+    for name in ["gone.log", "dels.log"] {
+        assert_eq!(std::fs::metadata(format!("{}/hist/{name}", dir.0)).unwrap().len(), 0);
+    }
+}
