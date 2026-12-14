@@ -91,6 +91,12 @@ fn main() {
     // 時刻は未来の ms から (宣言の始まりより後)。 書き手ごとに HLC の昇順。 書き手 1 の行を受ける (3 本の列): 時刻 t0 ..
     let t0 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64 + 60_000;
     let mut t1 = t0;
+    // RECV_PEERS=k (既定 1): 書き手 1 の行より先に、 書き手 10.. の k − 1 人の行を 1 行ずつ受けておく (宣言した列の棚が k 本、 測る書き手 1 の
+    // 棚は最後に足した棚 = 書き手の表を引く値段の大きい側)
+    let recv_peers: u32 = std::env::var("RECV_PEERS").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
+    for p in 1..recv_peers {
+        deliver(vec![tie(hlc(t0, 9 + p), enchudb_oplog::make_eid(9 + p, 0), hids[0], 1)]);
+    }
     let mut recs = Vec::new();
     for i in 0..u64::from(ROWS) {
         for &h in &hids {

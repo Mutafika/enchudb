@@ -208,5 +208,77 @@
   "file": "crates/enchudb-engine/src/history.rs",
   "find": "        let m = self.mark.load(Ordering::Acquire);\n        if self.linked_upto.load(Ordering::Acquire) != m || *self.deck_mark.lock().unwrap_or_else(|p| p.into_inner()) != Some(m) {\n            return false;\n        }\n        if !self.deck_pending.lock().unwrap_or_else(|p| p.into_inner()).is_empty() || self.head_dirty.lock().unwrap_or_else(|p| p.into_inner()).n != 0 {\n            return false;\n        }\n        if self.meta.flush_pending() || self.live_secs().any(|m| m.flush_pending()) {",
   "replace": "        if self.meta.flush_pending() {"
+ },
+ {
+  "name": "4周 1: 棚の数の上限 64 を戻す",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        let Ok(i) = u32::try_from(n) else {",
+  "replace": "        if n >= 64 {\n            return Err(io::Error::other(\"history: too many peers for the per-peer shelves\"));\n        }\n        let Ok(i) = u32::try_from(n) else {"
+ },
+ {
+  "name": "4周 2a: 開く時の繋ぎ直しで削除優先を当てない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "                if sync && e.flags & flag::DELETE == 0 && deleted_at.is_some_and(|d| (t, e.peer) > d) {",
+  "replace": "                if false && sync && e.flags & flag::DELETE == 0 && deleted_at.is_some_and(|d| (t, e.peer) > d) {"
+ },
+ {
+  "name": "4周 2b: 突き合わせの 「遅くとも」 の時刻に棚の時計を見ない",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "None => (if c.lane_peer() != 0 { h.tick().max(c.tick()) } else { h.tick() }.max(wall), flag::OBSERVED),",
+  "replace": "None => (h.tick().max(wall), flag::OBSERVED),"
+ },
+ {
+  "name": "4周 3a: header の届いていない棚を作り直さない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "if e.kind() == io::ErrorKind::InvalidData && !self.readonly && lane_header_unwritten(&d, self.hid) =>",
+  "replace": "if e.kind() == io::ErrorKind::InvalidData && !self.readonly && false && lane_header_unwritten(&d, self.hid) =>"
+ },
+ {
+  "name": "4周 3b: 0 でない壊れた header の棚も作り直す",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        Ok(b) => b.len() < HEADER || b[..HEADER].iter().all(|&x| x == 0),",
+  "replace": "        Ok(_) => true,"
+ },
+ {
+  "name": "4周 4a: 移行で棚を書き出してから本体を外す順にしない",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "        for group in moves.chunk_by(|a, b| a.0 == b.0) {\n            if let Some(lane) = h.lane(group[0].0) {\n                lane.write_out_now()?;\n            }\n        }\n",
+  "replace": ""
+ },
+ {
+  "name": "4周 4b: 移行で始まりより前の entry を土台に畳まない",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "                    if t >= start {\n                        return true;\n                    }",
+  "replace": "                    if t >= start || true {\n                        return true;\n                    }"
+ },
+ {
+  "name": "4周 4c: 移し直しで棚に在る entry も足す",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "                if have.iter().any(|x|",
+  "replace": "                if false && have.iter().any(|x|"
+ },
+ {
+  "name": "4周 4d: 土台を外す前に値の行集合を捨てた事を届けない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        self.forget_decks();\n        self.persist_deck_reset()?;\n",
+  "replace": "        self.forget_decks();\n"
+ },
+ {
+  "name": "4周 4e: 残った 0.41 の表を後の open で消さない",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "        let _ = (moved_any, moved_all);\n        self.remove_legacy_hist_tables();",
+  "replace": "        if moved_any && moved_all {\n            self.remove_legacy_hist_tables();\n        }"
+ },
+ {
+  "name": "4周 4f: version を刻めなくても移す",
+  "file": "crates/enchudb-engine/src/engine_history.rs",
+  "find": "            if !stamped {\n                moved_all = false;",
+  "replace": "            if false {\n                moved_all = false;"
+ },
+ {
+  "name": "4周 5: 再生の Delete の履歴を場所の最後の行に足す",
+  "file": "crates/enchudb-engine/src/engine.rs",
+  "find": "                let over = (self.hist.any() && self.last_local_of_slot(local) != rec_row",
+  "replace": "                let over = (false && self.last_local_of_slot(local) != rec_row"
  }
 ]

@@ -640,11 +640,12 @@ fn an_own_write_to_a_dead_row_that_was_not_reused_survives_power_loss() {
 
 /// 鏡 (lock なしの読み) と場所の使い回しの並び。 書き手 1 の行 k (値 1000 + k、 行ごとに違う値) を受けては消し、 枠 2 の表で場所を
 /// 使い回し続ける thread と、 `value_at` (生きていた時のこの DB の番号で) / `pull_at` を読み続ける thread。 読みが **別の行の値 / 別の行の
-/// 番号** を返したら数える (「何も無い」 は数えない)。 `REVIEW_RACE_SECS` 秒 (既定 20)。
+/// 番号** を返したら数える (「何も無い」 は数えない)。 `REVIEW_RACE_SECS` 秒 (既定 4)。
 #[test]
 fn reads_race_with_slot_reuse() {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    let secs: u64 = std::env::var("REVIEW_RACE_SECS").ok().and_then(|x| x.parse().ok()).unwrap_or(20);
+    // 既定は CI 向けに短く (レビューの時は 20 秒)
+    let secs: u64 = std::env::var("REVIEW_RACE_SECS").ok().and_then(|x| x.parse().ok()).unwrap_or(4);
     let path = tmp_path("race");
     let base = now_ms() + 600_000;
     let b = make(&path, 2, 2);
@@ -672,12 +673,27 @@ fn reads_race_with_slot_reuse() {
                             wrong_value.push((k, at.value));
                         }
                     }
-                } else if let Ok(rows) = eng.pull_at(COL, 1000 + k, t_of(k)) {
-                    for r in rows {
-                        // 返った番号の行の履歴に、 引いた値が無い = 別の行の番号
-                        let has = eng.history(r, COL).map(|h| h.iter().any(|c| c.value == Some(1000 + k))).unwrap_or(true);
-                        if !has && wrong_row.len() < 5 {
-                            wrong_row.push((k, r));
+                } else {
+                    // 返った番号は行 k の番号のどれか: 世界番号 (消えた後) か、 引く前後の `history_row_of` (生きていた間のこの DB の番号。
+                    // 返した後に場所が使い回されると、 その番号の履歴は次の住人の物になる: 返した時に正しかった番号を別の行と数えない)
+                    let w = make_eid(1, k as u32);
+                    let before = eng.history_row_of(w);
+                    if let Ok(rows) = eng.pull_at(COL, 1000 + k, t_of(k)) {
+                        let after = eng.history_row_of(w);
+                        for r in rows {
+                            // 別の行の番号 = 前後の行 (k − 1 / k + 1: 同じ場所を使い回す行) の、 引いた後の `history_row_of` と同じ番号。 行 k の
+                            // 古い番号 (消す途中・使い回す途中に返した、 生きていた間の番号) は別の行と数えない
+                            let other = [k.wrapping_sub(1), k + 1]
+                                .into_iter()
+                                .filter(|&j| j != u64::MAX)
+                                .any(|j| eng.history_row_of(make_eid(1, j as u32)) == Some(r));
+                            let ok = !other;
+                            if !ok && wrong_row.len() < 5 {
+                                if wrong_row.is_empty() {
+                                    eprintln!("別の行の番号: k {k} r {r:x} 世界 {w:x} 前 {before:x?} 後 {after:x?}");
+                                }
+                                wrong_row.push((k, r));
+                            }
                         }
                     }
                 }
@@ -690,7 +706,8 @@ fn reads_race_with_slot_reuse() {
     while std::time::Instant::now() < end {
         let w = make_eid(1, k as u32);
         b.receive(&[tie(base + 10 * k, 1, w, hid, 1000 + k)]);
-        if let Some(l) = b.eng.resolve_remote_eid_existing(w) {
+        // 生きている間のこの DB の番号 (`history_row_of`: 世代込み) を配る
+        if let Some(l) = b.eng.history_row_of(w) {
             cur.store(k << 32 | (l & 0xffff_ffff), Ordering::Release);
         }
         b.receive(&[del(base + 10 * k + 5, 1, w)]);

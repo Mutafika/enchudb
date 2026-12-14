@@ -1481,9 +1481,11 @@ impl Engine {
             l.drain();
             let lp = l.lane_peer();
             let ws = l.pull_at_e(value, t)?;
-            // 生きている場所の今の行はその世代 (写像の先は場所)。 消えていれば世界番号
+            // 生きている場所の行はこの DB の番号 (`history_row_of` と同じ: 場所の最後の行)。 消えていれば世界番号。 写像は消えた後も場所を
+            // 指したままなので、 場所の今の住人がこの行か (逆向き) を確かめる。 番号は場所の今の世代でなく最後の行の世代 (消す道は世代を
+            // 上げてから生きている印を下ろす: その間に今の世代を読むと、 次の住人が使う番号を返した。 並んだ読みの試験で見つけた)
             let row_of = |w: u32, m: Option<u32>| match m {
-                Some(slot) if self.entities.is_live(slot) => enchudb_oplog::make_eid(peer, self.generations().local(slot)),
+                Some(slot) if self.eid_translator.reverse_fast(slot) != Some((lp, w)) => enchudb_oplog::make_eid(lp, w),
                 Some(slot) if !self.slot_is_dead(slot) => enchudb_oplog::make_eid(peer, self.last_local_of_slot(slot)),
                 _ => enchudb_oplog::make_eid(lp, w),
             };
