@@ -104,7 +104,7 @@ fn a_write_between_two_deletes_after_the_move_stays_out() {
 
 /// 4 周目 (レビューの読み): 移す途中の電源断。 移す open の中の書き出し (segment の msync) ごとに電源断の像を撮り、 どの像も次に開くと
 /// 0.41.1 の答えと同じ (棚へ写した entry を書き出してから本体の entry を外す: 前は外した印の page が先に disk に届いた像で、 次の
-/// open が移し直さずに棚に無い entry を失いえた)。 `COLHIST_MIG_IMAGES` = 比べる像の数の上限 (既定 24、 均して選ぶ)。
+/// open が移し直さずに棚に無い entry を失いえた)。 `COLHIST_MIG_IMAGES` = 比べる像の数の上限 (既定は全部。 減らすと均して選ぶ)。
 #[cfg(all(feature = "crashsim", unix))]
 #[test]
 fn a_power_loss_while_moving_loses_nothing() {
@@ -119,7 +119,7 @@ fn a_power_loss_while_moving_loses_nothing() {
         }
     }
     let _one = ONE.lock().unwrap_or_else(|p| p.into_inner());
-    let limit: usize = std::env::var("COLHIST_MIG_IMAGES").ok().and_then(|x| x.parse().ok()).unwrap_or(24);
+    let limit: usize = std::env::var("COLHIST_MIG_IMAGES").ok().and_then(|x| x.parse().ok()).unwrap_or(10_000);
     let dir = unpack("power");
     for name in ["plain", "trim"] {
         let db = dir.join(name);
