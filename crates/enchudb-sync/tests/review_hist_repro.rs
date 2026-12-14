@@ -421,6 +421,22 @@ fn own_deletes_replayed_after_a_crash() {
                 fill(&mut own);
             }
         }
+        if has("mixed") {
+            // 自分の行 → 消す → 他の peer の行が同じ場所を使う → 消える → 自分の行 → 消す → 自分の行 …
+            for round in 0..4u64 {
+                let n0 = own.len();
+                fill(&mut own);
+                for &r in &own[n0..] {
+                    b.eng.delete(r);
+                    b.eng.oplog_commit();
+                }
+                let fs: Vec<EntityId> = (0..3).map(|k| make_eid(5, (round * 8 + k) as u32)).collect();
+                let t = base + 100 + round * 10;
+                b.receive(&fs.iter().map(|&f| tie(t, 5, f, hid, 7)).collect::<Vec<_>>());
+                b.receive(&fs.iter().map(|&f| del(t + 1, 5, f)).collect::<Vec<_>>());
+            }
+            fill(&mut own);
+        }
         let ids: Vec<String> = own.iter().map(|r| format!("{r:x}")).collect();
         std::fs::write(format!("{path}.before"), format!("{}\n{}", ids.join(","), dump(&b, base, &own))).unwrap();
         b.eng.oplog_commit();
@@ -428,7 +444,7 @@ fn own_deletes_replayed_after_a_crash() {
         std::process::abort();
     }
     let mut bad = Vec::new();
-    for variant in ["owndel", "owndel+latedel", "owndel+drain", "owndel+drain+drain2", "drain", "drain+drain2", "drain+drain2+fill3", "presync+drain+drain2+fill3", "presync+owndel+drain+drain2", "presync+owndel+latedel+drain+drain2"] {
+    for variant in ["owndel", "owndel+latedel", "owndel+drain", "owndel+drain+drain2", "mixed", "presync+mixed", "drain", "drain+drain2", "drain+drain2+fill3", "presync+drain+drain2+fill3", "presync+owndel+drain+drain2", "presync+owndel+latedel+drain+drain2"] {
         let base = now_ms() + 600_000;
         let path = tmp_path("own-del");
         let _ = std::process::Command::new(std::env::current_exe().unwrap())

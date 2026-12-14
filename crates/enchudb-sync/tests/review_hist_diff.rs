@@ -161,6 +161,7 @@ fn script(seed: u64, base: u64, ids: (u16, u16, u16, Option<u16>), rows_per_auth
     let mut deleted_by: BTreeMap<PeerId, BTreeSet<EntityId>> = BTreeMap::new();
     let mut created: BTreeMap<PeerId, u32> = BTreeMap::new();
     let mut last_wall: BTreeMap<PeerId, (u64, u32)> = BTreeMap::new();
+    let mut unnamed: Vec<(EntityId, PeerId)> = Vec::new();
     let mut wall = base;
     for _ in 0..steps {
         // 時刻: 進む (たまに同じ wall のまま = 別の書き手と同じ (wall, logical))
@@ -175,6 +176,15 @@ fn script(seed: u64, base: u64, ids: (u16, u16, u16, Option<u16>), rows_per_auth
         let n = created.entry(a).or_insert(0);
         let mine: Vec<EntityId> = rows.iter().filter(|r| r.1 == a).map(|r| r.0).collect();
         let dead = deleted_by.entry(a).or_default();
+        // 名前のまだ無い自分の行に名前を付ける
+        if let Some(k) = key
+            && let Some(i) = unnamed.iter().position(|u| u.1 == a)
+            && rng.chance(30)
+        {
+            let (w, _) = unnamed.remove(i);
+            by_author.get_mut(&a).unwrap().push(WireRecord::unsigned(at, a, DecodedOp::Tie { eid: w, himo_id: k, value: 1 + rng.below(3) }));
+            continue;
+        }
         let mut push = |op: DecodedOp| by_author.get_mut(&a).unwrap().push(WireRecord::unsigned(at, a, op));
         // 新しい行を作る (書き手の番号: 場所 k、 たまに世代の bit を立てる)
         if (mine.is_empty() || rng.chance(12)) && *n < rows_per_author {
@@ -195,7 +205,14 @@ fn script(seed: u64, base: u64, ids: (u16, u16, u16, Option<u16>), rows_per_auth
                 _ => push(DecodedOp::Tie { eid: w, himo_id: plain, value: v }),
             }
             if let Some(k) = key {
-                let _ = k;
+                // 名前: 半分は作った時に続けて付ける (同じ wall の次の logical)、 残りは後の手で付ける
+                if rng.chance(50) {
+                    let at2 = hlc(wall, logical + 1, a);
+                    last_wall.insert(a, (wall, logical + 1));
+                    by_author.get_mut(&a).unwrap().push(WireRecord::unsigned(at2, a, DecodedOp::Tie { eid: w, himo_id: k, value: 1 + rng.below(3) }));
+                } else {
+                    unnamed.push((w, a));
+                }
             }
             continue;
         }
@@ -216,6 +233,7 @@ fn script(seed: u64, base: u64, ids: (u16, u16, u16, Option<u16>), rows_per_auth
             50..=59 => push(DecodedOp::Tie { eid: w, himo_id: aux, value: v }),
             60..=66 => push(DecodedOp::Tie { eid: w, himo_id: plain, value: v }),
             67..=76 => push(DecodedOp::Untie { eid: w, himo_id: note }),
+            _ if key.is_some() => push(DecodedOp::Tie { eid: w, himo_id: aux, value: v }),
             _ => {
                 push(DecodedOp::Delete { eid: w });
                 dead.insert(w);
@@ -359,6 +377,10 @@ impl Subject {
                     self.fill_n += 1;
                     let v = 100 + self.fill_n % 5;
                     self.p().eng.tie_to(r, COL, v);
+                    if pk() {
+                        let name = 1000 + self.fill_n;
+                        self.p().eng.tie_to(r, "notes.key", name);
+                    }
                     self.p().eng.oplog_commit();
                     self.own_rows.push(r);
                 }
@@ -376,6 +398,7 @@ impl Subject {
                     self.p().eng.oplog_commit();
                 }
             }
+            Step::OwnDelete(_) if pk() => {}
             Step::OwnDelete(n) => {
                 if let Some(row) = self.live_foreign(sc, *n) {
                     self.p().eng.delete(row);
@@ -413,6 +436,19 @@ fn versions(p: &Peer, world: EntityId, col: &str) -> Option<Versions> {
 /// 2 つの peer を全部の行・全部の時点で比べ、 違いを文で返す。
 fn compare(b: &Peer, r: &Peer, worlds: &[EntityId], times: &[u64], values: &[u64]) -> Vec<String> {
     let mut bad = Vec::new();
+    // 今の値 (cell): 生きている行の値と、 生きているかどうか
+    for &w in worlds {
+        let cell = |p: &Peer| -> Option<(Option<u64>, Option<u64>)> {
+            let me = p.eng.peer_id();
+            // 生きている行はこの DB の番号 (世代 | 場所) が返る
+            let l = if enchudb_oplog::eid_peer(w) == me { w } else { p.eng.history_row_of(w)? };
+            (enchudb_oplog::eid_peer(l) == me && p.eng.is_live(l)).then(|| (p.eng.get(l, COL), p.eng.get(l, AUX)))
+        };
+        let (x, y) = (cell(b), cell(r));
+        if x != y {
+            bad.push(format!("cell({w:#x}) が割れた (生きていれば (note, aux)): 受け手 {x:?} 基準 {y:?}"));
+        }
+    }
     for col in [COL, AUX] {
         for &w in worlds {
             let (vb, vr) = (versions(b, w, col).unwrap_or_default(), versions(r, w, col).unwrap_or_default());
@@ -476,6 +512,12 @@ fn shape(seed: u64) -> (u32, u32, u32) {
     (rows * AUTHORS.len() as u32 + 2, rows, 40 + (seed % 5) as u32 * 10)
 }
 
+/// `REVIEW_PK=1`: 名前の列 (主キー) を持つ表で、 書き手が同じ名前の行を別々に作る (受け手は名前で束ねる)。 束ねを解く形
+/// (CHANGELOG の 「残り」) を避けるため、 この形では書き手は行を消さない (受け手の自分の行だけ消える)。
+fn pk() -> bool {
+    std::env::var("REVIEW_PK").is_ok()
+}
+
 fn seeds() -> std::ops::Range<u64> {
     let s = std::env::var("REVIEW_SEEDS").unwrap_or_else(|_| "0..8".into());
     let (a, b) = s.split_once("..").expect("REVIEW_SEEDS=a..b");
@@ -488,9 +530,9 @@ fn one(seed: u64, mode: &str, base: u64, verbose: bool) -> Vec<String> {
     let own = seed % 3 != 0;
     let path = tmp_path(&format!("s{seed}-{mode}"));
     let _d = Dir(path.clone());
-    let b = make(&path, ME, cap, false);
+    let b = make(&path, ME, cap, pk());
     let hid = |e: &Engine, n: &str| e.himo_id(n).unwrap() as u16;
-    let ids = (hid(&b.eng, COL), hid(&b.eng, AUX), hid(&b.eng, "notes.plain"), None);
+    let ids = (hid(&b.eng, COL), hid(&b.eng, AUX), hid(&b.eng, "notes.plain"), pk().then(|| hid(&b.eng, "notes.key")));
     let mut sc = script(seed, base, ids, rows_per_author, len);
     let plan = steps(seed, &sc, mode, own);
     drop_records(&mut sc);
@@ -514,7 +556,7 @@ fn one(seed: u64, mode: &str, base: u64, verbose: bool) -> Vec<String> {
                 .env("REVIEW_CHILD_SEED", seed.to_string())
                 .env("REVIEW_CHILD_BASE", base.to_string())
                 .env("REVIEW_CHILD_UPTO", i.to_string())
-                .env("REVIEW_CHILD_SYNC", if seed % 2 == 0 || mode == "crash" { "1" } else { "0" })
+                .env("REVIEW_CHILD_SYNC", if std::env::var("REVIEW_CHILD_NOSYNC").is_err() && (seed % 2 == 0 || mode == "crash") { "1" } else { "0" })
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status()
@@ -588,7 +630,7 @@ fn one(seed: u64, mode: &str, base: u64, verbose: bool) -> Vec<String> {
     let own_recs = b.own_records();
     let rpath = tmp_path(&format!("s{seed}-{mode}-ref"));
     let _rd = Dir(rpath.clone());
-    let mut r = make(&rpath, 9, 1024, false);
+    let mut r = make(&rpath, 9, 1024, pk());
     let mut all: Vec<WireRecord> = sc.by_author.values().flatten().cloned().collect();
     all.extend(own_recs.iter().cloned());
     all.sort_by_key(|x| x.hlc);
@@ -637,9 +679,9 @@ fn child() {
     let upto: usize = std::env::var("REVIEW_CHILD_UPTO").unwrap().parse().unwrap();
     let (cap, rows_per_author, len) = shape(seed);
     let own = seed % 3 != 0;
-    let b = make(&path, ME, cap, false);
+    let b = make(&path, ME, cap, pk());
     let hid = |e: &Engine, n: &str| e.himo_id(n).unwrap() as u16;
-    let ids = (hid(&b.eng, COL), hid(&b.eng, AUX), hid(&b.eng, "notes.plain"), None);
+    let ids = (hid(&b.eng, COL), hid(&b.eng, AUX), hid(&b.eng, "notes.plain"), pk().then(|| hid(&b.eng, "notes.key")));
     let mut sc = script(seed, base, ids, rows_per_author, len);
     let plan = steps(seed, &sc, "crash", own);
     drop_records(&mut sc);
