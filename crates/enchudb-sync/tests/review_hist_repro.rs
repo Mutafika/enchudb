@@ -501,3 +501,252 @@ fn more_than_64_writers() {
     assert!(missing.is_empty(), "受けた直後に履歴の読めない書き手: {missing:?}");
     assert!(after.as_ref().is_some_and(|m| m.is_empty()), "開き直した後: {msg} / 読めない書き手 {after:?}");
 }
+
+/// 3 周目の再生の直し (`hist_replayed_gone`) の隣: 他の peer の行 X に自分で書く → X が消える (書き手の削除を受ける) →
+/// **場所は使い回さない** → 本体の書き出しの途中 (場所の世代は届き、 履歴の置き場は届かない段) で電源が落ちた像を開く。
+/// 時刻の順に受けた peer は [X の書き込み, 自分の書き込み, 削除]。 `REVIEW_PL_REUSE=1` なら場所を使い回す (3 周目の試験の形)。
+#[cfg(all(feature = "crashsim", unix))]
+#[test]
+fn an_own_write_to_a_dead_row_that_was_not_reused_survives_power_loss() {
+    use enchudb_engine::engine::write_out_hook::{self, Phase};
+    use enchudb_oplog::crashsim::{self, Mode};
+    let world = make_eid(1, 0);
+    let mut bad = Vec::new();
+    for (own_delete, reuse, phase) in [
+        (false, false, Phase::BeforeHistory),
+        (false, false, Phase::DeletesClosed),
+        (true, false, Phase::BeforeHistory),
+        (true, false, Phase::DeletesClosed),
+        (false, true, Phase::BeforeHistory),
+        (true, true, Phase::BeforeHistory),
+    ] {
+        let what = format!("自分で消す={own_delete} 使い回す={reuse} 段={phase:?}");
+        let base = now_ms() + 600_000;
+        crashsim::start();
+        let path = tmp_path("pl");
+        let img = format!("{path}-img");
+        let b = make(&path, 2, 4);
+        let hid = b.eng.himo_id(COL).unwrap() as u16;
+        b.receive(&[tie(base, 1, world, hid, 1)]);
+        b.eng.oplog_sync().unwrap();
+        let hold = b.eng.hold_consumer();
+        let row = b.eng.resolve_remote_eid_existing(world).unwrap();
+        let mine = if own_delete {
+            b.eng.delete(row);
+            b.eng.oplog_commit();
+            let t = b.eng.history(b.eng.history_row_of(world).unwrap(), COL).unwrap().last().unwrap().time;
+            let mut r = del(0, 2, world);
+            r.hlc = Hlc { peer: 2, ..enchudb_engine::history::unpack(t) };
+            r
+        } else {
+            b.eng.tie_to(row, COL, 50u32);
+            b.eng.oplog_commit();
+            let mut r = tie(0, 2, world, hid, 50);
+            r.hlc = b.eng.cell_hlc(row, hid);
+            r
+        };
+        if !own_delete {
+            b.receive(&[del(base + 20, 1, world)]);
+        }
+        if reuse {
+            for i in 0..8u32 {
+                let Ok(r) = b.eng.entity_in("notes") else { break };
+                b.eng.tie_to(r, COL, 100 + i);
+                b.eng.oplog_commit();
+            }
+        }
+        let before = b.versions(world, base);
+        let captured = Arc::new(std::sync::Mutex::new(false));
+        {
+            let (live, img2, c2) = (path.clone(), img.clone(), captured.clone());
+            write_out_hook::set(Some(Arc::new(move |p: Phase| {
+                let name = std::thread::current().name().map(str::to_string).unwrap_or_default();
+                let mut c = c2.lock().unwrap();
+                if name == "rv-sync" && p == phase && !*c {
+                    crashsim::capture(std::path::Path::new(&live), std::path::Path::new(&img2), Mode::Lost).unwrap();
+                    *c = true;
+                }
+            })));
+            let e2 = b.eng.clone();
+            std::thread::Builder::new().name("rv-sync".into()).spawn(move || e2.oplog_sync().unwrap()).unwrap().join().unwrap();
+            write_out_hook::set(None);
+        }
+        let got_image = *captured.lock().unwrap();
+        drop(hold);
+        drop(b);
+        crashsim::stop();
+        if !got_image {
+            eprintln!("像を撮れなかった: {what}");
+            bad.push(format!("{what}: 像を撮れなかった"));
+            continue;
+        }
+        let eng = Engine::open_concurrent_with_oplog(&img, CAP).unwrap();
+        eng.set_peer_id(2);
+        let b = wrap(eng);
+        let after = b.versions(world, base);
+        // 時刻の順に受けた peer
+        let rpath = tmp_path("pl-ref");
+        let r = make(&rpath, 9, 64);
+        r.receive(&[tie(base, 1, world, hid, 1)]);
+        r.receive(std::slice::from_ref(&mine));
+        if !own_delete {
+            r.receive(&[del(base + 20, 1, world)]);
+        }
+        let want = r.versions(world, base);
+        let ok = after == want;
+        eprintln!("{} {what}\n     落ちる前 {before:?}\n     像を開く {after:?}\n     基準     {want:?}", if ok { "ok  " } else { "割れ" });
+        if !ok {
+            bad.push(what);
+        }
+        drop(b);
+        drop(r);
+        for p in [&path, &img, &rpath] {
+            let _ = std::fs::remove_dir_all(p);
+        }
+    }
+    assert!(bad.is_empty(), "電源断の像を開いた後の履歴が、 時刻の順に受けた peer と違う: {bad:?}");
+}
+
+/// 鏡 (lock なしの読み) と場所の使い回しの並び。 書き手 1 の行 k (値 1000 + k、 行ごとに違う値) を受けては消し、 枠 2 の表で場所を
+/// 使い回し続ける thread と、 `value_at` (生きていた時のこの DB の番号で) / `pull_at` を読み続ける thread。 読みが **別の行の値 / 別の行の
+/// 番号** を返したら数える (「何も無い」 は数えない)。 `REVIEW_RACE_SECS` 秒 (既定 20)。
+#[test]
+fn reads_race_with_slot_reuse() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    let secs: u64 = std::env::var("REVIEW_RACE_SECS").ok().and_then(|x| x.parse().ok()).unwrap_or(20);
+    let path = tmp_path("race");
+    let base = now_ms() + 600_000;
+    let b = make(&path, 2, 2);
+    let hid = b.eng.himo_id(COL).unwrap() as u16;
+    let stop = Arc::new(AtomicBool::new(false));
+    // (k << 32 | この DB の番号の下 32 bit) を配る
+    let cur = Arc::new(AtomicU64::new(u64::MAX));
+    let t_of = move |k: u64| pack(Hlc { wall: base + 10 * k + 1, logical: 0, peer: 0 });
+    let mut readers = Vec::new();
+    for which in 0..3 {
+        let (eng, stop, cur) = (b.eng.clone(), stop.clone(), cur.clone());
+        readers.push(std::thread::spawn(move || {
+            let (mut wrong_value, mut wrong_row, mut reads) = (Vec::new(), Vec::new(), 0u64);
+            while !stop.load(Ordering::Relaxed) {
+                let c = cur.load(Ordering::Acquire);
+                if c == u64::MAX {
+                    continue;
+                }
+                let (k, local) = (c >> 32, c & 0xffff_ffff);
+                let id = make_eid(2, local as u32);
+                reads += 1;
+                if which < 2 {
+                    if let Ok(at) = eng.value_at(id, COL, t_of(k)) {
+                        if at.value.is_some_and(|v| v != 1000 + k) && wrong_value.len() < 5 {
+                            wrong_value.push((k, at.value));
+                        }
+                    }
+                } else if let Ok(rows) = eng.pull_at(COL, 1000 + k, t_of(k)) {
+                    for r in rows {
+                        // 返った番号の行の履歴に、 引いた値が無い = 別の行の番号
+                        let has = eng.history(r, COL).map(|h| h.iter().any(|c| c.value == Some(1000 + k))).unwrap_or(true);
+                        if !has && wrong_row.len() < 5 {
+                            wrong_row.push((k, r));
+                        }
+                    }
+                }
+            }
+            (wrong_value, wrong_row, reads)
+        }));
+    }
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    let mut k = 0u64;
+    while std::time::Instant::now() < end {
+        let w = make_eid(1, k as u32);
+        b.receive(&[tie(base + 10 * k, 1, w, hid, 1000 + k)]);
+        if let Some(l) = b.eng.resolve_remote_eid_existing(w) {
+            cur.store(k << 32 | (l & 0xffff_ffff), Ordering::Release);
+        }
+        b.receive(&[del(base + 10 * k + 5, 1, w)]);
+        k += 1;
+    }
+    stop.store(true, Ordering::Relaxed);
+    let mut bad = Vec::new();
+    for r in readers {
+        let (wv, wr, reads) = r.join().unwrap();
+        eprintln!("読み {reads} 回 / 別の行の値 {wv:?} / 別の行の番号 {wr:x?}");
+        if !wv.is_empty() || !wr.is_empty() {
+            bad.push((wv, wr));
+        }
+    }
+    eprintln!("行 {k} 本を受けて消した");
+    drop(b);
+    let _ = std::fs::remove_dir_all(&path);
+    assert!(bad.is_empty(), "並んだ読みが別の行の答えを返した: {bad:x?}");
+}
+
+/// 棚を作る途中で電源が落ちた像の模擬: 棚の file の dir の項目と長さ (0 の page) は届き、 header は届いていない。 棚の file の
+/// 頭 4096 byte を 0 にして開く (`REVIEW_TORN` = 0 にする file の名前の末尾。 既定は全部の棚の file)。 開けるか・他の行 (自分の行) の
+/// 履歴が読めるか・その後の受信が履歴に入るかを見る。
+#[test]
+fn a_torn_shelf_file() {
+    let path = tmp_path("torn");
+    let base = now_ms() + 600_000;
+    let (w1, w3) = (make_eid(1, 0), make_eid(3, 0));
+    let own;
+    {
+        let b = make(&path, 2, 8);
+        let hid = b.eng.himo_id(COL).unwrap() as u16;
+        own = b.eng.entity_in("notes").unwrap();
+        b.eng.tie_to(own, COL, 100u32);
+        b.eng.oplog_commit();
+        b.receive(&[tie(base, 1, w1, hid, 1)]);
+        b.eng.oplog_sync().unwrap();
+    }
+    let suffix = std::env::var("REVIEW_TORN").unwrap_or_default();
+    let mut torn = Vec::new();
+    let mut all = Vec::new();
+    let lane = format!("{path}/hist/lane-00000001");
+    let mut stack = vec![std::path::PathBuf::from(&lane)];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap().filter_map(|e| e.ok()) {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            let name = p.strip_prefix(&lane).unwrap().to_string_lossy().to_string();
+            all.push(format!("{name} ({} B)", e.metadata().unwrap().len()));
+            if name.ends_with(&suffix) {
+                let mut bytes = std::fs::read(&p).unwrap();
+                let n = bytes.len().min(4096);
+                bytes[..n].fill(0);
+                std::fs::write(&p, bytes).unwrap();
+                torn.push(name);
+            }
+        }
+    }
+    eprintln!("棚の file: {all:?}\n0 にした: {torn:?}");
+    let opened = Engine::open_concurrent_with_oplog(&path, CAP);
+    let msg = match &opened {
+        Ok(_) => "開けた".to_string(),
+        Err(e) => format!("開けない: {e}"),
+    };
+    eprintln!("開き直し: {msg}");
+    let mut bad = Vec::new();
+    if let Ok(eng) = opened {
+        eng.set_peer_id(2);
+        let b = wrap(eng);
+        let hid = b.eng.himo_id(COL).unwrap() as u16;
+        let mine = b.eng.history(own, COL).map(|h| h.len()).map_err(|e| format!("{e:?}"));
+        b.receive(&[tie(base + 10, 3, w3, hid, 3), tie(base + 20, 1, w1, hid, 2)]);
+        let h3 = b.eng.history_row_of(w3).map(|r| b.eng.history(r, COL).map(|h| h.len()).map_err(|e| format!("{e:?}")));
+        let h1 = b.eng.history_row_of(w1).map(|r| b.eng.history(r, COL).map(|h| h.len()).map_err(|e| format!("{e:?}")));
+        eprintln!("自分の行の履歴 {mine:?} / 開いた後に受けた書き手 3 の行 {h3:?} / 書き手 1 の行 {h1:?} / 宣言 {:?} / fault {}", b.eng.history_declarations(), b.eng.fault_total());
+        if mine != Ok(1) {
+            bad.push(format!("自分の行の履歴 {mine:?}"));
+        }
+        if h3 != Some(Ok(1)) {
+            bad.push(format!("書き手 3 の行の履歴 {h3:?}"));
+        }
+    } else {
+        bad.push(msg);
+    }
+    let _ = std::fs::remove_dir_all(&path);
+    assert!(bad.is_empty(), "作りかけの棚の file で: {bad:?}");
+}
