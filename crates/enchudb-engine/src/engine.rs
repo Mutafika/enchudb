@@ -38839,7 +38839,12 @@ impl Engine {
                     }
                     return;
                 };
+                // 履歴の削除は record の行に足す (場所の最後の行が record の行より前の世代 = record の行が再生で生きないまま消える像)
+                let rec_row = enchudb_oplog::eid_local(*eid);
+                let over = (self.hist.any() && self.last_local_of_slot(local) != rec_row && self.generations().split(rec_row).0 == local).then_some((local, rec_row));
+                engine_history::REPLAY_DELETE_ROW.with(|c| c.set(over));
                 self.apply_delete_local(local, hlc);
+                engine_history::REPLAY_DELETE_ROW.with(|c| c.set(None));
                 // 履歴: 本体の cell が先に落ちていた像でも削除は在った (宣言した列ごとに、 値が残っていれば 「消えた」 を足す)
                 for h in self.hist.declared() {
                     self.hist_replayed(local, enchudb_oplog::eid_local(*eid), h as usize, None, hlc, true);

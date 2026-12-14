@@ -301,6 +301,10 @@ fn a_late_delete_after_pull_at_is_lost_by_a_crash() {
         if has("read") {
             let _ = b.versions(w, base);
         }
+        if std::env::var("REVIEW_RAW").is_ok() {
+            let raw: Vec<_> = b.eng.history_raw_shelf(w, COL).into_iter().map(|r| (r.0, r.1, r.2, r.3, (r.4 >> 20) as i64 - base as i64, r.5)).collect();
+            eprintln!("child shelf raw {raw:?}");
+        }
         if has("nosync") {
             b.eng.oplog_commit();
             std::thread::sleep(std::time::Duration::from_millis(50));
@@ -315,7 +319,13 @@ fn a_late_delete_after_pull_at_is_lost_by_a_crash() {
     }
     let want = vec![(78, Some(3), false), (82, None, true)];
     let mut bad = Vec::new();
+    let only = std::env::var("REVIEW_VARIANTS").ok();
     for variant in ["pull", "pull+fill", "pull+nosync", "pull+fill+nosync", "fill", "none", "pull+clean", "pull+fill+clean", "pull+read", "pull+fill+read", "pull+nodel", "nodel", "pull+nodel+nosync"] {
+        if only.as_deref().is_some_and(|o| !o.split(',').any(|x| x == variant)) {
+            continue;
+        }
+        // 削除を届けない形の答えは、 2 つの書き込み
+        let want = if variant.split('+').any(|x| x == "nodel") { vec![(78, Some(3), false), (123, Some(4), false)] } else { want.clone() };
         let base = now_ms() + 600_000;
         let path = tmp_path("late-del");
         let _ = std::process::Command::new(std::env::current_exe().unwrap())
@@ -324,7 +334,7 @@ fn a_late_delete_after_pull_at_is_lost_by_a_crash() {
             .env("REVIEW_REPRO_BASE", base.to_string())
             .env("REVIEW_REPRO_VARIANT", variant)
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stderr(if std::env::var("REVIEW_RAW").is_ok() { std::process::Stdio::inherit() } else { std::process::Stdio::null() })
             .status()
             .unwrap();
         let eng = Engine::open_concurrent_with_oplog(&path, CAP).unwrap();
@@ -334,6 +344,10 @@ fn a_late_delete_after_pull_at_is_lost_by_a_crash() {
         let row = b.eng.history_row_of(w);
         let at = |d: u64| row.map(|r| b.eng.value_at(r, COL, pack(Hlc { wall: base + d, logical: 0, peer: 0 })).unwrap().value);
         let ok = got == want;
+        if std::env::var("REVIEW_RAW").is_ok() {
+            let raw: Vec<_> = b.eng.history_raw_shelf(w, COL).into_iter().map(|r| (r.0, r.1, r.2, r.3, (r.4 >> 20) as i64 - base as i64, r.5)).collect();
+            eprintln!("parent shelf raw {raw:?}");
+        }
         if !ok {
             for id in [Some(w), b.eng.resolve_remote_eid_existing(w)].into_iter().flatten() {
                 let raw: Vec<_> = b.eng.history_raw(id, COL).into_iter().map(|r| ((r.0 >> 20) as i64 - base as i64, r.1, r.2, r.3, r.4, r.5)).collect();
@@ -483,7 +497,8 @@ fn more_than_64_writers() {
     let n: u32 = std::env::var("REVIEW_PEERS").ok().and_then(|x| x.parse().ok()).unwrap_or(70);
     let path = tmp_path("peers");
     let base = now_ms() + 600_000;
-    let b = make(&path, 2, 256);
+    // 表の枠は書き手の数より大きく (埋まった表に届いた作成は捨てる: 前からの決まり。 ここで見るのは棚の数)
+    let b = make(&path, 2, (n + 64).max(256));
     let hid = b.eng.himo_id(COL).unwrap() as u16;
     let authors: Vec<PeerId> = (0..n).map(|k| 10 + k as PeerId).collect();
     for &a in &authors {

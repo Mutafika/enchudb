@@ -1550,3 +1550,207 @@ fn a_declaration_after_rows_arrived_reads_them_by_the_local_number() {
     assert_eq!(b.eng.pull_at(COL, 3, t).unwrap(), vec![rx], "行集合はこの DB の番号");
     assert_eq!(b.eng.pull_at(COL, 5, pack(h(later + 1, 0, 0))).unwrap(), vec![ry]);
 }
+
+/// 4 周目 (レビュー 1): 書き手の peer が 64 を越える DB。 棚の数に上限は無い (前は 65 人目の棚を一覧に足せず、 その行の履歴が黙って
+/// 抜け、 次から書き手で開けなかった)。 `COLHIST_PEERS` 人 (既定 70) の書き手から 1 行ずつ受け、 きれいに閉じて開き直し、 全部の行の
+/// 履歴が読める。
+#[test]
+fn more_than_64_writers_stay_readable_after_reopen() {
+    let n: u32 = std::env::var("COLHIST_PEERS").ok().and_then(|x| x.parse().ok()).unwrap_or(70);
+    assert!(n <= 900, "表の枠 (1000) に収まる数");
+    let base = now_ms() + 60_000;
+    let authors: Vec<PeerId> = (0..n).map(|k| 10 + k).collect();
+    let b = Peer::new("many-writers", 2);
+    let hid = b.hid();
+    for &a in &authors {
+        b.receive(a, &[tie(h(base + u64::from(a), 0, a), a, enchudb_oplog::make_eid(a, 0), hid, u64::from(a))]);
+    }
+    let want = |a: PeerId| vec![(pack(h(base + u64::from(a), 0, a)), Some(u64::from(a)), false)];
+    let bad: Vec<PeerId> = authors.iter().copied().filter(|&a| b.versions(enchudb_oplog::make_eid(a, 0)) != want(a)).collect();
+    assert!(bad.is_empty(), "受けた直後に履歴の読めない書き手: {bad:?}");
+    b.eng.oplog_sync().unwrap();
+    let path = b._dir.0.clone();
+    std::mem::forget(b._dir);
+    drop(b.syncer);
+    drop(b.eng);
+    let b = Peer::open(path, 2);
+    let bad: Vec<PeerId> = authors.iter().copied().filter(|&a| b.versions(enchudb_oplog::make_eid(a, 0)) != want(a)).collect();
+    assert!(bad.is_empty(), "開き直した後に履歴の読めない書き手: {bad:?}");
+}
+
+/// 4 周目 (レビュー 2、 #1093): 削除 (t82) より後の時刻の書き込み (t123) が先に届き、 値の行集合を引いて (`pull_at`: 繋ぎを追いつかせる)
+/// から削除が届き、 削除の entry を繋ぐ前に process が落ちる。 開く時の繋ぎ直しも削除優先 (削除より後の書き込みを外す) で繋ぎ、 時刻の
+/// 順に受けた peer と同じ [t78 値 3, t82 削除]。 前は繋ぎ直しが t123 を鎖に残し、 突き合わせが 「遅くとも」 の削除を足した (棚の形では
+/// 本体の列の時計で足して、 未来の時刻の棚の entry の前に入り、 行の履歴が空になった)。
+#[test]
+fn a_late_delete_after_pull_at_survives_a_crash() {
+    let w = enchudb_oplog::make_eid(3, 0);
+    if let Ok(path) = std::env::var("COLHIST_LATE_DEL_CHILD") {
+        let base: u64 = std::env::var("COLHIST_LATE_DEL_BASE").unwrap().parse().unwrap();
+        let variant = std::env::var("COLHIST_LATE_DEL_VARIANT").unwrap();
+        let has = |k: &str| variant.split('+').any(|x| x == k);
+        let b = small_peer_at(path, 2, 8, false);
+        let hid = b.hid();
+        b.receive(3, &[tie(h(base + 78, 0, 3), 3, w, hid, 3), tie(h(base + 123, 0, 3), 3, w, hid, 4)]);
+        let _ = b.eng.pull_at(COL, 9, u64::MAX >> 1);
+        if has("fill") {
+            for i in 0..16u32 {
+                let Ok(r) = b.eng.entity_in("notes") else { break };
+                b.eng.tie_to(r, COL, 100 + i % 5);
+                b.eng.oplog_commit();
+            }
+        }
+        b.receive(5, &[delete(h(base + 82, 0, 5), 5, w)]);
+        if has("nosync") {
+            b.eng.oplog_commit();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        } else {
+            b.eng.oplog_sync().unwrap();
+        }
+        std::process::abort();
+    }
+    let p = |d: u64, base: u64| pack(h(base + d, 0, 0));
+    for variant in ["pull", "pull+fill", "pull+nosync", "pull+fill+nosync"] {
+        let base = now_ms() + 600_000;
+        let path = tmp_path("late-del-crash");
+        let st = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "a_late_delete_after_pull_at_survives_a_crash", "--nocapture", "--test-threads", "1"])
+            .env("COLHIST_LATE_DEL_CHILD", &path)
+            .env("COLHIST_LATE_DEL_BASE", base.to_string())
+            .env("COLHIST_LATE_DEL_VARIANT", variant)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(!st.success(), "前提: 子が落ちた ({variant})");
+        let b = Peer::open(path, 2);
+        let want = vec![(pack(h(base + 78, 0, 3)), Some(3), false), (pack(h(base + 82, 0, 5)), None, true)];
+        assert_eq!(b.versions(w), want, "{variant}: 落ちた後の版の並び");
+        assert_eq!(b.at(w, p(80, base)).value, Some(3), "{variant}: 削除より前の値");
+        assert_eq!(b.at(w, p(130, base)).value, None, "{variant}: 削除より後 (外した書き込みの後) の値");
+    }
+}
+
+/// 棚 (`hist/lane-00000001/`) の entry の file の header を 0 にする (`garbage` なら 0 でない壊れた中身)。
+fn tear_shelf_header(path: &str, garbage: bool) {
+    let dir = std::path::Path::new(path).join("hist").join("lane-00000001").join("hist");
+    for e in std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()) {
+        let name = e.file_name().to_string_lossy().to_string();
+        // entry の file (`NNNN.seg`)。 heads の file (`NNNN.head.seg`) は触らない
+        if name.ends_with(".seg") && !name.ends_with(".head.seg") {
+            let mut bytes = std::fs::read(e.path()).unwrap();
+            let n = bytes.len().min(4096);
+            bytes[..n].fill(if garbage { 0x5a } else { 0 });
+            std::fs::write(e.path(), bytes).unwrap();
+        }
+    }
+}
+
+/// 4 周目 (レビュー 3): 書き手の棚の entry の file の header が disk に届いていない (0 の) 像を開く。 その棚だけ header を本体の列から
+/// 作り直して entry から繋ぎ直し、 本体 (自分の行)・他の棚・その棚の行の履歴が読める。 前は列の履歴が全部 `Unavailable` になった。
+#[test]
+fn a_shelf_whose_header_never_reached_disk_is_rebuilt() {
+    let w1 = enchudb_oplog::make_eid(1, 0);
+    let w3 = enchudb_oplog::make_eid(3, 0);
+    let base = now_ms() + 60_000;
+    let b = Peer::new("torn-shelf", 2);
+    let hid = b.hid();
+    let own = b.eng.entity_in("notes").unwrap();
+    b.eng.tie_to(own, COL, 100u32);
+    b.eng.oplog_commit();
+    b.receive(1, &[tie(h(base, 0, 1), 1, w1, hid, 1)]);
+    b.receive(3, &[tie(h(base + 5, 0, 3), 3, w3, hid, 5)]);
+    b.eng.oplog_sync().unwrap();
+    let path = b._dir.0.clone();
+    std::mem::forget(b._dir);
+    drop(b.syncer);
+    drop(b.eng);
+    tear_shelf_header(&path, false);
+    let b = Peer::open(path, 2);
+    assert_eq!(b.eng.history(own, COL).map(|h| h.len()), Ok(1), "自分の行");
+    assert_eq!(b.versions(w3), vec![(pack(h(base + 5, 0, 3)), Some(5), false)], "他の棚の行");
+    assert_eq!(b.versions(w1), vec![(pack(h(base, 0, 1)), Some(1), false)], "header を作り直した棚の行");
+    b.receive(1, &[tie(h(base + 20, 0, 1), 1, w1, hid, 2)]);
+    assert_eq!(b.versions(w1).len(), 2, "作り直した棚に後の受信が入る");
+}
+
+/// header が 0 でなく壊れた棚 (自分の書いた順の電源断では作られない像 = disk の壊れ) は作り直さない: 列の履歴は `Unavailable` (前と
+/// 同じ。 戻し方は `drop_history` → 宣言し直し)。 作り直す (黙って entry を信じる) 形にすると落ちる。
+#[test]
+fn a_shelf_with_a_damaged_header_is_not_rebuilt() {
+    let w1 = enchudb_oplog::make_eid(1, 0);
+    let base = now_ms() + 60_000;
+    let b = Peer::new("damaged-shelf", 2);
+    let hid = b.hid();
+    b.receive(1, &[tie(h(base, 0, 1), 1, w1, hid, 1)]);
+    b.eng.oplog_sync().unwrap();
+    let path = b._dir.0.clone();
+    std::mem::forget(b._dir);
+    drop(b.syncer);
+    drop(b.eng);
+    tear_shelf_header(&path, true);
+    let b = Peer::open(path, 2);
+    assert!(b.eng.history(b.row(w1), COL).is_err(), "壊れた header の棚を作り直した");
+}
+
+/// 4 周目 (レビュー 3): 新しい書き手の棚を作る受信の途中の電源断の像 (棚の file の書き出しごとに撮る) を開く。 どの像でも列の履歴が
+/// 読め (自分の行・その後に届け直した書き手の行)、 書き手で開ける。 棚は一時の名前で作って header を届けてから棚の名前にする。
+#[cfg(all(feature = "crashsim", unix))]
+#[test]
+fn a_shelf_being_made_survives_power_loss() {
+    let _one = CRASHSIM.lock().unwrap_or_else(|p| p.into_inner());
+    use enchudb_oplog::crashsim::{self, Copied, Mode};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    struct Stop;
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            crashsim::set_after_copy_hook(None);
+            crashsim::stop();
+        }
+    }
+    let w1 = enchudb_oplog::make_eid(1, 0);
+    let base = now_ms() + 60_000;
+    crashsim::start();
+    let _stop = Stop;
+    let b = Peer::new("shelf-make-pl", 2);
+    let hid = b.hid();
+    let own = b.eng.entity_in("notes").unwrap();
+    b.eng.tie_to(own, COL, 100u32);
+    b.eng.oplog_sync().unwrap();
+    let path = b._dir.0.clone();
+    let on = Arc::new(AtomicBool::new(false));
+    let k = Arc::new(AtomicUsize::new(0));
+    {
+        let (on, k, path) = (on.clone(), k.clone(), path.clone());
+        crashsim::set_after_copy_hook(Some(Arc::new(move |what| {
+            if what == Copied::Segment && on.load(Ordering::Acquire) {
+                let i = k.fetch_add(1, Ordering::AcqRel);
+                let img = format!("{path}-img{i}");
+                cleanup(&img);
+                crashsim::capture(std::path::Path::new(&path), std::path::Path::new(&img), Mode::Lost).unwrap();
+            }
+        })));
+    }
+    {
+        let _hold = b.eng.hold_consumer();
+        on.store(true, Ordering::Release);
+        b.receive(1, &[tie(h(base, 0, 1), 1, w1, hid, 1)]);
+        on.store(false, Ordering::Release);
+    }
+    crashsim::set_after_copy_hook(None);
+    let n = k.load(Ordering::Acquire);
+    assert!(n > 0, "前提: 棚を作る間に書き出しがあった");
+    drop(b);
+    crashsim::stop();
+    for i in 0..n {
+        let img = format!("{path}-img{i}");
+        let _d = Dir(img.clone());
+        let b = Peer::open(img.clone(), 2);
+        assert_eq!(b.eng.history(own, COL).map(|h| h.len()), Ok(1), "像 {i}: 自分の行の履歴");
+        // 届いていなかった受信は届け直す (この peer の cursor は新しい)
+        b.receive(1, &[tie(h(base, 0, 1), 1, w1, hid, 1)]);
+        assert_eq!(b.versions(w1), vec![(pack(h(base, 0, 1)), Some(1), false)], "像 {i}: 書き手 1 の行");
+        let lanes: Vec<String> = std::fs::read_dir(std::path::Path::new(&img).join("hist")).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.ends_with(".new")).collect();
+        assert!(lanes.is_empty(), "像 {i}: 作る途中の一時の dir が残った: {lanes:?}");
+    }
+}

@@ -558,10 +558,13 @@ fn one(seed: u64, mode: &str, base: u64, verbose: bool) -> Vec<String> {
                 .env("REVIEW_CHILD_UPTO", i.to_string())
                 .env("REVIEW_CHILD_SYNC", if std::env::var("REVIEW_CHILD_NOSYNC").is_err() && (seed % 2 == 0 || mode == "crash") { "1" } else { "0" })
                 .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
+                .stderr(if std::env::var("REVIEW_CHILD_STDERR").is_ok() { std::process::Stdio::inherit() } else { std::process::Stdio::null() })
                 .status()
                 .unwrap();
             assert!(!st.success(), "前提: 子が落ちた");
+            if std::env::var("REVIEW_CHILD_STDERR").is_ok() {
+                eprintln!("---- 子が落ちた。 開き直す");
+            }
             s.p = Some(open(&path, ME));
             // 開き直した後の自分の行は追わない (子の物)
             s.own_rows.clear();
@@ -577,6 +580,10 @@ fn one(seed: u64, mode: &str, base: u64, verbose: bool) -> Vec<String> {
             }
             if let Some(w) = std::env::var("REVIEW_TRACE").ok().and_then(|w| u64::from_str_radix(&w, 16).ok()) {
                 let p = s.p();
+                if let Some(r) = p.eng.history_row_of(w) {
+                    let raw: Vec<_> = p.eng.history_raw(r, COL).into_iter().map(|x| (x.0, format!("{:x}", x.1), x.2, x.3, (x.4 >> 20) as i64 - base as i64, x.4 & 0xfffff, x.5)).collect();
+                    eprintln!("  raw({r:x}) {raw:?}");
+                }
                 eprintln!(
                     "  [{i}] 落ちて開き直した → row_of {:x?} 写像 {:x?} 版 {:?}",
                     p.eng.history_row_of(w),
