@@ -4632,7 +4632,11 @@ impl DeleteTimes {
     fn rewrite(&mut self) -> io::Result<()> {
         let Some(p) = self.path.clone() else { return Ok(()) };
         let mut b = Vec::new();
-        let mut keys: Vec<_> = self.map.iter().filter(|(_, v)| v.len() >= 2).collect();
+        // 2 件目が書きかけなら、ログから読めた 1 件目は最新の削除より古いことがある。
+        // 再起動後も最初の削除で線を引けるように、読み戻した 1 件も残す。
+        let mut keys: Vec<_> = self.map.iter()
+            .filter(|(_, v)| v.len() >= 2 || v.first().is_some_and(|x| x.1))
+            .collect();
         keys.sort_unstable_by_key(|x| *x.0);
         for (&k, v) in keys {
             for &(d, _) in v {

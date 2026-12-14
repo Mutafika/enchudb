@@ -1188,3 +1188,56 @@ fn open_with_two_unwritten_history_records() {
         assert_eq!(std::fs::metadata(format!("{}/hist/{name}", dir.0)).unwrap().len(), 0);
     }
 }
+
+/// 2 件目の削除が途中で切れた全パターン。最新の削除は本体にあるが、古い方はログにしかない。
+/// 復旧の同期と再起動を挟んでも、最初の削除の前の書き込みだけが履歴に入る。
+#[test]
+fn valid_first_delete_survives_repair_and_another_reopen() {
+    let base = now_ms() + 300_000;
+    let world = enchudb_oplog::make_eid(1, 0);
+    for len in (32..=64).rev() {
+        let b = small_peer("dt-prefix", 2, 4, false);
+        let note = b.hid();
+        let plain = b.eng.himo_id("notes.plain").unwrap() as u16;
+        b.receive(
+            1,
+            &[
+                tie(h(base, 0, 1), 1, world, plain, 9),
+                delete(h(base + 20, 0, 1), 1, world),
+            ],
+        );
+        b.receive(5, &[delete(h(base + 40, 0, 5), 5, world)]);
+        b.eng.oplog_sync().unwrap();
+        let Peer {
+            eng,
+            transport,
+            syncer,
+            _dir: dir,
+        } = b;
+        drop((syncer, transport, eng));
+        let log = format!("{}/hist/dels.log", dir.0);
+        let original = std::fs::read(&log).unwrap();
+        assert_eq!(original.len(), 64);
+        assert_eq!(
+            u64::from_le_bytes(original[16..24].try_into().unwrap()),
+            base + 20
+        );
+        std::fs::write(&log, &original[..len]).unwrap();
+        let eng = Engine::open_concurrent_with_oplog(&dir.0, CAP).unwrap();
+        eng.oplog_sync().unwrap();
+        drop(eng);
+        let restored = std::fs::metadata(&log).unwrap().len();
+        let b = Peer::open(dir.0.clone(), 2);
+        b.receive(
+            3,
+            &[
+                tie(h(base + 10, 0, 3), 3, world, note, 2),
+                tie(h(base + 30, 0, 3), 3, world, note, 4),
+            ],
+        );
+        assert_eq!(b.at(world, pack(h(base + 15, 0, 0))).value, Some(2));
+        let v = b.at(world, pack(h(base + 35, 0, 0))).value;
+        assert_eq!(restored, (len / 32 * 32) as u64, "復旧前の長さ {len}");
+        assert_eq!(v, None, "log {len} -> {restored}");
+    }
+}
