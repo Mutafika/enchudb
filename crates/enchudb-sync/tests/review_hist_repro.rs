@@ -766,3 +766,26 @@ fn a_torn_shelf_file() {
     let _ = std::fs::remove_dir_all(&path);
     assert!(bad.is_empty(), "作りかけの棚の file で: {bad:?}");
 }
+
+/// 約束 6 の確かめ用: `REVIEW_KEEP_DIR=<path>` に宣言した sync の DB (他の peer の行 1 つ) を作って残す / `REVIEW_OPEN_DIR=<path>` を
+/// 書き手で開いて結果を出す (別の版の binary で開く)。
+#[test]
+fn keep_or_open_a_db() {
+    if let Ok(path) = std::env::var("REVIEW_KEEP_DIR") {
+        let base = now_ms() + 600_000;
+        let b = make(&path, 2, 8);
+        let hid = b.eng.himo_id(COL).unwrap() as u16;
+        b.receive(&[tie(base, 1, make_eid(1, 0), hid, 1)]);
+        b.eng.oplog_sync().unwrap();
+    }
+    if let Ok(path) = std::env::var("REVIEW_OPEN_DIR") {
+        match Engine::open_concurrent_with_oplog(&path, CAP) {
+            Ok(eng) => {
+                let w = make_eid(1, 0);
+                let h = eng.history_row_of(w).map(|r| eng.history(r, COL).map(|h| h.len()).map_err(|e| format!("{e:?}")));
+                eprintln!("OPEN: 開けた。 宣言 {:?}、 書き手 1 の行の履歴 {h:?}", eng.history_declarations());
+            }
+            Err(e) => eprintln!("OPEN: 開けない: {e}"),
+        }
+    }
+}
