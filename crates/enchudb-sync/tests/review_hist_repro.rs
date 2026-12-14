@@ -295,7 +295,9 @@ fn a_late_delete_after_pull_at_is_lost_by_a_crash() {
                 b.eng.oplog_commit();
             }
         }
-        b.receive(&[del(base + 82, 5, w)]);
+        if !has("nodel") {
+            b.receive(&[del(base + 82, 5, w)]);
+        }
         if has("read") {
             let _ = b.versions(w, base);
         }
@@ -313,7 +315,7 @@ fn a_late_delete_after_pull_at_is_lost_by_a_crash() {
     }
     let want = vec![(78, Some(3), false), (82, None, true)];
     let mut bad = Vec::new();
-    for variant in ["pull", "pull+fill", "pull+nosync", "pull+fill+nosync", "fill", "none", "pull+clean", "pull+fill+clean", "pull+read", "pull+fill+read"] {
+    for variant in ["pull", "pull+fill", "pull+nosync", "pull+fill+nosync", "fill", "none", "pull+clean", "pull+fill+clean", "pull+read", "pull+fill+read", "pull+nodel", "nodel", "pull+nodel+nosync"] {
         let base = now_ms() + 600_000;
         let path = tmp_path("late-del");
         let _ = std::process::Command::new(std::env::current_exe().unwrap())
@@ -332,6 +334,18 @@ fn a_late_delete_after_pull_at_is_lost_by_a_crash() {
         let row = b.eng.history_row_of(w);
         let at = |d: u64| row.map(|r| b.eng.value_at(r, COL, pack(Hlc { wall: base + d, logical: 0, peer: 0 })).unwrap().value);
         let ok = got == want;
+        if !ok {
+            for id in [Some(w), b.eng.resolve_remote_eid_existing(w)].into_iter().flatten() {
+                let raw: Vec<_> = b.eng.history_raw(id, COL).into_iter().map(|r| ((r.0 >> 20) as i64 - base as i64, r.1, r.2, r.3, r.4, r.5)).collect();
+                eprintln!("     {variant}: raw({id:x}) {raw:?}");
+            }
+        }
+        if let Some(l) = b.eng.resolve_remote_eid_existing(w) {
+            let by_local: Vec<_> = b.eng.history(l, COL).unwrap().into_iter().map(|c| ((c.time >> 20) as i64 - base as i64, c.value, c.deleted)).collect();
+            if by_local != got {
+                eprintln!("     {variant}: この DB の番号 {l:x} で読んだ版 {by_local:?} / raw {:?}", b.eng.history_raw(l, COL).len());
+            }
+        }
         eprintln!(
             "{} {variant:18}: 版 {got:?} / row_of {row:x?} / 写像 {:x?} / +80 の値 {:?} / +130 の値 {:?}",
             if ok { "ok  " } else { "割れ" },
@@ -346,4 +360,144 @@ fn a_late_delete_after_pull_at_is_lost_by_a_crash() {
         let _ = std::fs::remove_dir_all(&path);
     }
     assert!(bad.is_empty(), "開き直した後の履歴が、 時刻の順に受けた peer の答え {want:?} と違う: {bad:?}");
+}
+
+/// 他の peer の行を自分で消す / 自分の行を消して場所を使い回す → **書き出さずに** process が落ちる (abort) → 開き直す (WAL の再生)。
+/// 落ちる前に読んだ版の並びと、 開き直した後の版の並びを比べる (同じ DB の中で、 落ちる前後で答えが変わらない事)。
+#[test]
+fn own_deletes_replayed_after_a_crash() {
+    let w = make_eid(3, 0);
+    let dump = |b: &Peer, base: u64, own: &[EntityId]| -> String {
+        let mut s = format!("w={:?}", b.versions(w, base));
+        for &r in own {
+            let v: Vec<_> = b.eng.history(r, COL).unwrap().into_iter().map(|c| ((c.time >> 20) as i64 - base as i64, c.value, c.deleted)).collect();
+            s += &format!(" {r:x}={v:?}");
+        }
+        s
+    };
+    if let Ok(path) = std::env::var("REVIEW_REPRO_CHILD") {
+        let base: u64 = std::env::var("REVIEW_REPRO_BASE").unwrap().parse().unwrap();
+        let variant = std::env::var("REVIEW_REPRO_VARIANT").unwrap();
+        let has = |k: &str| variant.split('+').any(|x| x == k);
+        let b = make(&path, 2, 4);
+        let hid = b.eng.himo_id(COL).unwrap() as u16;
+        b.receive(&[tie(base + 10, 3, w, hid, 3)]);
+        if has("presync") {
+            b.eng.oplog_sync().unwrap();
+        }
+        let mut own = Vec::new();
+        let fill = |own: &mut Vec<EntityId>| {
+            for i in 0..8u32 {
+                let Ok(r) = b.eng.entity_in("notes") else { break };
+                b.eng.tie_to(r, COL, 100 + i);
+                b.eng.oplog_commit();
+                own.push(r);
+            }
+        };
+        if has("owndel") {
+            let row = b.eng.resolve_remote_eid_existing(w).unwrap();
+            b.eng.delete(row);
+            b.eng.oplog_commit();
+        }
+        if has("latedel") {
+            // 自分の削除より前の時刻の、 他の peer の削除が後から届く
+            b.receive(&[del(base + 20, 5, w)]);
+        }
+        fill(&mut own);
+        if has("drain") {
+            for &r in &own {
+                b.eng.delete(r);
+                b.eng.oplog_commit();
+            }
+            fill(&mut own);
+            if has("drain2") {
+                let n = own.len();
+                for &r in &own[n.saturating_sub(4)..] {
+                    b.eng.delete(r);
+                    b.eng.oplog_commit();
+                }
+            }
+            if has("fill3") {
+                fill(&mut own);
+            }
+        }
+        let ids: Vec<String> = own.iter().map(|r| format!("{r:x}")).collect();
+        std::fs::write(format!("{path}.before"), format!("{}\n{}", ids.join(","), dump(&b, base, &own))).unwrap();
+        b.eng.oplog_commit();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::process::abort();
+    }
+    let mut bad = Vec::new();
+    for variant in ["owndel", "owndel+latedel", "owndel+drain", "owndel+drain+drain2", "drain", "drain+drain2", "drain+drain2+fill3", "presync+drain+drain2+fill3", "presync+owndel+drain+drain2", "presync+owndel+latedel+drain+drain2"] {
+        let base = now_ms() + 600_000;
+        let path = tmp_path("own-del");
+        let _ = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "own_deletes_replayed_after_a_crash", "--nocapture", "--test-threads", "1"])
+            .env("REVIEW_REPRO_CHILD", &path)
+            .env("REVIEW_REPRO_BASE", base.to_string())
+            .env("REVIEW_REPRO_VARIANT", variant)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        let before = std::fs::read_to_string(format!("{path}.before")).unwrap();
+        let (ids, before) = before.split_once('\n').unwrap();
+        let own: Vec<EntityId> = ids.split(',').filter(|x| !x.is_empty()).map(|x| u64::from_str_radix(x, 16).unwrap()).collect();
+        let eng = Engine::open_concurrent_with_oplog(&path, CAP).unwrap();
+        eng.set_peer_id(2);
+        let b = wrap(eng);
+        let after = dump(&b, base, &own);
+        let ok = before == after;
+        eprintln!("{} {variant}", if ok { "ok  " } else { "割れ" });
+        if !ok {
+            eprintln!("     落ちる前 {before}\n     開いた後 {after}");
+            bad.push(variant);
+        }
+        drop(b);
+        let _ = std::fs::remove_dir_all(&path);
+        let _ = std::fs::remove_file(format!("{path}.before"));
+    }
+    assert!(bad.is_empty(), "落ちる前と開き直した後で履歴が違う: {bad:?}");
+}
+
+/// 書き手の peer が 64 を越える DB (棚は書き手の peer ごとに 1 本、 上限 64)。 `REVIEW_PEERS` 人 (既定 70) の書き手から 1 行ずつ受け、
+/// きれいに閉じて開き直す。 全部の行の履歴が読める事・書き手で開ける事。
+#[test]
+fn more_than_64_writers() {
+    let n: u32 = std::env::var("REVIEW_PEERS").ok().and_then(|x| x.parse().ok()).unwrap_or(70);
+    let path = tmp_path("peers");
+    let base = now_ms() + 600_000;
+    let b = make(&path, 2, 256);
+    let hid = b.eng.himo_id(COL).unwrap() as u16;
+    let authors: Vec<PeerId> = (0..n).map(|k| 10 + k as PeerId).collect();
+    for &a in &authors {
+        b.receive(&[tie(base + a as u64, a, make_eid(a, 0), hid, a as u64)]);
+    }
+    let faults = b.eng.fault_total();
+    let read = |b: &Peer| -> Vec<PeerId> {
+        authors.iter().copied().filter(|&a| b.versions(make_eid(a, 0), base) != vec![(a as i64, Some(a as u64), false)]).collect()
+    };
+    let missing = read(&b);
+    eprintln!("受けた直後: 履歴の読めない書き手 {} 人 {:?} / fault {faults}", missing.len(), &missing[..missing.len().min(8)]);
+    b.eng.oplog_sync().unwrap();
+    drop(b);
+    let lanes = std::fs::read_dir(format!("{path}/hist")).map(|d| d.filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().starts_with("lane-")).count()).unwrap_or(0);
+    eprintln!("棚の dir: {lanes} 本");
+    let opened = Engine::open_concurrent_with_oplog(&path, CAP);
+    let msg = match &opened {
+        Ok(_) => "開けた".to_string(),
+        Err(e) => format!("開けない: {e}"),
+    };
+    eprintln!("開き直し: {msg}");
+    let after = opened.ok().map(|eng| {
+        eng.set_peer_id(2);
+        let b = wrap(eng);
+        let m = read(&b);
+        let declared = b.eng.history_declarations();
+        eprintln!("開き直した後: 履歴の読めない書き手 {} 人 / 宣言 {declared:?} / value_at {:?}", m.len(), b.eng.value_at(make_eid(10, 0), COL, u64::MAX >> 1).map(|a| a.value));
+        m
+    });
+    let _ = std::fs::remove_dir_all(&path);
+    assert!(missing.is_empty(), "受けた直後に履歴の読めない書き手: {missing:?}");
+    assert!(after.as_ref().is_some_and(|m| m.is_empty()), "開き直した後: {msg} / 読めない書き手 {after:?}");
 }

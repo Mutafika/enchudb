@@ -514,7 +514,7 @@ fn one(seed: u64, mode: &str, base: u64, verbose: bool) -> Vec<String> {
                 .env("REVIEW_CHILD_SEED", seed.to_string())
                 .env("REVIEW_CHILD_BASE", base.to_string())
                 .env("REVIEW_CHILD_UPTO", i.to_string())
-                .env("REVIEW_CHILD_SYNC", if seed % 2 == 0 { "1" } else { "0" })
+                .env("REVIEW_CHILD_SYNC", if seed % 2 == 0 || mode == "crash" { "1" } else { "0" })
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status()
@@ -646,6 +646,14 @@ fn child() {
     let mut s = Subject { p: Some(b), path, own_rows: Vec::new(), fill_n: 0 };
     for st in &plan[..upto] {
         s.run(&sc, st);
+    }
+    // 落ちる前に全部の行の履歴を 1 回読む (読むと繋ぎが追いつく: 「遅れた削除の後に落ちる」 の穴を避けて、 残りを見る)
+    if std::env::var("REVIEW_CHILD_READ").is_ok() {
+        for &w in &sc.worlds {
+            for col in [COL, AUX] {
+                let _ = versions(s.p(), w, col);
+            }
+        }
     }
     if std::env::var("REVIEW_CHILD_SYNC").as_deref() == Ok("1") {
         s.p().eng.oplog_sync().unwrap();
