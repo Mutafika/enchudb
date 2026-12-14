@@ -16,7 +16,8 @@
 //!   が消す: 宣言した列 a に値のある行)、 `mk_nv` / `del_nv` (同じく、 行は宣言しない列 b だけ = 削除が届いた時に宣言した列に値が
 //!   無い)、 `del2_nv` (`del_nv` の後に書き手 5 が別に消す = 2 人目の削除)、 `reuse` (`del` の後に自分の行を n 行作る = 消えた行の場所を
 //!   使い回す。 表の枠は 1 万 + n 行)。 1 回あたりは差し引きで出す (`del` − `mk` など、 `sync_ir.sh`)
-//! - `flush`: 自分の書き込み 1 件 + 本体の書き出し (`oplog_sync`) を n 回 (宣言した DB の書き出しは、 消えた行の表と削除の時刻の表を見る)
+//! - `flush`: 自分の書き込み 1 件 + 本体の書き出し (`oplog_sync`) を n 回 (宣言した DB の書き出しは、 消えた行の表と削除の時刻の表を見る)。
+//!   `FLUSH_PEERS=k` で書き手を k 人に (書き手 10.. の行を 1 行ずつ足す)、 `FLUSH_TOUCH=all` で書き出しごとに k 人の行に 1 件ずつ書く
 use std::sync::Arc;
 
 use enchudb_engine::transport::{InMemoryTransport, Transport, WireRecord};
@@ -90,6 +91,12 @@ fn main() {
     // 時刻は未来の ms から (宣言の始まりより後)。 書き手ごとに HLC の昇順。 書き手 1 の行を受ける (3 本の列): 時刻 t0 ..
     let t0 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64 + 60_000;
     let mut t1 = t0;
+    // RECV_PEERS=k (既定 1): 書き手 1 の行より先に、 書き手 10.. の k − 1 人の行を 1 行ずつ受けておく (宣言した列の棚が k 本、 測る書き手 1 の
+    // 棚は最後に足した棚 = 書き手の表を引く値段の大きい側)
+    let recv_peers: u32 = std::env::var("RECV_PEERS").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
+    for p in 1..recv_peers {
+        deliver(vec![tie(hlc(t0, 9 + p), enchudb_oplog::make_eid(9 + p, 0), hids[0], 1)]);
+    }
     let mut recs = Vec::new();
     for i in 0..u64::from(ROWS) {
         for &h in &hids {
@@ -224,10 +231,81 @@ fn main() {
             }
         }
         "flush" => {
+            // FLUSH_PEERS=k (既定 1): 書き手 1 の行に加えて、 書き手 10.. の k − 1 人の行を 1 行ずつ受けておく (宣言した列の棚が k 本)。
+            // FLUSH_TOUCH=all なら書き出しごとに k 人の行に 1 件ずつ書く (全部の棚を触る)、 でなければ書き手 1 の行に 1 件
+            let peers: u32 = std::env::var("FLUSH_PEERS").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
+            let all = std::env::var("FLUSH_TOUCH").is_ok_and(|v| v == "all");
+            let mut extra = Vec::new();
+            for p in 1..peers {
+                let w = enchudb_oplog::make_eid(9 + p, 0);
+                deliver(vec![tie(hlc(t1 + 1, 9 + p), w, hids[0], 1)]);
+                extra.push(eng.resolve_remote_eid_existing(w).unwrap());
+            }
             for i in 0..n {
                 eng.tie_to_by_id(rows[(rng.next() % u64::from(ROWS)) as usize], hids[0], (i % 1000) as u32);
+                if all {
+                    for &r in &extra {
+                        eng.tie_to_by_id(r, hids[0], (i % 1000) as u32);
+                    }
+                }
                 eng.oplog_commit();
                 eng.oplog_sync().unwrap();
+            }
+        }
+        "write_own" | "at_own" => {
+            // 自分の行 1 万 (自分で作って a を書く)。 write_own = 自分の行の a の書き換え、 at_own = 自分の行の時点 t の 1 行
+            let own: Vec<u64> = (0..ROWS)
+                .map(|i| {
+                    let r = eng.entity_in("t").unwrap();
+                    eng.tie_to_by_id(r, hids[0], i % 1000);
+                    r
+                })
+                .collect();
+            eng.oplog_commit();
+            let t = enchudb_engine::history::pack(hlc(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64 + 1, 0));
+            for _ in 0..n {
+                let r = rng.next();
+                let e = own[(r % u64::from(ROWS)) as usize];
+                if op == "write_own" {
+                    eng.tie_to_by_id(e, hids[0], (r >> 40) as u32 % 1000);
+                } else if hist {
+                    sum = sum.wrapping_add(eng.value_at(e, "t.a", t).unwrap().value.unwrap_or(0));
+                }
+            }
+        }
+        "at_gone" => {
+            // 書き手 1 が行を全部消した後の、 消えた行の削除より前の時点 t の 1 行 (行は `history_row_of` で引く)
+            let t = enchudb_engine::history::pack(hlc(t1, 0));
+            let dels: Vec<WireRecord> = (0..u64::from(ROWS))
+                .map(|i| {
+                    t1 += 1;
+                    WireRecord::unsigned(hlc(t1, 1), 1, DecodedOp::Delete { eid: world(i) })
+                })
+                .collect();
+            deliver(dels);
+            if hist {
+                let gone: Vec<u64> = (0..u64::from(ROWS)).map(|i| eng.history_row_of(world(i)).unwrap()).collect();
+                for _ in 0..n {
+                    let e = gone[(rng.next() % u64::from(ROWS)) as usize];
+                    sum = sum.wrapping_add(eng.value_at(e, "t.a", t).unwrap().value.unwrap_or(0));
+                }
+            }
+        }
+        "pull" => {
+            // 書き手 1 が 1000 行の a を 7777 にした後の、 時点 t に 7777 だった行 (束 1000) の 1 回
+            let ups: Vec<WireRecord> = (0..1000u64)
+                .map(|i| {
+                    t1 += 1;
+                    tie(hlc(t1, 1), world(i * 7), hids[0], 7777)
+                })
+                .collect();
+            deliver(ups);
+            let t = enchudb_engine::history::pack(hlc(t1, 0));
+            if hist {
+                for _ in 0..n {
+                    sum = sum.wrapping_add(eng.pull_at("t.a", 7777, t).unwrap().len() as u64);
+                }
+                assert_eq!(eng.pull_at("t.a", 7777, t).unwrap().len(), 1000);
             }
         }
         other => panic!("unknown op {other}"),

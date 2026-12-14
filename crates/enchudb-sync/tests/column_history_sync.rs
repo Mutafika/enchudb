@@ -763,7 +763,7 @@ fn the_delete_times_survive_reopen_and_crash() {
         b.receive(1, &a);
         b.receive(5, &e);
         let path = b._dir.0.clone();
-        assert!(std::fs::metadata(format!("{path}/hist/dels.log")).is_ok_and(|m| m.len() == 64), "前提: 2 つの削除を書いた");
+        // 試作 (世界番号の棚): 削除の時刻は棚の削除の entry (`hist/dels.log` は無い)
         std::mem::forget(std::mem::replace(&mut b._dir, Dir(String::new())));
         drop(b);
         let b = open_small(path);
@@ -793,22 +793,17 @@ fn the_delete_times_are_kept_until_the_line_passes_the_newest_delete() {
     let base = now_ms() + 5_000;
     let b = small_peer("dt-line", 2, 4, false);
     let (note, plain) = (b.hid(), b.eng.himo_id("notes.plain").unwrap() as u16);
-    let path = b._dir.0.clone();
-    let log = || std::fs::metadata(format!("{path}/hist/dels.log")).map(|m| m.len()).unwrap_or(0);
+    // 試作 (世界番号の棚): 削除の時刻は棚の削除の entry (`hist/dels.log` は無いので file の大きさは見ない)
     b.receive(1, &[tie(h(base, 0, 1), 1, world, plain, 9), delete(h(base + 20, 0, 1), 1, world)]);
     b.receive(5, &[delete(h(base + 40, 0, 5), 5, world)]);
-    assert_eq!(log(), 64);
     // 線が一番古い削除を越え、 一番新しい削除の前: 残る
     b.eng.set_history_received_line(h(base + 30, 0, 0));
-    assert_eq!(log(), 64, "一番新しい削除の前で忘れた");
     b.receive(3, &[tie(h(base + 35, 0, 3), 3, world, note, 4)]);
     assert!(b.eng.history(b.row(world), COL).unwrap().is_empty(), "一番古い削除より後の書き込みが入った: {:?}", b.versions(world));
     // 越えた: 忘れる
     b.eng.set_history_received_line(h(base + 45, 0, 0));
-    assert_eq!(log(), 0, "線が一番新しい削除を越えても忘れない");
     // その後の新しい削除と、 線より後・新しい削除より前の書き込み
     b.receive(7, &[delete(h(base + 60, 0, 7), 7, world)]);
-    assert_eq!(log(), 64, "新しい削除と前の削除の版数を書く");
     b.receive(3, &[tie(h(base + 50, 0, 3), 3, world, note, 5)]);
     assert!(b.eng.history(b.row(world), COL).unwrap().is_empty(), "線より後の書き込みが入った: {:?}", b.versions(world));
 }
@@ -897,7 +892,8 @@ fn a_late_write_to_an_own_row_that_was_deleted_and_reused() {
 /// 後に届く形 (消えた行の表 `hist/gone.log` を開き直しで戻す)。
 #[test]
 fn a_late_write_after_a_reuse_survives_reopen_and_crash() {
-    let base: u64 = std::env::var("COLHIST_BD_BASE").ok().and_then(|b| b.parse().ok()).unwrap_or_else(|| now_ms() + 5_000);
+    // 子の process は後で DB を作って宣言する (宣言の始まりより後の時刻にする: file の試験を並べて重いと 5 秒では越えた)
+    let base: u64 = std::env::var("COLHIST_BD_BASE").ok().and_then(|b| b.parse().ok()).unwrap_or_else(|| now_ms() + 60_000);
     let world = enchudb_oplog::make_eid(1, 0);
     let recs = |hid: u16| {
         (
@@ -1025,6 +1021,80 @@ fn rows_bound_by_name_answer_the_same_in_every_order() {
     }
 }
 
+/// 名前で束ねた後の、 消える側の世界番号と、 束ねた場所の使い回し。 書き手 3 の行 w3 は名前より先に値を書き (受け手は別の行を払い
+/// 出す)、 名前が届いて書き手 1 の行 w1 に畳む (w3 の前の場所は逆写像を外して手放す)。 表を自分の行で埋めて (w3 の前の場所を使い回す)
+/// から、 書き手 1 が束ねた行を消し、 もう一度埋める (束ねた場所を使い回す: 別名を外す)。 w1 と w3 のどちらの世界番号で読んでも、
+/// 使い回さない peer と同じ答え。 自分の行の履歴に w1 / w3 の書き込みは入らない。
+#[test]
+fn a_bound_row_reads_the_same_by_either_world_number_after_reuse() {
+    let w1 = enchudb_oplog::make_eid(1, 0);
+    let w3 = enchudb_oplog::make_eid(3, 0);
+    let base = now_ms() + 5_000;
+    let p = |t: u64| pack(h(t, 0, 0));
+    let mk = |eng: &Engine| {
+        let note = eng.himo_id(COL).unwrap() as u16;
+        let key = eng.himo_id("notes.key").unwrap() as u16;
+        (
+            vec![tie(h(base, 0, 1), 1, w1, key, 7), tie(h(base + 10, 0, 1), 1, w1, note, 1)],
+            vec![tie(h(base + 20, 0, 3), 3, w3, note, 2)],
+            vec![tie(h(base + 30, 0, 3), 3, w3, key, 7), tie(h(base + 40, 0, 3), 3, w3, note, 4)],
+            vec![delete(h(base + 50, 0, 1), 1, w1)],
+        )
+    };
+    let r = small_peer("bind-reuse-ref", 9, 64, true);
+    let (a, c1, c2, d) = mk(&r.eng);
+    for (who, recs) in [(1, &a), (3, &c1), (3, &c2), (1, &d)] {
+        r.receive(who, recs);
+    }
+    let b = small_peer("bind-reuse", 2, 4, true);
+    let mine = |b: &Peer| {
+        let hid = b.hid();
+        let mut rows = Vec::new();
+        for i in 0..8u32 {
+            let Ok(x) = b.eng.entity_in("notes") else { break };
+            b.eng.tie_to(x, COL, 100 + i);
+            b.eng.tie_to(x, "notes.key", 1000 + i);
+            b.eng.oplog_commit();
+            rows.push((x, b.eng.eid_slot(x), b.eng.cell_hlc(x, hid)));
+        }
+        rows
+    };
+    let (a, c1, c2, d) = mk(&b.eng);
+    b.receive(1, &a);
+    b.receive(3, &c1);
+    let (s1, s3) = (b.eng.eid_slot(b.row(w1)), b.eng.eid_slot(b.row(w3)));
+    assert_ne!(s1, s3, "前提: w3 は別の行");
+    b.receive(3, &c2);
+    assert_eq!(b.row(w1), b.row(w3), "前提: 名前で 1 行に束ねた");
+    let bound_slot = b.eng.eid_slot(b.row(w1));
+    let vanished = if bound_slot == s1 { s3 } else { s1 };
+    let mut own = mine(&b);
+    assert!(
+        own.iter().any(|&(_, s, _)| s == vanished),
+        "前提: 畳んだ側の前の場所を自分の行で使い回した: {vanished} / {:?}",
+        own.iter().map(|o| o.1).collect::<Vec<_>>()
+    );
+    b.receive(1, &d);
+    let more = mine(&b);
+    assert!(more.iter().any(|&(_, s, _)| s == bound_slot), "前提: 束ねた行の場所を自分の行で使い回した");
+    own.extend(more);
+    let times: Vec<u64> = (0..=60).step_by(5).map(|d| p(base + d)).collect();
+    assert_same_everywhere(&b, &r, w1, &times, &[1, 2, 4], "束ねた場所を使い回した後 (w1)");
+    // 消える側の世界番号: 値と版の並び (行集合の返す番号は w1 の物なので見ない)
+    assert_same_everywhere(&b, &r, w3, &times, &[], "束ねた場所を使い回した後 (w3)");
+    for (k, (x, _, t)) in own.iter().enumerate() {
+        let vs: Vec<Option<u64>> = b.eng.history(*x, COL).unwrap().into_iter().filter(|c| !c.deleted).map(|c| c.value).collect();
+        assert!(vs.iter().all(|v| v.is_some_and(|v| v >= 100)), "自分の行 {k} の履歴に他の peer の書き込みが入った: {vs:?}");
+        assert_eq!(b.eng.value_at(*x, COL, pack(*t)).unwrap().value, b.eng.get(*x, COL).map(u64::from).or(vs.last().copied().flatten()), "自分の行 {k}");
+    }
+    for v in [1u64, 2, 4] {
+        for &t in &times {
+            let got = b.eng.pull_at(COL, v, t).unwrap();
+            assert!(own.iter().all(|(x, _, _)| !got.contains(x)), "値 {v} の時点 {t} の行集合に自分の行が入った: {got:?}");
+        }
+    }
+}
+
 /// 束ねが全 peer の受け取り済みの線より後に起きても (線以下の時刻の書き込みを持つ行を畳む)、 写す entry は本当の時刻のまま入る
 /// (束ねを知る時は peer ごとに違うので、 線で切ると peer で割れる)。 線を置かずに受けた peer と同じ答え。
 #[test]
@@ -1062,6 +1132,10 @@ fn a_fold_after_the_received_line_keeps_the_true_times() {
 
 // ─── 電源断 (`--features crashsim`) ───
 
+/// 電源断の模擬 (`crashsim`) と書き出しの段の hook は process に 1 つ: それを使う試験は 1 本ずつ
+#[cfg(all(feature = "crashsim", unix))]
+static CRASHSIM: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// 場所を使い回した後の本体の書き出しの途中で電源が落ちた像 (page cache を失う) を開き、 削除より前の遅れた書き込みを受ける: 消えた
 /// 行の鎖に入る (時刻の順に受けた peer と同じ答え)。 前は `hist/gone.log` を本体の書き出しの最後 (履歴の置き場と一緒) まで書き出さず、
 /// 使い回し (gen.seg / prev.seg / entities / tomb.seg) だけが届いた像で件を失った。 使い回しは書き出しの前と、 書き出しの途中
@@ -1070,6 +1144,7 @@ fn a_fold_after_the_received_line_keeps_the_true_times() {
 #[cfg(all(feature = "crashsim", unix))]
 #[test]
 fn a_late_write_after_a_reuse_survives_power_loss() {
+    let _one = CRASHSIM.lock().unwrap_or_else(|p| p.into_inner());
     use enchudb_engine::engine::write_out_hook::{self, Phase};
     use enchudb_oplog::crashsim::{self, Mode};
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -1120,6 +1195,8 @@ fn a_late_write_after_a_reuse_survives_power_loss() {
         let (a, _, _) = recs(b.hid());
         b.receive(1, &a);
         b.eng.oplog_sync().unwrap();
+        // consumer の周期の書き出しを止める (並んだ書き出しが段を先に通ると、 像を撮る書き出しが段を数え損ねた)
+        let hold = b.eng.hold_consumer();
         if !mid {
             fill(&b);
         }
@@ -1154,7 +1231,8 @@ fn a_late_write_after_a_reuse_survives_power_loss() {
             std::thread::Builder::new().name("pl-sync".into()).spawn(move || e2.oplog_sync().unwrap()).unwrap().join().unwrap();
             write_out_hook::set(None);
         }
-        assert!(std::path::Path::new(&img).exists(), "{what}: 像を撮れなかった");
+        assert!(std::path::Path::new(&img).exists(), "{what}: 像を撮れなかった。 段 {:?}", trail.lock().unwrap());
+        drop(hold);
         drop(b);
         crashsim::stop();
         let eng = Engine::open_concurrent_with_oplog(&img, CAP).unwrap();
@@ -1168,5 +1246,517 @@ fn a_late_write_after_a_reuse_survives_power_loss() {
         b.receive(5, &e);
         assert!(b.eng.history_row_of(world).is_some(), "{what}: 消えた行を引けない (`gone.log` の件を失った)。 段 {:?}", trail.lock().unwrap());
         assert_same_everywhere(&b, &r, world, &times, &[1, 2, 3, 4], &what);
+    }
+}
+
+/// 他の peer の行 X (書き手 1) に自分で書く / 自分で消す。 X が消えて場所を使い回した後の本体の書き出しの途中 (場所の世代と前の住人の
+/// 記録 `prev.seg` は届き、 履歴の置き場は届かない段) で電源が落ちた像を開く: WAL の再生は自分の record の行 (場所の前の住人) の
+/// 世界番号を `prev.seg` の記録から引いて X の棚に足す。 場所を使い回すのは書き手 5 の行 (場所の今の住人は他の peer の行) と自分の
+/// 行の 2 通り。 時刻の順に受けた peer と同じ答え。
+#[cfg(all(feature = "crashsim", unix))]
+#[test]
+fn an_own_write_to_a_previous_resident_survives_power_loss() {
+    let _one = CRASHSIM.lock().unwrap_or_else(|p| p.into_inner());
+    use enchudb_engine::engine::write_out_hook::{self, Phase};
+    use enchudb_oplog::crashsim::{self, Mode};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    struct Stop;
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            write_out_hook::set(None);
+            crashsim::stop();
+        }
+    }
+    let world = enchudb_oplog::make_eid(1, 0);
+    let fillers: Vec<EntityId> = (0..4).map(|k| enchudb_oplog::make_eid(5, k)).collect();
+    // (自分で消す, 場所を書き手 5 の行で使い回す, 像を撮る段)
+    let mut cases = Vec::new();
+    for own_delete in [false, true] {
+        for remote_fill in [true, false] {
+            for phase in [Phase::BeforeHistory, Phase::DeletesClosed] {
+                cases.push((own_delete, remote_fill, phase));
+            }
+        }
+    }
+    for (i, (own_delete, remote_fill, phase)) in cases.into_iter().enumerate() {
+        let what = format!("電源断 {phase:?} 自分で消す={own_delete} 書き手 5 の行で使い回す={remote_fill}");
+        let base = now_ms() + 300_000;
+        crashsim::start();
+        let _stop = Stop;
+        let b = small_peer(&format!("own-pl-{i}"), 2, 4, false);
+        let hid = b.hid();
+        let path = b._dir.0.clone();
+        let img = format!("{path}-img");
+        cleanup(&img);
+        let _img_dir = Dir(img.clone());
+        b.receive(1, &[tie(h(base, 0, 1), 1, world, hid, 1)]);
+        b.eng.oplog_sync().unwrap();
+        // consumer の周期の書き出しを止める: 自分の record の entry は像を撮る書き出しまで disk に届かない (届くと WAL の checkpoint が
+        // 進み、 再生の道を通らない)
+        let hold = b.eng.hold_consumer();
+        let row = b.row(world);
+        let gone_slot = b.eng.eid_slot(row);
+        // 自分の record (WAL にだけ在り、 履歴の置き場は次の書き出しまで届かない)
+        let mine = if own_delete {
+            b.eng.delete(row);
+            b.eng.oplog_commit();
+            let t = b.versions(world).last().unwrap().0;
+            delete(enchudb_engine::history::unpack(t), 2, world)
+        } else {
+            b.eng.tie_to(row, COL, 50u32);
+            b.eng.oplog_commit();
+            tie(b.eng.cell_hlc(row, hid), 2, world, hid, 50)
+        };
+        if !own_delete {
+            b.receive(1, &[delete(h(base + 20, 0, 1), 1, world)]);
+        }
+        let fill_recs: Vec<WireRecord> =
+            fillers.iter().enumerate().map(|(k, &f)| tie(h(base + 30 + k as u64, 0, 5), 5, f, hid, 200 + k as u64)).collect();
+        if remote_fill {
+            b.receive(5, &fill_recs);
+            let reused = fillers.iter().any(|&f| b.eng.resolve_remote_eid_existing(f).is_some_and(|l| b.eng.eid_slot(l) == gone_slot));
+            assert!(reused, "{what}: 前提: 書き手 5 の行が消えた行の場所を使い回した");
+        } else {
+            fill(&b);
+        }
+        assert!(b.eng.resolve_remote_eid_existing(world).is_none(), "{what}: 前提: 使い回した (写像が外れた)");
+        let captured = Arc::new(std::sync::Mutex::new(false));
+        let trail = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        {
+            let (live, img) = (path.clone(), img.clone());
+            let (captured2, trail2) = (captured.clone(), trail.clone());
+            let seen = AtomicU32::new(0);
+            write_out_hook::set(Some(Arc::new(move |p: Phase| {
+                let name = std::thread::current().name().map(str::to_string).unwrap_or_default();
+                if !*captured2.lock().unwrap() {
+                    trail2.lock().unwrap().push(format!("{name}:{p:?}"));
+                }
+                if name == "own-pl-sync" && p == phase && seen.fetch_add(1, Ordering::Relaxed) == 0 {
+                    crashsim::capture(std::path::Path::new(&live), std::path::Path::new(&img), Mode::Lost).unwrap();
+                    *captured2.lock().unwrap() = true;
+                }
+            })));
+            let e2 = b.eng.clone();
+            std::thread::Builder::new().name("own-pl-sync".into()).spawn(move || e2.oplog_sync().unwrap()).unwrap().join().unwrap();
+            write_out_hook::set(None);
+        }
+        assert!(*captured.lock().unwrap(), "{what}: 像を撮れなかった。 段 {:?}", trail.lock().unwrap());
+        drop(hold);
+        drop(b);
+        crashsim::stop();
+        let eng = Engine::open_concurrent_with_oplog(&img, CAP).unwrap();
+        eng.set_peer_id(2);
+        let transport: Arc<dyn Transport> = Arc::new(InMemoryTransport::new());
+        let syncer = Syncer::new(eng.clone(), transport.clone());
+        let b = Peer { eng, transport, syncer, _dir: Dir(String::new()) };
+        // 時刻の順に受けた peer
+        let r = small_peer(&format!("own-pl-ref-{i}"), 9, 4, false);
+        r.receive(1, &[tie(h(base, 0, 1), 1, world, hid, 1)]);
+        r.receive(2, std::slice::from_ref(&mine));
+        if !own_delete {
+            r.receive(1, &[delete(h(base + 20, 0, 1), 1, world)]);
+        }
+        r.receive(5, &fill_recs);
+        let mut times: Vec<u64> = (0..=40).step_by(2).map(|d| pack(h(base + d, 0, 0))).collect();
+        times.push(pack(mine.hlc));
+        assert_same_everywhere(&b, &r, world, &times, &[1, 50], &what);
+        let want = if own_delete { Some(1) } else { Some(50) };
+        let before = pack(mine.hlc) - 1;
+        assert_eq!(b.at(world, before).value, Some(1), "{what}: {:?}", b.versions(world));
+        assert_eq!(b.at(world, pack(mine.hlc)).value, if own_delete { None } else { want }, "{what}: 自分の record が棚に無い: {:?}", b.versions(world));
+    }
+}
+
+/// 名前で束ねた後の本体の書き出しが、 消える側の棚 (書き手 3) の外した印も disk に届ける: 束ねは残る側の棚に entry を足し、 消える側の
+/// 棚の entry は書き足さずに印だけ変える (外す)。 書き出しが 「変わっていない棚」 と見て飛ばすと、 書き出しの後 (WAL の checkpoint が
+/// 束ねを越えた後) の電源断の像で外した印が戻り、 消える側の entry が値の行集合に戻る。 時刻の順に受けた peer と同じ答え。
+#[cfg(all(feature = "crashsim", unix))]
+#[test]
+fn a_fold_survives_power_loss_after_the_write_out() {
+    let _one = CRASHSIM.lock().unwrap_or_else(|p| p.into_inner());
+    use enchudb_oplog::crashsim::{self, Mode};
+    struct Stop;
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            crashsim::stop();
+        }
+    }
+    let w1 = enchudb_oplog::make_eid(1, 0);
+    let w3 = enchudb_oplog::make_eid(3, 0);
+    let base = now_ms() + 300_000;
+    let p = |t: u64| pack(h(t, 0, 0));
+    let mk = |eng: &Engine| {
+        let note = eng.himo_id(COL).unwrap() as u16;
+        let key = eng.himo_id("notes.key").unwrap() as u16;
+        (
+            vec![tie(h(base, 0, 1), 1, w1, key, 7), tie(h(base + 10, 0, 1), 1, w1, note, 1)],
+            vec![tie(h(base + 20, 0, 3), 3, w3, note, 2)],
+            vec![tie(h(base + 30, 0, 3), 3, w3, key, 7), tie(h(base + 40, 0, 3), 3, w3, note, 4)],
+        )
+    };
+    let r = small_peer("fold-pl-ref", 9, 64, true);
+    let (a, c1, c2) = mk(&r.eng);
+    r.receive(1, &a);
+    r.receive(3, &c1);
+    r.receive(3, &c2);
+    crashsim::start();
+    let _stop = Stop;
+    let b = small_peer("fold-pl", 2, 64, true);
+    let path = b._dir.0.clone();
+    let img = format!("{path}-img");
+    cleanup(&img);
+    let _img_dir = Dir(img.clone());
+    let (a, c1, c2) = mk(&b.eng);
+    b.receive(1, &a);
+    b.receive(3, &c1);
+    b.eng.oplog_sync().unwrap();
+    {
+        let _hold = b.eng.hold_consumer();
+        b.receive(3, &c2);
+        assert_eq!(b.row(w1), b.row(w3), "前提: 名前で束ねた");
+        b.eng.oplog_sync().unwrap();
+        // 書き出しの後 (checkpoint は束ねを越えた) の電源断
+        crashsim::capture(std::path::Path::new(&path), std::path::Path::new(&img), Mode::Lost).unwrap();
+    }
+    drop(b);
+    crashsim::stop();
+    let eng = Engine::open_concurrent_with_oplog(&img, CAP).unwrap();
+    eng.set_peer_id(2);
+    let transport: Arc<dyn Transport> = Arc::new(InMemoryTransport::new());
+    let syncer = Syncer::new(eng.clone(), transport.clone());
+    let b = Peer { eng, transport, syncer, _dir: Dir(String::new()) };
+    let times: Vec<u64> = (0..=50).step_by(5).map(|d| p(base + d)).collect();
+    assert_same_everywhere(&b, &r, w1, &times, &[1, 2, 4], "束ねの書き出しの後の電源断");
+}
+
+/// 試作 (世界番号の棚): 書き手が自分の場所を使い回した行 (書き手の番号の世代違い = 書き手の棚の同じ場所の住人)。 書き手 1 が前の
+/// 世代の行 `old` を作って (t0) 消し (t20)、 同じ場所の次の世代の行 `new` を作って書く (t30, t40)。 書き手 3 は削除を知らずに `old` へ
+/// t10 に書く (削除より前)。 どの届く順でも、 t10 は `old` の鎖に入り、 `new` の答えは変わらない。
+#[test]
+fn a_late_write_to_a_writers_previous_generation_stays_in_its_row() {
+    let old = enchudb_oplog::make_eid(1, 5);
+    let new = enchudb_oplog::make_eid(1, (1 << 24) | 5);
+    let base = now_ms() + 60_000;
+    let mk = |eng: &Engine| {
+        let note = eng.himo_id(COL).unwrap() as u16;
+        vec![
+            vec![
+                vec![tie(h(base, 0, 1), 1, old, note, 1)],
+                vec![delete(h(base + 20, 0, 1), 1, old)],
+                vec![tie(h(base + 30, 0, 1), 1, new, note, 2)],
+                vec![tie(h(base + 40, 0, 1), 1, new, note, 4)],
+            ],
+            vec![vec![tie(h(base + 10, 0, 3), 3, old, note, 7)]],
+        ]
+    };
+    let r = small_peer("wgen-ref", 9, 8, false);
+    let recs = mk(&r.eng);
+    for k in [0, 1] {
+        for c in &recs[k] {
+            r.receive(c[0].author_peer, c);
+        }
+    }
+    let times: Vec<u64> = (0..=50).step_by(5).map(|d| pack(h(base + d, 0, 0))).collect();
+    for (n, m) in merges(&[4, 1]).into_iter().enumerate() {
+        let b = small_peer(&format!("wgen-{n}"), 2, 8, false);
+        let recs = mk(&b.eng);
+        let mut next = [0usize; 2];
+        for &k in &m {
+            let c = &recs[k][next[k]];
+            next[k] += 1;
+            b.receive(c[0].author_peer, c);
+        }
+        assert_same_everywhere(&b, &r, old, &times, &[1, 7], &format!("old {m:?}"));
+        assert_same_everywhere(&b, &r, new, &times, &[2, 4], &format!("new {m:?}"));
+        assert_eq!(b.versions(old).len(), 3, "old {m:?}: {:?}", b.versions(old));
+    }
+}
+
+/// 書き手の場所の bit が 24 を越える書き手 (書き手の `max_entities` > 2^24): 下の 24 bit が同じで上の bit だけ違う 2 つの生きている行
+/// (書き手の別の場所) と、 番号の 32 bit の端の行。 棚の場所は書き手の番号の 32 bit 全部なので、 互いの履歴・行集合に混ざらない。
+/// どの届く順でも、 時刻の順に受けた peer と同じ答え。
+#[test]
+fn rows_whose_writer_slots_exceed_24_bits_stay_apart() {
+    let lo = enchudb_oplog::make_eid(1, 5);
+    let hi = enchudb_oplog::make_eid(1, (1 << 24) | 5);
+    let top = enchudb_oplog::make_eid(1, u32::MAX);
+    let base = now_ms() + 60_000;
+    let mk = |eng: &Engine| {
+        let note = eng.himo_id(COL).unwrap() as u16;
+        vec![
+            vec![
+                vec![tie(h(base, 0, 1), 1, lo, note, 1)],
+                vec![tie(h(base + 10, 0, 1), 1, hi, note, 2)],
+                vec![tie(h(base + 20, 0, 1), 1, lo, note, 3), tie(h(base + 21, 0, 1), 1, top, note, 6)],
+                vec![delete(h(base + 30, 0, 1), 1, hi)],
+            ],
+            vec![vec![tie(h(base + 15, 0, 3), 3, hi, note, 4)], vec![tie(h(base + 25, 0, 3), 3, lo, note, 5)]],
+        ]
+    };
+    let r = small_peer("wide-ref", 9, 8, false);
+    let recs = mk(&r.eng);
+    let mut all: Vec<&Vec<WireRecord>> = recs.iter().flatten().collect();
+    all.sort_by_key(|c| c[0].hlc);
+    for c in all {
+        r.receive(c[0].author_peer, c);
+    }
+    assert_eq!(r.at(lo, pack(h(base + 22, 0, 0))).value, Some(3));
+    assert_eq!(r.at(hi, pack(h(base + 22, 0, 0))).value, Some(4));
+    assert_eq!(r.at(top, pack(h(base + 22, 0, 0))).value, Some(6));
+    let times: Vec<u64> = (0..=40).step_by(5).map(|d| pack(h(base + d, 0, 0))).collect();
+    for (n, m) in merges(&[4, 2]).into_iter().enumerate() {
+        let b = small_peer(&format!("wide-{n}"), 2, 8, false);
+        let recs = mk(&b.eng);
+        let mut next = [0usize; 2];
+        for &k in &m {
+            let c = &recs[k][next[k]];
+            next[k] += 1;
+            b.receive(c[0].author_peer, c);
+        }
+        assert_same_everywhere(&b, &r, lo, &times, &[1, 3, 5], &format!("lo {m:?}"));
+        assert_same_everywhere(&b, &r, hi, &times, &[2, 4], &format!("hi {m:?}"));
+        assert_same_everywhere(&b, &r, top, &times, &[6], &format!("top {m:?}"));
+    }
+}
+
+/// 他の peer の行を受けた後に履歴を宣言する (写像の配列の鏡は宣言の時に今の写像を写す): 宣言の時の値が棚に入り、 この DB の番号で
+/// 時点の値・行集合を引ける。 その後の書き込みも。
+#[test]
+fn a_declaration_after_rows_arrived_reads_them_by_the_local_number() {
+    let path = tmp_path("decl-after");
+    cleanup(&path);
+    let mut e = Engine::create_with_capacity(&path, 4096).unwrap();
+    e.define_table("notes", 16).unwrap();
+    e.define_himo_in("notes", "note", ValueType::Number, 0).unwrap();
+    e.enable_sync_tables().unwrap();
+    let eng = Engine::concurrentize_with_oplog(e, CAP).unwrap();
+    eng.set_peer_id(2);
+    let transport: Arc<dyn Transport> = Arc::new(InMemoryTransport::new());
+    let syncer = Syncer::new(eng.clone(), transport.clone());
+    let b = Peer { eng, transport, syncer, _dir: Dir(path) };
+    let hid = b.eng.himo_id(COL).unwrap() as u16;
+    let now = now_ms();
+    let (x, y) = (enchudb_oplog::make_eid(1, 0), enchudb_oplog::make_eid(1, 1));
+    b.receive(1, &[tie(h(now - 500, 0, 1), 1, x, hid, 3), tie(h(now - 400, 0, 1), 1, y, hid, 4)]);
+    assert_eq!(b.eng.declare_history(COL), Ok(true));
+    let later = now + 5_000;
+    b.receive(1, &[tie(h(later, 0, 1), 1, y, hid, 5)]);
+    let rx = b.eng.resolve_remote_eid_existing(x).expect("行 x");
+    let ry = b.eng.resolve_remote_eid_existing(y).expect("行 y");
+    let t = pack(h(later - 1, 0, 0));
+    assert_eq!(b.eng.value_at(rx, COL, t).unwrap().value, Some(3), "宣言の時の値");
+    assert_eq!(b.eng.value_at(ry, COL, t).unwrap().value, Some(4));
+    assert_eq!(b.eng.value_at(ry, COL, pack(h(later + 1, 0, 0))).unwrap().value, Some(5));
+    assert_eq!(b.eng.pull_at(COL, 3, t).unwrap(), vec![rx], "行集合はこの DB の番号");
+    assert_eq!(b.eng.pull_at(COL, 5, pack(h(later + 1, 0, 0))).unwrap(), vec![ry]);
+}
+
+/// 4 周目 (レビュー 1): 書き手の peer が 64 を越える DB。 棚の数に上限は無い (前は 65 人目の棚を一覧に足せず、 その行の履歴が黙って
+/// 抜け、 次から書き手で開けなかった)。 `COLHIST_PEERS` 人 (既定 70) の書き手から 1 行ずつ受け、 きれいに閉じて開き直し、 全部の行の
+/// 履歴が読める。
+#[test]
+fn more_than_64_writers_stay_readable_after_reopen() {
+    let n: u32 = std::env::var("COLHIST_PEERS").ok().and_then(|x| x.parse().ok()).unwrap_or(70);
+    assert!(n <= 900, "表の枠 (1000) に収まる数");
+    let base = now_ms() + 60_000;
+    let authors: Vec<PeerId> = (0..n).map(|k| 10 + k).collect();
+    let b = Peer::new("many-writers", 2);
+    let hid = b.hid();
+    for &a in &authors {
+        b.receive(a, &[tie(h(base + u64::from(a), 0, a), a, enchudb_oplog::make_eid(a, 0), hid, u64::from(a))]);
+    }
+    let want = |a: PeerId| vec![(pack(h(base + u64::from(a), 0, a)), Some(u64::from(a)), false)];
+    let bad: Vec<PeerId> = authors.iter().copied().filter(|&a| b.versions(enchudb_oplog::make_eid(a, 0)) != want(a)).collect();
+    assert!(bad.is_empty(), "受けた直後に履歴の読めない書き手: {bad:?}");
+    b.eng.oplog_sync().unwrap();
+    let path = b._dir.0.clone();
+    std::mem::forget(b._dir);
+    drop(b.syncer);
+    drop(b.eng);
+    let b = Peer::open(path, 2);
+    let bad: Vec<PeerId> = authors.iter().copied().filter(|&a| b.versions(enchudb_oplog::make_eid(a, 0)) != want(a)).collect();
+    assert!(bad.is_empty(), "開き直した後に履歴の読めない書き手: {bad:?}");
+}
+
+/// 4 周目 (レビュー 2、 #1093): 削除 (t82) より後の時刻の書き込み (t123) が先に届き、 値の行集合を引いて (`pull_at`: 繋ぎを追いつかせる)
+/// から削除が届き、 削除の entry を繋ぐ前に process が落ちる。 開く時の繋ぎ直しも削除優先 (削除より後の書き込みを外す) で繋ぎ、 時刻の
+/// 順に受けた peer と同じ [t78 値 3, t82 削除]。 前は繋ぎ直しが t123 を鎖に残し、 突き合わせが 「遅くとも」 の削除を足した (棚の形では
+/// 本体の列の時計で足して、 未来の時刻の棚の entry の前に入り、 行の履歴が空になった)。
+#[test]
+fn a_late_delete_after_pull_at_survives_a_crash() {
+    let w = enchudb_oplog::make_eid(3, 0);
+    if let Ok(path) = std::env::var("COLHIST_LATE_DEL_CHILD") {
+        let base: u64 = std::env::var("COLHIST_LATE_DEL_BASE").unwrap().parse().unwrap();
+        let variant = std::env::var("COLHIST_LATE_DEL_VARIANT").unwrap();
+        let has = |k: &str| variant.split('+').any(|x| x == k);
+        let b = small_peer_at(path, 2, 8, false);
+        let hid = b.hid();
+        b.receive(3, &[tie(h(base + 78, 0, 3), 3, w, hid, 3), tie(h(base + 123, 0, 3), 3, w, hid, 4)]);
+        let _ = b.eng.pull_at(COL, 9, u64::MAX >> 1);
+        if has("fill") {
+            for i in 0..16u32 {
+                let Ok(r) = b.eng.entity_in("notes") else { break };
+                b.eng.tie_to(r, COL, 100 + i % 5);
+                b.eng.oplog_commit();
+            }
+        }
+        b.receive(5, &[delete(h(base + 82, 0, 5), 5, w)]);
+        if has("nosync") {
+            b.eng.oplog_commit();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        } else {
+            b.eng.oplog_sync().unwrap();
+        }
+        std::process::abort();
+    }
+    let p = |d: u64, base: u64| pack(h(base + d, 0, 0));
+    for variant in ["pull", "pull+fill", "pull+nosync", "pull+fill+nosync"] {
+        let base = now_ms() + 600_000;
+        let path = tmp_path("late-del-crash");
+        let st = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "a_late_delete_after_pull_at_survives_a_crash", "--nocapture", "--test-threads", "1"])
+            .env("COLHIST_LATE_DEL_CHILD", &path)
+            .env("COLHIST_LATE_DEL_BASE", base.to_string())
+            .env("COLHIST_LATE_DEL_VARIANT", variant)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(!st.success(), "前提: 子が落ちた ({variant})");
+        let b = Peer::open(path, 2);
+        let want = vec![(pack(h(base + 78, 0, 3)), Some(3), false), (pack(h(base + 82, 0, 5)), None, true)];
+        assert_eq!(b.versions(w), want, "{variant}: 落ちた後の版の並び");
+        assert_eq!(b.at(w, p(80, base)).value, Some(3), "{variant}: 削除より前の値");
+        assert_eq!(b.at(w, p(130, base)).value, None, "{variant}: 削除より後 (外した書き込みの後) の値");
+    }
+}
+
+/// 棚 (`hist/lane-00000001/`) の entry の file の header を 0 にする (`garbage` なら 0 でない壊れた中身)。
+fn tear_shelf_header(path: &str, garbage: bool) {
+    let dir = std::path::Path::new(path).join("hist").join("lane-00000001").join("hist");
+    for e in std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()) {
+        let name = e.file_name().to_string_lossy().to_string();
+        // entry の file (`NNNN.seg`)。 heads の file (`NNNN.head.seg`) は触らない
+        if name.ends_with(".seg") && !name.ends_with(".head.seg") {
+            let mut bytes = std::fs::read(e.path()).unwrap();
+            let n = bytes.len().min(4096);
+            bytes[..n].fill(if garbage { 0x5a } else { 0 });
+            std::fs::write(e.path(), bytes).unwrap();
+        }
+    }
+}
+
+/// 4 周目 (レビュー 3): 書き手の棚の entry の file の header が disk に届いていない (0 の) 像を開く。 その棚だけ header を本体の列から
+/// 作り直して entry から繋ぎ直し、 本体 (自分の行)・他の棚・その棚の行の履歴が読める。 前は列の履歴が全部 `Unavailable` になった。
+#[test]
+fn a_shelf_whose_header_never_reached_disk_is_rebuilt() {
+    let w1 = enchudb_oplog::make_eid(1, 0);
+    let w3 = enchudb_oplog::make_eid(3, 0);
+    let base = now_ms() + 60_000;
+    let b = Peer::new("torn-shelf", 2);
+    let hid = b.hid();
+    let own = b.eng.entity_in("notes").unwrap();
+    b.eng.tie_to(own, COL, 100u32);
+    b.eng.oplog_commit();
+    b.receive(1, &[tie(h(base, 0, 1), 1, w1, hid, 1)]);
+    b.receive(3, &[tie(h(base + 5, 0, 3), 3, w3, hid, 5)]);
+    b.eng.oplog_sync().unwrap();
+    let path = b._dir.0.clone();
+    std::mem::forget(b._dir);
+    drop(b.syncer);
+    drop(b.eng);
+    tear_shelf_header(&path, false);
+    let b = Peer::open(path, 2);
+    assert_eq!(b.eng.history(own, COL).map(|h| h.len()), Ok(1), "自分の行");
+    assert_eq!(b.versions(w3), vec![(pack(h(base + 5, 0, 3)), Some(5), false)], "他の棚の行");
+    assert_eq!(b.versions(w1), vec![(pack(h(base, 0, 1)), Some(1), false)], "header を作り直した棚の行");
+    b.receive(1, &[tie(h(base + 20, 0, 1), 1, w1, hid, 2)]);
+    assert_eq!(b.versions(w1).len(), 2, "作り直した棚に後の受信が入る");
+}
+
+/// header が 0 でなく壊れた棚 (自分の書いた順の電源断では作られない像 = disk の壊れ) は作り直さない: 列の履歴は `Unavailable` (前と
+/// 同じ。 戻し方は `drop_history` → 宣言し直し)。 作り直す (黙って entry を信じる) 形にすると落ちる。
+#[test]
+fn a_shelf_with_a_damaged_header_is_not_rebuilt() {
+    let w1 = enchudb_oplog::make_eid(1, 0);
+    let base = now_ms() + 60_000;
+    let b = Peer::new("damaged-shelf", 2);
+    let hid = b.hid();
+    b.receive(1, &[tie(h(base, 0, 1), 1, w1, hid, 1)]);
+    b.eng.oplog_sync().unwrap();
+    let path = b._dir.0.clone();
+    std::mem::forget(b._dir);
+    drop(b.syncer);
+    drop(b.eng);
+    tear_shelf_header(&path, true);
+    let b = Peer::open(path, 2);
+    assert!(b.eng.history(b.row(w1), COL).is_err(), "壊れた header の棚を作り直した");
+}
+
+/// 4 周目 (レビュー 3): 新しい書き手の棚を作る受信の途中の電源断の像 (棚の file の書き出しごとに撮る) を開く。 どの像でも列の履歴が
+/// 読め (自分の行・その後に届け直した書き手の行)、 書き手で開ける。 棚は一時の名前で作って header を届けてから棚の名前にする。
+#[cfg(all(feature = "crashsim", unix))]
+#[test]
+fn a_shelf_being_made_survives_power_loss() {
+    let _one = CRASHSIM.lock().unwrap_or_else(|p| p.into_inner());
+    use enchudb_oplog::crashsim::{self, Copied, Mode};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    struct Stop;
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            crashsim::set_after_copy_hook(None);
+            crashsim::stop();
+        }
+    }
+    let w1 = enchudb_oplog::make_eid(1, 0);
+    let base = now_ms() + 60_000;
+    crashsim::start();
+    let _stop = Stop;
+    let b = Peer::new("shelf-make-pl", 2);
+    let hid = b.hid();
+    let own = b.eng.entity_in("notes").unwrap();
+    b.eng.tie_to(own, COL, 100u32);
+    b.eng.oplog_sync().unwrap();
+    let path = b._dir.0.clone();
+    let on = Arc::new(AtomicBool::new(false));
+    let k = Arc::new(AtomicUsize::new(0));
+    {
+        let (on, k, path) = (on.clone(), k.clone(), path.clone());
+        crashsim::set_after_copy_hook(Some(Arc::new(move |what| {
+            // hook は process に 1 つ (並んだ他の試験の書き出しでも呼ばれる)。 一時の dir の rename と重なって撮れなかった像は捨てる
+            if what == Copied::Segment && on.load(Ordering::Acquire) {
+                let i = k.fetch_add(1, Ordering::AcqRel);
+                let img = format!("{path}-img{i}");
+                cleanup(&img);
+                if crashsim::capture(std::path::Path::new(&path), std::path::Path::new(&img), Mode::Lost).is_err() {
+                    cleanup(&img);
+                }
+            }
+        })));
+    }
+    {
+        let _hold = b.eng.hold_consumer();
+        on.store(true, Ordering::Release);
+        b.receive(1, &[tie(h(base, 0, 1), 1, w1, hid, 1)]);
+        on.store(false, Ordering::Release);
+    }
+    crashsim::set_after_copy_hook(None);
+    let n = k.load(Ordering::Acquire);
+    assert!(n > 0, "前提: 棚を作る間に書き出しがあった");
+    drop(b);
+    crashsim::stop();
+    for i in 0..n {
+        let img = format!("{path}-img{i}");
+        if !std::path::Path::new(&img).exists() {
+            continue;
+        }
+        let _d = Dir(img.clone());
+        let b = Peer::open(img.clone(), 2);
+        assert_eq!(b.eng.history(own, COL).map(|h| h.len()), Ok(1), "像 {i}: 自分の行の履歴");
+        // 届いていなかった受信は届け直す (この peer の cursor は新しい)
+        b.receive(1, &[tie(h(base, 0, 1), 1, w1, hid, 1)]);
+        assert_eq!(b.versions(w1), vec![(pack(h(base, 0, 1)), Some(1), false)], "像 {i}: 書き手 1 の行");
+        let lanes: Vec<String> = std::fs::read_dir(std::path::Path::new(&img).join("hist")).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.ends_with(".new")).collect();
+        assert!(lanes.is_empty(), "像 {i}: 作る途中の一時の dir が残った: {lanes:?}");
     }
 }

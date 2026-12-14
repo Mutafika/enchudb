@@ -260,6 +260,17 @@ jobs:
       - name: power loss simulation, column history of a synced DB (crashsim)
         run: cargo test -p enchudb-sync --features crashsim --test column_history_sync --release -- power_loss
 
+      # 列の履歴 (sync する DB): 0.41 の DB を書き手の置き場へ移す途中の電源断の像 (書き出しごと、 Lost / Mixed)
+      - name: power loss simulation, column history move from 0.41 (crashsim)
+        run: cargo test -p enchudb-sync --features crashsim --test column_history_041_migration --release -- power_loss
+
+      # 列の履歴 (sync する DB): 届く順・開き直し・届け直し・落ちた後の差分の試験 (seed は少なめ。 REVIEW_SEEDS で増やせる)
+      - name: column history differential (short)
+        run: |
+          REVIEW_MODE=plain REVIEW_SEEDS=0..40 cargo test -p enchudb-sync --test review_hist_diff --release
+          REVIEW_MODE=reopen REVIEW_SEEDS=0..20 cargo test -p enchudb-sync --test review_hist_diff --release
+          REVIEW_MODE=crash REVIEW_SEEDS=0..20 cargo test -p enchudb-sync --test review_hist_diff --release
+
       # review946c [C]: 使い回しの退避の載る sidecar の rename の後に directory を fsync し、 その後に `prev.seg` の書き出した周期を進める順
       - name: prev.seg dir fsync order (crashsim)
         run: cargo test -p enchudb-engine --features crashsim --test prev_seg_dir_sync_order --release

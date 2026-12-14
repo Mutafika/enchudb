@@ -14676,11 +14676,16 @@ const FILE_VERSION_HISTORY: u32 = 16;
 /// 書き込みを履歴に足さずに残す (次にこの版で開くと、 その間の書き込みの抜けた履歴を気づかずに答える) ので開かせない。 控え
 /// (`H_HISTORY_BELOW`) と戻し方は v16 と同じ。
 const FILE_VERSION_HISTORY_SYNC: u32 = 17;
+/// v18: 列の履歴を宣言した sync する DB の、 他の peer の行の履歴を書き手の棚 (`hist/lane-PPPPPPPP/`、 世界番号で引く) に置く形。
+/// 0.41.x (v17) は他の peer の行を場所の配列と `hist/gone.log` / `hist/dels.log` で引くので、 棚へ移した後の DB を開くと他の peer の
+/// 行の履歴を答えず、 開いている間の書き込みを場所の配列に足す (次にこの版で開くと棚と場所の配列に割れる) ので開かせない。 v17 の
+/// DB はこの版が開く時に棚へ移して v18 にする (`Engine::hist_move_to_lanes`)。 控え (`H_HISTORY_BELOW`) と戻し方は v16 と同じ。
+const FILE_VERSION_HISTORY_LANES: u32 = 18;
 
-/// 履歴の宣言で上げた version (v16 / v17) か。
+/// 履歴の宣言で上げた version (v16 / v17 / v18) か。
 #[inline]
 fn is_history_version(v: u32) -> bool {
-    v == FILE_VERSION_HISTORY || v == FILE_VERSION_HISTORY_SYNC
+    v == FILE_VERSION_HISTORY || v == FILE_VERSION_HISTORY_SYNC || v == FILE_VERSION_HISTORY_LANES
 }
 /// v8 (0.15.0〜0.18.x)。 v9 binary で writer open すると version stamp は 9 に上がる
 /// (layout は変わらない — v9 領域は `H_CELL_VERSION` flag で管理)。
@@ -17585,10 +17590,6 @@ impl Engine {
         }
         // review946c [A]: 書き出していない記録は `.eidmap` を読む前に読む (写像の見分けが、 配列で上書きされた記録も見る)
         let prev_records = if unclean { eng.load_prev_records() } else { Vec::new() };
-        // 列の履歴 (sync する DB、 宣言は上で開いた): 書き出していない使い回しの記録の、 写像を外した identity を消えた行の表に戻す
-        if unclean && !readonly {
-            eng.hist_restore_gone_rows(&prev_records);
-        }
         let prev_by_slot = {
             let mut v = prev_records.clone();
             v.sort_unstable_by_key(|&(slot, r)| (slot, r.gone));
@@ -18083,7 +18084,7 @@ impl Engine {
         let version = u32::from_le_bytes(buf[H_VERSION..H_VERSION + 4].try_into().unwrap());
         let legacy_packed = allow_legacy_packed
             && (FILE_VERSION_LEGACY_V8..=FILE_VERSION_LEGACY_V9).contains(&version);
-        if !(FILE_VERSION..=FILE_VERSION_HISTORY_SYNC).contains(&version) && !legacy_packed {
+        if !(FILE_VERSION..=FILE_VERSION_HISTORY_LANES).contains(&version) && !legacy_packed {
             return Err(format!(
                 "unsupported EnchuDB file version {} (this build reads v{}; v8 / v9 single-file \
                  databases must be migrated with Engine::migrate_v9_to_v10, older ones are not supported)",
@@ -27574,10 +27575,6 @@ impl Engine {
             ids.clear(); // 削除されずに slot だけ回った (= 到達不能になった) ケース。 覚えることは無い
         }
         let evicted = ids.len();
-        // 列の履歴 (sync する DB): 写像を外した他の peer の identity は、 この消えた行 (削除より前の書き込みが後で届いた時に引く)
-        if evicted > 0 && self.hist.any() {
-            self.hist_note_gone_ids(&ids, gone, tomb);
-        }
         // 4. 名前の記録 (移してから外す)
         if named {
             if own.is_some() {
@@ -28731,6 +28728,11 @@ impl Engine {
     ) -> bool {
         let _own = row.is_none().then(|| self.row_locks.write(local));
         debug_assert!(self.row_locks.held_by_me(local), "行 {local} の lock を握っていない");
+        // 列の履歴 (sync する DB): 削除を、 値の無い宣言した列の棚にも足す (前の削除より古い削除も: 2 人以上が別々に消した行の一番
+        // 古い削除を棚に残す)
+        if self.hist.any() {
+            self.hist_note_delete(local, hlc);
+        }
         let tomb = self.tombstone_version_of(local);
         if hlc != enchudb_oplog::Hlc::ZERO
             && tomb != enchudb_oplog::Hlc::ZERO
@@ -31813,10 +31815,6 @@ impl Engine {
             }
             let was_dead = self.slot_is_dead(local);
             let raised = was_dead && hlc > self.tombstone_version_of(local);
-            // 履歴 (sync する DB): もう消えている行への別の peer の削除も、 その時刻の 「消えた」 を足す (届いた順によらない答え)
-            if was_dead && self.hist.any() {
-                self.hist_note_dead_delete(local, hlc);
-            }
             if !self.apply_delete_in(Some(&guard), local, hlc, None) {
                 return RemoteApply::Stale;
             }
@@ -32507,19 +32505,10 @@ impl Engine {
         foreign_eid: enchudb_oplog::EntityId,
         hlc: enchudb_oplog::Hlc,
     ) -> RemoteApply {
-        // 列の履歴 (sync する DB): 場所を使い回した他の peer の消えた行は、 写像が作り直されていても (その identity 宛ての書き込みが、
-        // 削除を書き戻した新しい死んだ場所を払い出した) 消えた行の鎖に 「消えた」 を足す
-        let mut hist_noted = false;
-        // 削除の時刻の表 (2 人以上が別々に消した行の一番古い削除): 当てる前に、 それまでに知っていた削除と一緒に
+        // 列の履歴 (sync する DB): この DB に写像の無い行 (作成より先に届いた削除・場所を使い回した消えた行) の削除は、 世界番号の
+        // 棚に足す (写像のある行は消す道 `apply_delete_gated` が足す)
         if self.hist.any() {
             self.hist_note_received_delete(foreign_eid, hlc);
-        }
-        if self.hist.any()
-            && enchudb_oplog::eid_peer(foreign_eid) != self.peer_id()
-            && self.hist.gone_of((enchudb_oplog::eid_peer(foreign_eid), enchudb_oplog::eid_local(foreign_eid))).is_some()
-        {
-            self.hist_note_gone_delete(foreign_eid, hlc);
-            hist_noted = true;
         }
         // #1034: 下の写像のある枝で引いた行が、 引いた後に消えて場所を使い回されていれば (`remote_row_of` が写像を引き直して外す)、
         // 頭からもう一度 (写像の無い行の削除へ)。 回るのは、 写像を引いてから世代を読むまでの間に使い回しが重なった時だけ
@@ -32540,11 +32529,6 @@ impl Engine {
             let lww = |applied: bool| if applied { RemoteApply::Applied } else { RemoteApply::Stale };
             // #731 (段 4): もう無い自分の行 (場所を使い回した前の住人) の削除。 その行は消えている。 #915: 使い回す時に移した削除の
             // 版数より新しければ、 名前の削除の時刻を上げる
-            // 列の履歴 (sync する DB): 消えて場所を使い回した行への 2 人目の削除も、 その行の鎖に 「消えた」 を足す (場所を使い回して
-            // いない peer の `hist_note_dead_delete` と同じ答え)
-            if !hist_noted {
-                self.hist_note_gone_delete(foreign_eid, hlc);
-            }
             if owner == self.peer_id.load(std::sync::atomic::Ordering::Acquire) {
                 return lww(self.raise_gone_own_delete(enchudb_oplog::eid_local(foreign_eid), hlc));
             }
@@ -38745,11 +38729,6 @@ impl Engine {
                 if let Some(i) = ids.iter().position(|&k| k == id) {
                     ids.swap(0, i);
                 }
-                // 列の履歴 (sync する DB): 外した identity は前の住人 (消えた行)。 使い回す時に足した消えた行の表の件が届かなかった像
-                // (`gone.log` を書き出す前に落ちた) でも、 削除より前の書き込みが後で届いた時に消えた行の鎖を引ける (`prepare_reuse` と同じ)
-                if !ids.is_empty() && self.hist.any() {
-                    self.hist_note_gone_ids(&ids, prev_row, tomb);
-                }
                 self.move_stale_slot_names(&ids, slot, tomb);
                 self.retreat_removed_keys(&ids, tomb);
             }
@@ -38805,16 +38784,22 @@ impl Engine {
         match op {
             DecodedOp::Tie { eid, himo_id, value } => {
                 let hid = *himo_id as usize;
-                let Some(local) = self.replay_slot(*eid, true) else { return };
+                // #431: 辞書の番号を持つ列は、 再生で入れ直した語の番号に引き直す
+                let (value, renamed_from) = match replay.vids.get(&(*value as u32)) {
+                    Some(&v) if hid < self.himos.len() && self.uses_vocab(hid) => (u64::from(v), Some(*value)),
+                    _ => (*value, None),
+                };
+                // 語を入れ直せなかった (辞書が満杯: 番号は u32::MAX): 履歴は前の番号の entry を外さず、 偽の値の entry を足さない
+                // (レビュー 2 回目 D11)
+                let word_lost = renamed_from.is_some() && value == u64::from(u32::MAX);
+                let Some(local) = self.replay_slot(*eid, true) else {
+                    // 場所を使い回した前の住人 (他の peer の行) 宛ての自分の書き込み: cell は当てず、 履歴 (書き手の棚) にだけ足す
+                    if hid < self.himos.len() && !word_lost {
+                        self.hist_replayed_gone(enchudb_oplog::eid_local(*eid), hid, Some(value), renamed_from, hlc, false);
+                    }
+                    return;
+                };
                 if hid < self.himos.len() {
-                    // #431: 辞書の番号を持つ列は、 再生で入れ直した語の番号に引き直す
-                    let (value, renamed_from) = match replay.vids.get(&(*value as u32)) {
-                        Some(&v) if self.uses_vocab(hid) => (u64::from(v), Some(*value)),
-                        _ => (*value, None),
-                    };
-                    // 語を入れ直せなかった (辞書が満杯: 番号は u32::MAX): 履歴は前の番号の entry を外さず、 偽の値の entry を足さない
-                    // (レビュー 2 回目 D11)
-                    let word_lost = renamed_from.is_some() && value == u64::from(u32::MAX);
                     // request17 step 4: replay も版数付きで書く。 不採用 (= cell に
                     // より新しい版数が載っている、 または同じ版数で値も同じ) なら
                     // 値を戻さない — 戻すと新しい write を古い record で潰す。
@@ -38832,7 +38817,12 @@ impl Engine {
             }
             DecodedOp::Untie { eid, himo_id } => {
                 let hid = *himo_id as usize;
-                let Some(local) = self.replay_slot(*eid, false) else { return };
+                let Some(local) = self.replay_slot(*eid, false) else {
+                    if hid < self.himos.len() {
+                        self.hist_replayed_gone(enchudb_oplog::eid_local(*eid), hid, None, None, hlc, false);
+                    }
+                    return;
+                };
                 if hid < self.himos.len() {
                     self.clear_cell_local(local, *himo_id, hlc);
                     self.hist_replayed(local, enchudb_oplog::eid_local(*eid), hid, None, hlc, false);
@@ -38842,8 +38832,19 @@ impl Engine {
                 // replay は冪等でなければならない — 同じ record を二度食っても
                 // 本体が落ちる (`apply_delete_local`)。 旧実装は同値 HLC を
                 // `set_tombstone_local` で弾いて本体を残していた。
-                let Some(local) = self.replay_slot(*eid, false) else { return };
+                let Some(local) = self.replay_slot(*eid, false) else {
+                    // 前の住人 (他の peer の行) を自分で消した削除: 履歴 (宣言した sync の列の書き手の棚) にだけ足す
+                    for h in self.hist.declared() {
+                        self.hist_replayed_gone(enchudb_oplog::eid_local(*eid), h as usize, None, None, hlc, true);
+                    }
+                    return;
+                };
+                // 履歴の削除は record の行に足す (場所の最後の行が record の行より前の世代 = record の行が再生で生きないまま消える像)
+                let rec_row = enchudb_oplog::eid_local(*eid);
+                let over = (self.hist.any() && self.last_local_of_slot(local) != rec_row && self.generations().split(rec_row).0 == local).then_some((local, rec_row));
+                engine_history::REPLAY_DELETE_ROW.with(|c| c.set(over));
                 self.apply_delete_local(local, hlc);
+                engine_history::REPLAY_DELETE_ROW.with(|c| c.set(None));
                 // 履歴: 本体の cell が先に落ちていた像でも削除は在った (宣言した列ごとに、 値が残っていれば 「消えた」 を足す)
                 for h in self.hist.declared() {
                     self.hist_replayed(local, enchudb_oplog::eid_local(*eid), h as usize, None, hlc, true);
@@ -40883,20 +40884,15 @@ impl Engine {
         Ok(())
     }
 
-    /// 列の履歴を宣言した sync する DB の、 消えた行の表と削除の時刻の表を fsync する (足した件がある時だけ。 宣言の無い DB は atomic
-    /// 1 回)。 使い回しが disk に届く道ごとに、 その前に呼ぶ: 写像を外した `.eidmap` の書き出し (sidecar の書き出しの頭、 `prev.seg`
-    /// の周期を進めて門の中の使い回しを待った後。 sidecar は WAL の書き出しを待たずに届きうるので、 再生のやり直しでは戻らない像が
-    /// ある) と、 0 にした tomb.seg の書き出し (`write_out_tombs` で使い回しの門を閉じた後。 生きている印・場所の世代はその後)。
-    /// 使い回しは表に足してから門の中の効果に進む。 どちらより前の像は、 WAL に残った使い回しを再生がやり直す時に表の件を戻す
-    /// (`redo_reuse_eviction`)。
+    /// 試験用の電源断の像の点 (前は消えた行の表と削除の時刻の表を fsync した所。 他の peer の行の履歴を世界番号の棚で引くので表は
+    /// 無い: 点だけ残す)。
     #[cfg(not(target_arch = "wasm32"))]
     fn sync_gone_rows(&self) -> io::Result<()> {
-        if !self.hist.any() {
-            return Ok(());
-        }
         #[cfg(feature = "crashsim")]
-        write_out_hook::call(write_out_hook::Phase::BeforeGoneRows);
-        self.hist.gone_sync()
+        if self.hist.any() {
+            write_out_hook::call(write_out_hook::Phase::BeforeGoneRows);
+        }
+        Ok(())
     }
 
     /// #656: 書き手が書き出しの門で待った回数 (Tag / Leaf の cell を書こうとして、 その列の門が閉じていた)。 当たっているかを

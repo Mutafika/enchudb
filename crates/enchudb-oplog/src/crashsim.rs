@@ -76,8 +76,8 @@ pub enum Copied {
 
 struct State {
     page: usize,
-    /// (device, inode) ごとの控え
-    files: HashMap<(u64, u64), Pages>,
+    /// (device, inode, 作った時刻) ごとの控え ([`ident`])
+    files: HashMap<Id, Pages>,
 }
 
 /// 像の作り方。
@@ -128,9 +128,18 @@ pub fn events() -> u64 {
     EVENTS.load(Ordering::Relaxed)
 }
 
-fn identity(file: &File) -> io::Result<(u64, u64)> {
-    let md = file.metadata()?;
-    Ok((md.dev(), md.ino()))
+/// 控えの鍵: (device, inode, 作った時刻 (ns、 引けない FS では 0))。 作った時刻を足すのは、 控えのある file を [`releasing`] を通さずに
+/// 手放した時 (同じ process の他の試験が dir ごと消す / engine の道が素の `remove_file` で消す) に、 その inode の番号を引き継いだ別の
+/// file に古い控えが写らないため (写ると、 書き出していない file (例: fsync しない segment の manifest) の像が別の file の中身になる)。
+type Id = (u64, u64, u64);
+
+fn ident(md: &std::fs::Metadata) -> Id {
+    let born = md.created().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as u64);
+    (md.dev(), md.ino(), born)
+}
+
+fn identity(file: &File) -> io::Result<Id> {
+    Ok(ident(&file.metadata()?))
 }
 
 /// msync / fsync の前に写した中身 ([`copy_for_sync`])。 書き出しが成功したら [`data_synced`] に渡す。
@@ -246,7 +255,7 @@ pub fn releasing<R>(path: &Path, op: impl FnOnce() -> io::Result<R>) -> io::Resu
         return op();
     }
     let mut guard = STATE.lock().unwrap();
-    let old = std::fs::metadata(path).ok().map(|md| (md.dev(), md.ino()));
+    let old = std::fs::metadata(path).ok().map(|md| ident(&md));
     let r = op()?;
     if let (Some(id), Some(st)) = (old, guard.as_mut()) {
         st.files.remove(&id);

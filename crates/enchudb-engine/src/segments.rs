@@ -1062,11 +1062,14 @@ thread_local! {
 
 fn verify_manifest_once(dir: &Path, first: bool) -> io::Result<Option<Vec<(String, u64)>>> {
     enchudb_oplog::io_point("segments.manifest_read")?;
-    let text = match std::fs::read_to_string(manifest_path(dir)) {
+    let bytes = match std::fs::read(manifest_path(dir)) {
         Ok(t) => t,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
+    // fsync しない file: 電源断の後は中身が前の block の残りでありうる。 UTF-8 でない manifest も壊れた manifest と同じ (無い扱い)。
+    // 前は `read_to_string` の Err をそのまま返し、 DB を開けなかった
+    let Ok(text) = String::from_utf8(bytes) else { return Ok(None) };
     #[cfg(test)]
     if first && let Some(f) = AFTER_MANIFEST_READ.with(|h| h.borrow_mut().take()) {
         f();
@@ -1140,6 +1143,16 @@ mod manifest_tests {
         let err = verify_manifest(&dir).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("truncated"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// fsync しない manifest が電源断で前の block の残り (UTF-8 でない byte) になった像: 壊れた manifest と同じく検証を飛ばして開く
+    /// (前は `read_to_string` の Err を返して開けなかった)。
+    #[test]
+    fn a_manifest_that_is_not_utf8_is_skipped() {
+        let dir = scratch("not_utf8");
+        std::fs::write(manifest_path(&dir), [0xFFu8, 0xFE, 0x00, 0x80, 0x41]).unwrap();
+        assert_eq!(verify_manifest(&dir).unwrap(), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

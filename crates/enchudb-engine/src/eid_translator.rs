@@ -98,6 +98,99 @@ pub struct EidTranslator {
     /// `.eidmap` に置くため (engine の `keep_replayed_mappings`)。 普段は `None` (atomic の load 1 回で素通り)。
     journal: std::sync::Mutex<Option<Vec<Key>>>,
     journaling: std::sync::atomic::AtomicBool,
+    /// 列の履歴を宣言した sync する DB だけ: 写像の配列の鏡 ([`Mirror`])。 履歴の読み (時点 t の値・行集合) が行ごとに写像を引く所を
+    /// hash と lock なしにする。 無い DB (宣言の無い DB) は写像を変える所で `OnceLock` を 1 回読むだけ
+    mirror: std::sync::OnceLock<Box<Mirror>>,
+}
+
+/// 写像の配列の鏡 (列の履歴を宣言した sync する DB だけ、 [`EidTranslator::enable_mirror`])。 `inner` / `translated_locals` と同じ
+/// 中身を、 写像を変える所 (`inner` の write lock の下) で一緒に書く:
+/// - `rev`: この DB の場所 → 世界番号 (`peer << 32 | 書き手の番号`、 0 = 無い)。 この DB の場所は詰まっている
+/// - `fwd`: 書き手の peer → 書き手の番号 (32 bit 全部) → この DB の場所 + 1 (0 = 無い)。 peer は線形に引く (上限 [`MIRROR_PEERS`]、
+///   越えた peer は hash の写像を引く)
+///
+/// 読みは lock を取らない (atomic の load)。 写像を変えている途中を読んだ読みは、 変える前か後のどちらかを見る (lock の下で読んだ時と
+/// 同じく、 変えた直後の読みが前の写像を見ることはある)。
+pub(crate) struct Mirror {
+    rev: crate::radix::Radix<std::sync::atomic::AtomicU64>,
+    n: std::sync::atomic::AtomicUsize,
+    peers: [std::sync::atomic::AtomicU32; MIRROR_PEERS],
+    fwd: [std::sync::OnceLock<Box<crate::radix::Radix<std::sync::atomic::AtomicU32>>>; MIRROR_PEERS],
+    /// 鏡に載せられない写像があった (peer が上限を越えた / 場所が u32::MAX / peer 0 の番号 0 / memory が無い): その peer / 場所は
+    /// hash の写像を引く
+    partial: std::sync::atomic::AtomicBool,
+}
+
+/// 鏡の peer の上限 (列の履歴の棚の上限と同じ)。
+pub(crate) const MIRROR_PEERS: usize = 64;
+
+impl Mirror {
+    fn new() -> Self {
+        Mirror {
+            rev: crate::radix::Radix::new(),
+            n: std::sync::atomic::AtomicUsize::new(0),
+            peers: std::array::from_fn(|_| std::sync::atomic::AtomicU32::new(0)),
+            fwd: std::array::from_fn(|_| std::sync::OnceLock::new()),
+            partial: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    #[inline]
+    fn fwd_of(&self, peer: PeerId) -> Option<&crate::radix::Radix<std::sync::atomic::AtomicU32>> {
+        let n = self.n.load(std::sync::atomic::Ordering::Acquire);
+        (0..n).find(|&i| self.peers[i].load(std::sync::atomic::Ordering::Relaxed) == peer).and_then(|i| self.fwd[i].get().map(|b| &**b))
+    }
+
+    /// 写像を変える所 (`inner` の write lock の下 = 1 本ずつ) から: peer の表 (無ければ作る)。
+    fn fwd_or_make(&self, peer: PeerId) -> Option<&crate::radix::Radix<std::sync::atomic::AtomicU32>> {
+        if let Some(r) = self.fwd_of(peer) {
+            return Some(r);
+        }
+        let n = self.n.load(std::sync::atomic::Ordering::Acquire);
+        if n >= MIRROR_PEERS {
+            return None;
+        }
+        let _ = self.fwd[n].set(Box::new(crate::radix::Radix::new()));
+        self.peers[n].store(peer, std::sync::atomic::Ordering::Relaxed);
+        self.n.store(n + 1, std::sync::atomic::Ordering::Release);
+        self.fwd[n].get().map(|b| &**b)
+    }
+
+    /// 写像 `key` の今の中身 (`fwd` の値) を鏡に写す。
+    fn put_key(&self, key: Key, local: Option<u32>) {
+        let v = match local {
+            Some(l) if l != u32::MAX => l + 1,
+            Some(_) => {
+                self.partial.store(true, std::sync::atomic::Ordering::Release);
+                0
+            }
+            None => 0,
+        };
+        let ok = match self.fwd_of(key.0) {
+            Some(r) => r.set(key.1, v),
+            None if v == 0 => true,
+            None => self.fwd_or_make(key.0).is_some_and(|r| r.set(key.1, v)),
+        };
+        if !ok {
+            self.partial.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// 場所 `local` の逆写像の今の中身を鏡に写す。
+    fn put_local(&self, local: u32, key: Option<Key>) {
+        let v = key.map_or(0, |(p, w)| (u64::from(p) << 32) | u64::from(w));
+        if key.is_some() && v == 0 {
+            self.partial.store(true, std::sync::atomic::Ordering::Release);
+        }
+        if !self.rev.set(local, v) {
+            self.partial.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        let n = self.n.load(std::sync::atomic::Ordering::Acquire);
+        self.rev.bytes() + (0..n).filter_map(|i| self.fwd[i].get()).map(|r| r.bytes()).sum::<u64>()
+    }
 }
 
 impl Default for EidTranslator {
@@ -117,6 +210,98 @@ impl EidTranslator {
             dirty: std::sync::Mutex::new(Vec::new()),
             journal: std::sync::Mutex::new(None),
             journaling: std::sync::atomic::AtomicBool::new(false),
+            mirror: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// 列の履歴を宣言した sync する DB: 写像の配列の鏡を作る (今の写像を写し、 以後は写像を変える所で一緒に書く)。 2 回目は何もしない。
+    pub fn enable_mirror(&self) {
+        if self.mirror.get().is_some() {
+            return;
+        }
+        // 写像を変える所は全部 `inner` の write lock を取る: 握っている間に写して置けば、 置く前の変更は写しに入り、 置いた後の変更は
+        // 鏡を書く
+        let fwd = self.inner.write().unwrap();
+        let rev = self.translated_locals.read().unwrap();
+        if self.mirror.get().is_some() {
+            return;
+        }
+        let m = Mirror::new();
+        for (&key, &local) in fwd.iter() {
+            m.put_key(key, Some(local));
+        }
+        for (&local, &key) in rev.iter() {
+            m.put_local(local, Some(key));
+        }
+        let _ = self.mirror.set(Box::new(m));
+        drop((fwd, rev));
+    }
+
+    /// 鏡があるか (列の履歴を宣言した sync する DB)。
+    pub fn has_mirror(&self) -> bool {
+        self.mirror.get().is_some()
+    }
+
+    /// 鏡の memory の byte 数 (無ければ 0)。
+    pub fn mirror_bytes(&self) -> u64 {
+        self.mirror.get().map_or(0, |m| m.bytes())
+    }
+
+    /// [`Self::reverse`] の、 鏡があれば lock と hash なしで引く形 (列の履歴の読み・書き手の道)。
+    #[inline]
+    pub fn reverse_fast(&self, local: u32) -> Option<(PeerId, u32)> {
+        if let Some(m) = self.mirror.get() {
+            let v = m.rev.get(local);
+            if v != 0 {
+                return Some(((v >> 32) as PeerId, v as u32));
+            }
+            if !m.partial.load(std::sync::atomic::Ordering::Acquire) {
+                return None;
+            }
+        }
+        self.reverse(local)
+    }
+
+    /// [`Self::get`] の、 鏡があれば lock と hash なしで引く形。
+    #[inline]
+    pub fn get_fast(&self, author_peer: PeerId, foreign_local: u32) -> Option<u32> {
+        if let Some(m) = self.mirror.get() {
+            if let Some(r) = m.fwd_of(author_peer) {
+                let v = r.get(foreign_local);
+                if v != 0 {
+                    return Some(v - 1);
+                }
+            }
+            if !m.partial.load(std::sync::atomic::Ordering::Acquire) {
+                return None;
+            }
+        }
+        self.get(author_peer, foreign_local)
+    }
+
+    /// 鏡の、 書き手 `author_peer` の前向きの表 (書き手の番号 → 場所 + 1、 0 = 無い)。 鏡が無い / 載せられない写像がある時は None
+    /// (呼び手は [`Self::get_many`] を引く)。 列の履歴の時点の行集合が、 行ごとに表を引く所で使う。
+    pub(crate) fn mirror_fwd(&self, author_peer: PeerId) -> Option<Option<&crate::radix::Radix<std::sync::atomic::AtomicU32>>> {
+        let m = self.mirror.get()?;
+        if m.partial.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        Some(m.fwd_of(author_peer))
+    }
+
+    /// 写像を変えた後 (`inner` の write lock の下): key の前向きの中身を鏡へ。
+    #[inline]
+    fn mirror_key(&self, fwd: &HashMap<Key, u32>, key: Key) {
+        if let Some(m) = self.mirror.get() {
+            m.put_key(key, fwd.get(&key).copied());
+        }
+    }
+
+    /// 写像を変えた後 (`inner` の write lock の下): 場所の逆写像の中身を鏡へ。
+    #[inline]
+    fn mirror_local(&self, rev: &HashMap<u32, Key>, local: u32) {
+        if let Some(m) = self.mirror.get() {
+            m.put_local(local, rev.get(&local).copied());
         }
     }
 
@@ -170,6 +355,21 @@ impl EidTranslator {
         let local = *fwd.get(&key)?;
         let al = self.aliases.read().unwrap();
         al.get(&local).is_none_or(|keys| !has_alias(keys, key)).then_some(local)
+    }
+
+    /// [`Self::get`] を書き手 `author_peer` の番号 `foreign_locals` の全部に (lock を 1 回)。
+    pub fn get_many(&self, author_peer: PeerId, foreign_locals: &[u32]) -> Vec<Option<u32>> {
+        if let Some(m) = self.mirror.get()
+            && !m.partial.load(std::sync::atomic::Ordering::Acquire)
+        {
+            // peer の表を 1 回引く (無ければ全部 None)
+            return match m.fwd_of(author_peer) {
+                Some(r) => foreign_locals.iter().map(|&l| r.get(l).checked_sub(1)).collect(),
+                None => vec![None; foreign_locals.len()],
+            };
+        }
+        let guard = self.inner.read().unwrap();
+        foreign_locals.iter().map(|&l| guard.get(&(author_peer, l)).copied()).collect()
     }
 
     /// 既存の写像を引く。 未登録なら None。
@@ -235,6 +435,13 @@ impl EidTranslator {
                 v.push((prev, agen));
             }
         }
+        if self.mirror.get().is_some() {
+            self.mirror_key(&fwd, key);
+            self.mirror_local(&rev, local);
+            if let Some(old_local) = old {
+                self.mirror_local(&rev, old_local);
+            }
+        }
         drop((fwd, rev, al));
         // #560: この key と、 この local の前の逆写像の key の中身が変わった
         self.mark_dirty(key);
@@ -263,7 +470,8 @@ impl EidTranslator {
         let mut fwd = self.inner.write().unwrap();
         let mut rev = self.translated_locals.write().unwrap();
         let mut al = self.aliases.write().unwrap();
-        if let Some(old) = fwd.insert(key, local)
+        let prior = fwd.insert(key, local);
+        if let Some(old) = prior
             && old != local
         {
             if rev.get(&old) == Some(&key) {
@@ -276,6 +484,13 @@ impl EidTranslator {
             match v.iter_mut().find(|(k, _)| *k == key) {
                 Some(e) => e.1 = agen,
                 None => v.push((key, agen)),
+            }
+        }
+        if self.mirror.get().is_some() {
+            self.mirror_key(&fwd, key);
+            // 前に key が指していた場所の逆写像を外したかもしれない
+            if let Some(old) = prior {
+                self.mirror_local(&rev, old);
             }
         }
         drop((fwd, rev, al));
@@ -299,6 +514,7 @@ impl EidTranslator {
         }
         fwd.remove(&key);
         drop_alias(&mut al, old, key);
+        self.mirror_key(&fwd, key);
         drop((fwd, rev, al));
         true
     }
@@ -498,6 +714,12 @@ impl EidTranslator {
                 }
             }
         }
+        if let Some(m) = self.mirror.get() {
+            m.put_local(local, None);
+            for &key in &out {
+                self.mirror_key(&fwd, key);
+            }
+        }
         drop(fwd);
         // #560: 外した key の中身が変わった
         for &key in &out {
@@ -532,6 +754,12 @@ impl EidTranslator {
             });
             if v.is_empty() {
                 al.remove(&local);
+            }
+        }
+        if let Some(m) = self.mirror.get() {
+            m.put_local(local, None);
+            for &key in &out {
+                self.mirror_key(&fwd, key);
             }
         }
         drop((fwd, al));
@@ -758,6 +986,68 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// 列の履歴の写像の鏡: 写像を変える 5 つの所 (`insert` / `alias` / `unalias` / `remove_local` / `remove_local_below`) を小さな
+    /// key と場所の空間で乱数で並べ、 操作ごとに鏡の答え (`get_fast` / `reverse_fast`) が hash の写像 (`get` / `reverse`) と同じ。
+    /// 別名を張り替える (前の場所の逆写像が外れる) 所と、 別名を外す所 (束ねを解く・開く時の後始末) も通る。
+    #[test]
+    fn mirror_answers_like_the_map() {
+        let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n) as u32
+        };
+        let (mut aliased_over, mut unaliased) = (0, 0);
+        for round in 0..300 {
+            let t = EidTranslator::new();
+            // 半分は途中で鏡を作る (作る前の写像を写す)
+            let late = round % 2 == 1;
+            if !late {
+                t.enable_mirror();
+            }
+            for step in 0..60 {
+                if late && step == 20 {
+                    t.enable_mirror();
+                }
+                let (peer, fl, local) = (1 + next(2), next(5), next(6));
+                let op = next(5);
+                match op {
+                    0 => t.insert(peer, fl, local, 0),
+                    1 => {
+                        if t.reverse(t.get(peer, fl).unwrap_or(u32::MAX)) == Some((peer, fl)) && t.get(peer, fl) != Some(local) {
+                            aliased_over += 1;
+                        }
+                        t.alias(peer, fl, local, 0)
+                    }
+                    2 => {
+                        if t.unalias(peer, fl) {
+                            unaliased += 1;
+                        }
+                    }
+                    3 => {
+                        let _ = t.remove_local(local);
+                    }
+                    _ => {
+                        let _ = t.remove_local_below(local, next(3));
+                    }
+                }
+                if !t.has_mirror() {
+                    continue;
+                }
+                for p in 1..=2 {
+                    for f in 0..5 {
+                        assert_eq!(t.get_fast(p, f), t.get(p, f), "round {round} step {step} op {op}: 前向きの鏡 ({p}, {f})");
+                    }
+                }
+                for l in 0..6 {
+                    assert_eq!(t.reverse_fast(l), t.reverse(l), "round {round} step {step} op {op}: 逆向きの鏡 {l}");
+                }
+            }
+        }
+        assert!(aliased_over > 0 && unaliased > 0, "前提: 逆写像を別名に張り替えた / 別名を外した ({aliased_over} / {unaliased})");
     }
 
     /// #993 / #994: 別名は張った時に渡した世代 (指す行の世代) を持ち、 snapshot に出る。 張り直すと世代も替わる。

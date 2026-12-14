@@ -25,8 +25,23 @@
 //!   行集合は入れた entry の前後の差分だけを直す (log には外す件 `DECK_UNDIFFS`)。 並びは捨てない
 //! - 遅れて届いた削除より後の時刻の、 同じ identity の削除でない entry は外す (削除優先: 削除が先に届いた peer では捨てた書き込み)。
 //!   削除より前の時刻の書き込みが削除の後に届いた時は、 消えた行の鎖に入れる (`Engine::hist_note_unapplied`)。 場所が次の住人の
-//!   物なら、 糸なしの entry に `PEND` を立てて鎖の頭にしない (繋ぎ直しは今の住人を頭に保つ)。 場所を使い回した他の peer の消えた
-//!   行は [`GoneRows`] (`hist/gone.log`) で引く。 2 人以上が別々に消した行の一番古い削除は [`DeleteTimes`] (`hist/dels.log`) で引く
+//!   物なら、 糸なしの entry に `PEND` を立てて鎖の頭にしない (繋ぎ直しは今の住人を頭に保つ)
+//! - 他の peer の行は、 書き手の peer ごとの棚 ([`HistCol::lane_or_make`]、 同じ形の列、 場所 = identity = 書き手の番号 (世代 |
+//!   場所、 32 bit 全部)) に置く (`{db}/hist/lane-PPPPPPPP/hist/`): 世界番号で引くので、 消えた行・削除だけ届いた行・この DB の場所を
+//!   使い回した後も同じ棚。 書き手の番号は飛び飛びなので、 棚の heads は払い出した順に詰めて置き、 番号から 3 段の配列で引く (memory と
+//!   file は触った行の数に比例)。 削除は宣言した sync の列の全部の棚に足し (値の無い列も)、 削除だけの鎖は読みで 「何も無い」。 一番
+//!   古い削除は棚の削除の entry で引く
+//! - 自分の行は場所の配列のまま。 この DB の番号 ↔ 世界番号は写像 (`EidTranslator`) を引くが、 列の履歴を宣言した sync する DB は写像の
+//!   配列の鏡を持ち、 lock と hash なしで引く
+//! - 0.41 の DB (他の peer の行を場所の配列と `hist/gone.log` / `hist/dels.log` で引いた、 file v17) は、 書き手で開く時に棚へ移して
+//!   v18 にする (`Engine::hist_move_to_lanes`)。 移せないのは、 0.41 が使い回しを記録していなかった場所の前の住人 (2 回使い回した
+//!   場所の前の前の住人で `gone.log` に無い行): 場所の配列に残り、 この DB の番号で読めるが世界番号では引けない
+//! - 場所を使い回した後に落ちた像の WAL の再生: 場所の前の住人 (他の peer の行) 宛ての自分の record (書き込み・削除) は、 cell には
+//!   当てず (`replay_slot`)、 世界番号を場所の前の住人の記録 (`prev.seg`) から引いて書き手の棚に足す (`Engine::hist_replayed_gone`)
+//! - 塞いでいない窓: 本体を書き出す前 (同じ書き出しの窓) に同じ場所を 2 回使い回し、 その前の前の住人 (他の peer の行) への自分の
+//!   書き込みの entry が disk に届く前に落ちると、 WAL の再生はその書き込みの世界番号を引けない (場所の前の住人の記録 `prev.seg` は
+//!   場所ごとに最後の使い回し 1 件)。 その entry は世界番号の読みに入らない (場所の今の住人が自分の行なら場所の配列に入り、 この DB の
+//!   古い番号で読める。 他の peer の行なら履歴に入らない)
 //! - 名前で束ねた行: 消える側の identity の entry を残る側の鎖へ写し ([`HistCol::note_copy`]、 確定の線以下も)、 消える側は外す
 //!   ([`HistCol::void_identity`])
 //! - 確定済みの線 [`HistCol::fixed`] = max(始まり, 全 peer が受け取り済みの線)。 これ以下の時刻の entry は足さない (勝った書き込みは
@@ -195,6 +210,12 @@ pub mod flag {
     pub const LAZY: u32 = 0x01;
 }
 
+/// 削除優先の守り ([`HistCol::plan`]) を通さない entry: 宣言の時の値 (始まりちょうど)。
+#[inline]
+fn absent_delete_ok(extra: u32) -> bool {
+    extra & flag::BASE != 0
+}
+
 /// HLC を時刻に詰める: wall ms << 20 | logical (logical は 2^20 未満に切る。 1 ms に 100 万回は書かない)。
 pub fn pack(h: enchudb_oplog::Hlc) -> u64 {
     (h.wall << 20) | u64::from(h.logical.min((1 << 20) - 1))
@@ -324,8 +345,11 @@ struct Heads {
     chunks: Box<[AtomicPtr<u8>]>,
     /// 塊を作るのは 1 本ずつ
     grow: Mutex<()>,
-    /// 触った場所の上限 + 1
+    /// 触った場所の上限 + 1 (詰めた heads は払い出した詰めた場所の数)
     hi: AtomicU64,
+    /// 他の peer の行の棚: 場所 (書き手の番号、 32 bit 全部) → 詰めた場所 + 1。 書き手の番号は飛び飛びなので、 heads は払い出した順に
+    /// 詰めて置き、 番号から引く (触っていない番号の塊は memory も file も取らない)。 本体の列は None (場所がそのまま詰めた場所)
+    index: Option<Box<crate::radix::Radix<std::sync::atomic::AtomicU32>>>,
     /// Windows: 塊の anon の map (落とすと返る)
     #[cfg(windows)]
     maps: Mutex<Vec<memmap2::MmapMut>>,
@@ -341,11 +365,12 @@ const CHUNK_BYTES: usize = (CHUNK_SLOTS as usize) * HEAD;
 
 impl Heads {
     #[cfg(not(target_arch = "wasm32"))]
-    fn new() -> io::Result<Heads> {
+    fn new(indexed: bool) -> io::Result<Heads> {
         Ok(Heads {
             chunks: (0..(1u64 << (32 - CHUNK_SHIFT))).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect(),
             grow: Mutex::new(()),
             hi: AtomicU64::new(0),
+            index: indexed.then(|| Box::new(crate::radix::Radix::new())),
             #[cfg(windows)]
             maps: Mutex::new(Vec::new()),
         })
@@ -353,7 +378,7 @@ impl Heads {
 
     /// wasm は履歴を持てない (置き場は DB の隣の file)。 宣言は断る。
     #[cfg(target_arch = "wasm32")]
-    fn new() -> io::Result<Heads> {
+    fn new(_indexed: bool) -> io::Result<Heads> {
         Err(io::Error::new(io::ErrorKind::Unsupported, "history is not supported on this platform (it keeps files next to the DB)"))
     }
 
@@ -460,6 +485,19 @@ impl Heads {
             self.chunks[c].store(p, Ordering::Release);
         }
         self.hi.store(used, Ordering::Release);
+        // 詰めた heads: 番号 → 詰めた場所を、 置いた場所の写し (identity = 棚の場所) から作り直す (空の場所は飛ばす)
+        if let Some(ix) = &self.index {
+            for d in 0..used as u32 {
+                let Some(p) = self.dense_ptr(d) else { continue };
+                if unsafe { AtomicU64::from_ptr(p as *mut u64) }.load(Ordering::Relaxed) == NONE {
+                    continue;
+                }
+                let w = unsafe { std::ptr::read(p.add(H_EID) as *const u32) };
+                if !ix.set(w, d + 1) {
+                    return None;
+                }
+            }
+        }
         Some(got)
     }
 
@@ -494,28 +532,95 @@ impl Heads {
                 unsafe { std::ptr::write_bytes(p, 0, CHUNK_BYTES) };
             }
         }
+        if let Some(ix) = &self.index {
+            ix.clear();
+        }
         self.hi.store(0, Ordering::Release);
     }
 
-    /// 読み手: 場所 `slot` (塊が無ければ None = 空)。
+    /// 詰めた場所 `d` (塊が無ければ None)。
     #[inline]
-    fn slot_ptr(&self, slot: u32) -> Option<*mut u8> {
-        let p = self.chunks[(slot >> CHUNK_SHIFT) as usize].load(Ordering::Acquire);
-        (!p.is_null()).then(|| unsafe { p.add((u64::from(slot) & (CHUNK_SLOTS - 1)) as usize * HEAD) })
+    fn dense_ptr(&self, d: u32) -> Option<*mut u8> {
+        let p = self.chunks[(d >> CHUNK_SHIFT) as usize].load(Ordering::Acquire);
+        (!p.is_null()).then(|| unsafe { p.add((u64::from(d) & (CHUNK_SLOTS - 1)) as usize * HEAD) })
     }
 
-    /// 書く側: 場所 `slot` (塊が無ければ作る)。 作れなければ Err (memory が無い)。
-    fn slot_ptr_mut(&self, slot: u32) -> io::Result<*mut u8> {
-        if let Some(p) = self.slot_ptr(slot) {
+    /// 読み手: 場所 `slot` (塊が無ければ None = 空)。 本体の列 (索引なし) は前と同じ道 (分かれ 1 つ)。
+    #[inline(always)]
+    fn slot_ptr(&self, slot: u32) -> Option<*mut u8> {
+        match &self.index {
+            None => self.dense_ptr(slot),
+            Some(ix) => self.slot_ptr_indexed(ix, slot),
+        }
+    }
+
+    #[inline(never)]
+    fn slot_ptr_indexed(&self, ix: &crate::radix::Radix<std::sync::atomic::AtomicU32>, slot: u32) -> Option<*mut u8> {
+        match ix.get(slot) {
+            0 => None,
+            d => self.dense_ptr(d - 1),
+        }
+    }
+
+    /// 詰めた場所 `d` (塊が無ければ作る)。
+    #[inline]
+    fn dense_ptr_mut(&self, d: u32) -> io::Result<*mut u8> {
+        if let Some(p) = self.dense_ptr(d) {
             return Ok(p);
         }
+        self.grow_chunk(d)
+    }
+
+    #[cold]
+    fn grow_chunk(&self, d: u32) -> io::Result<*mut u8> {
         let _g = self.grow.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(p) = self.slot_ptr(slot) {
+        if let Some(p) = self.dense_ptr(d) {
             return Ok(p);
         }
         let p = self.anon_chunk()?;
-        self.chunks[(slot >> CHUNK_SHIFT) as usize].store(p, Ordering::Release);
-        Ok(self.slot_ptr(slot).expect("chunk"))
+        self.chunks[(d >> CHUNK_SHIFT) as usize].store(p, Ordering::Release);
+        Ok(self.dense_ptr(d).expect("chunk"))
+    }
+
+    /// 書く側: 場所 `slot` (塊が無ければ作る)。 作れなければ Err (memory が無い)。 詰めた heads は、 番号に詰めた場所が無ければ
+    /// 次の詰めた場所を払い出して番号に載せる (載せ合いに負けた払い出しは空のまま残る: 開き直すと詰め直す)。
+    #[inline(always)]
+    fn slot_ptr_mut(&self, slot: u32) -> io::Result<*mut u8> {
+        match &self.index {
+            None => self.dense_ptr_mut(slot),
+            Some(ix) => self.slot_ptr_mut_indexed(ix, slot),
+        }
+    }
+
+    #[inline(never)]
+    fn slot_ptr_mut_indexed(&self, ix: &crate::radix::Radix<std::sync::atomic::AtomicU32>, slot: u32) -> io::Result<*mut u8> {
+        if let Some(p) = self.slot_ptr(slot) {
+            return Ok(p);
+        }
+        let oom = || io::Error::new(io::ErrorKind::OutOfMemory, "history: cannot grow the heads index");
+        let cell = ix.cell_mut(slot).ok_or_else(oom)?;
+        let d = self.hi.fetch_add(1, Ordering::AcqRel);
+        if d >= u64::from(u32::MAX) {
+            return Err(oom());
+        }
+        let p = self.dense_ptr_mut(d as u32)?;
+        match crate::radix::Word::cas(cell, 0, d as u32 + 1) {
+            Ok(_) => Ok(p),
+            Err(cur) => self.dense_ptr(cur - 1).ok_or_else(oom),
+        }
+    }
+
+    /// 書いた場所 `slot` を 「触った場所の上限」 に数える (詰めた heads は払い出しで数える)。
+    #[inline]
+    fn touch(&self, slot: u32) {
+        if self.index.is_none() && self.hi.load(Ordering::Relaxed) <= u64::from(slot) {
+            self.hi.fetch_max(u64::from(slot) + 1, Ordering::AcqRel);
+        }
+    }
+
+    /// 番号 → 詰めた場所の索引の memory (本体の列は 0)。
+    fn index_bytes(&self) -> u64 {
+        self.index.as_ref().map_or(0, |ix| ix.bytes())
     }
 }
 
@@ -528,6 +633,18 @@ impl Drop for Heads {
             }
         }
     }
+}
+
+/// log の file `p` に `b` を書き足して書き出す (`sync_data`)。 電源断の模擬 (feature `crashsim`) では書き出した中身を控える (控えないと
+/// 像で書き足しが消え、 本物の電源断より悲観的な像になる: 「繋ぎ直した」 の印が消えて開く道が古い heads を信じた)。
+fn append_synced(p: &Path, b: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new().append(true).open(p)?;
+    f.write_all(b)?;
+    f.sync_data()?;
+    #[cfg(all(feature = "crashsim", unix))]
+    enchudb_oplog::crashsim::file_synced(p);
+    Ok(())
 }
 
 /// file を消す。 電源断の模擬 (feature `crashsim`) では消す file の控えを捨てる (Linux は空いた inode の番号をすぐ次に作った file に
@@ -646,6 +763,12 @@ mod wasm {
             match self.0 {}
         }
     }
+}
+
+/// 0.41 の `hist/gone.log` / `hist/dels.log` の 1 件 (32 B) の検査 (末尾 4 B = 前 28 B の和 | 1)。 棚へ移す道 (`Engine::hist_move_to_lanes`)
+/// が読む。
+pub fn legacy_record_ok(r: &[u8]) -> bool {
+    r.len() == 32 && u32::from_le_bytes(r[28..32].try_into().unwrap()) == ((sum64(&r[..28]) as u32) | 1)
 }
 
 /// 差分の並びの表の hash (値は u64 そのもの。 SipHash は書き手の道に重い)。
@@ -890,12 +1013,186 @@ pub struct HistCol {
     trim_done: AtomicU64,
     /// 古い区間を捨てる走査が止まった区間 (残した最初の区間) の時刻の最大。 線がそこへ届くまで捨て直さない (区間を毎回なめない)
     trim_block: AtomicU64,
+    /// sync する DB の列: 他の peer の行の棚 (書き手の peer ごとの列、 [`Lanes`])。 本体の列だけが持つ (宣言の無い DB / sync しない
+    /// 列は作らない)
+    lanes: OnceLock<Box<Lanes>>,
+    /// 棚の列なら書き手の peer (本体の列は 0)。 棚の場所 = identity = 書き手の番号 ([`Self::lane_slot`])
+    lane_peer: u32,
+}
+
+/// sync する DB の列の、 他の peer の行の棚: 書き手の peer → 列 (同じ形の [`HistCol`]、 場所 = 書き手の場所、 identity = 書き手の番号)。
+/// 他の peer の行の履歴を、 この DB の場所 (使い回される) でなく世界番号 (書き手の peer, 書き手の番号) で引く: 消えた行・削除だけ
+/// 届いた行・場所を使い回した後も同じ棚。 棚の数に上限は無い (ホストは書き手の数を決められない): peer → 足した順の番号、 番号 → 棚の
+/// どちらも 4 段 (8 bit ずつ) の疎な配列で引く (hash なし、 読みは lock を取らない)。 足すのは 1 本ずつ (`grow`)、 足した後は変えない。
+struct Lanes {
+    n: std::sync::atomic::AtomicUsize,
+    /// 書き手の peer → 足した順の番号 + 1
+    by_peer: Sparse<u32>,
+    /// 足した順の番号 → 棚
+    cols: Sparse<HistCol>,
+    grow: Mutex<()>,
+}
+
+impl Lanes {
+    fn new() -> Self {
+        Lanes { n: std::sync::atomic::AtomicUsize::new(0), by_peer: Sparse::new(), cols: Sparse::new(), grow: Mutex::new(()) }
+    }
+
+    #[inline]
+    fn find(&self, peer: u32) -> Option<&HistCol> {
+        let i = *self.by_peer.get(peer)?;
+        self.cols.get(i - 1)
+    }
+
+    fn all(&self) -> impl Iterator<Item = &HistCol> {
+        let n = self.n.load(Ordering::Acquire);
+        (0..n as u32).filter_map(|i| self.cols.get(i))
+    }
+
+    /// 足す (`grow` の lock の下)。 番号の空間 (u32) を使い切った時だけ Err。
+    fn push(&self, peer: u32, col: HistCol) -> io::Result<&HistCol> {
+        let n = self.n.load(Ordering::Acquire);
+        let Ok(i) = u32::try_from(n) else {
+            return Err(io::Error::other("history: the per-peer shelves ran out of numbers"));
+        };
+        if i == u32::MAX {
+            return Err(io::Error::other("history: the per-peer shelves ran out of numbers"));
+        }
+        let c = self.cols.put(i, Box::new(col));
+        self.by_peer.put(peer, Box::new(i + 1));
+        self.n.store(n + 1, Ordering::Release);
+        Ok(c)
+    }
+}
+
+/// u32 → `T` の疎な表 (4 段 × 8 bit、 段は最初に置く時に作る)。 読みは lock を取らない (atomic の load 4 回)。 置くのは 1 本ずつ
+/// (呼び手の lock の下)、 置いた値は変えない・落とすまで返さない (表が持つ)。 触った番号の道の段だけ memory を取る (1 段 2 KiB)。
+struct Sparse<T> {
+    root: Box<SparseNode>,
+    _own: std::marker::PhantomData<Box<T>>,
+}
+
+type SparseNode = [std::sync::atomic::AtomicPtr<u8>; 256];
+
+unsafe impl<T: Send + Sync> Send for Sparse<T> {}
+unsafe impl<T: Send + Sync> Sync for Sparse<T> {}
+
+fn sparse_node() -> Box<SparseNode> {
+    Box::new(std::array::from_fn(|_| std::sync::atomic::AtomicPtr::new(std::ptr::null_mut())))
+}
+
+impl<T> Sparse<T> {
+    fn new() -> Self {
+        Sparse { root: sparse_node(), _own: std::marker::PhantomData }
+    }
+
+    #[inline]
+    fn get(&self, k: u32) -> Option<&T> {
+        let mut n: &SparseNode = &self.root;
+        for sh in [24u32, 16, 8] {
+            let p = n[((k >> sh) & 0xff) as usize].load(Ordering::Acquire);
+            if p.is_null() {
+                return None;
+            }
+            n = unsafe { &*(p as *const SparseNode) };
+        }
+        let p = n[(k & 0xff) as usize].load(Ordering::Acquire);
+        (!p.is_null()).then(|| unsafe { &*(p as *const T) })
+    }
+
+    /// 置く (呼び手の lock の下で 1 本ずつ。 既に在れば今の値を返して `v` は捨てる)。
+    fn put(&self, k: u32, v: Box<T>) -> &T {
+        let mut n: &SparseNode = &self.root;
+        for sh in [24u32, 16, 8] {
+            let slot = &n[((k >> sh) & 0xff) as usize];
+            let mut p = slot.load(Ordering::Acquire);
+            if p.is_null() {
+                p = Box::into_raw(sparse_node()) as *mut u8;
+                slot.store(p, Ordering::Release);
+            }
+            n = unsafe { &*(p as *const SparseNode) };
+        }
+        let slot = &n[(k & 0xff) as usize];
+        let cur = slot.load(Ordering::Acquire);
+        if !cur.is_null() {
+            return unsafe { &*(cur as *const T) };
+        }
+        let p = Box::into_raw(v);
+        slot.store(p as *mut u8, Ordering::Release);
+        unsafe { &*p }
+    }
+}
+
+impl<T> Drop for Sparse<T> {
+    fn drop(&mut self) {
+        fn walk<T>(n: &SparseNode, depth: u32) {
+            for s in n.iter() {
+                let p = s.swap(std::ptr::null_mut(), Ordering::AcqRel);
+                if p.is_null() {
+                    continue;
+                }
+                if depth == 3 {
+                    drop(unsafe { Box::from_raw(p as *mut T) });
+                } else {
+                    let child = unsafe { Box::from_raw(p as *mut SparseNode) };
+                    walk::<T>(&child, depth + 1);
+                }
+            }
+        }
+        walk::<T>(&self.root, 0);
+    }
+}
+
+fn lane_dir(dir: &Path, peer: u32) -> PathBuf {
+    dir.join("hist").join(format!("lane-{peer:08x}"))
+}
+
+/// 棚を作る途中の一時の dir (列ごと、 [`HistCol::lane_or_make`])。
+fn lane_tmp_dir(dir: &Path, peer: u32, hid: u16) -> PathBuf {
+    dir.join("hist").join(format!("lane-{peer:08x}.new-{hid:04x}"))
+}
+
+/// 棚 `d` の entry の file の header が届いていない (先頭の header が 0 / file が短い) か。
+fn lane_header_unwritten(d: &Path, hid: u16) -> bool {
+    match std::fs::read(entry_path(d, hid)) {
+        Ok(b) => b.len() < HEADER || b[..HEADER].iter().all(|&x| x == 0),
+        Err(_) => false,
+    }
+}
+
+fn write_all_at(f: &std::fs::File, buf: &[u8], off: u64) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        f.write_all_at(buf, off)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let mut done = 0usize;
+        while done < buf.len() {
+            let n = f.seek_write(&buf[done..], off + done as u64)?;
+            if n == 0 {
+                return Err(io::Error::new(io::ErrorKind::WriteZero, "short write"));
+            }
+            done += n;
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (f, buf, off);
+        Err(io::Error::other("unsupported"))
+    }
 }
 
 /// header の欄 (0.40.0 では 0): 全 peer が受け取り済みの線 / 古い履歴を捨てる求め / 取り直しで進めた始まり (どれも `pack` した時刻)。
 const H_LINE: usize = 128;
 const H_TRIM_REQ: usize = 136;
 const H_RESTART: usize = 144;
+/// sync する DB の列: 他の peer の行を書き手の棚に置く形 (1)。 0.41 の列 (0) は他の peer の行を場所の配列に置いた: 開く時に棚へ移す
+/// (`Engine::hist_move_to_lanes`)。 sync しない列は書かない (file を変えない)
+const H_LANES: usize = 152;
 
 impl Drop for HistCol {
     fn drop(&mut self) {
@@ -1401,6 +1698,8 @@ impl Trimmed {
             let mut f = std::fs::File::create(&tmp)?;
             f.write_all(&b)?;
             f.sync_all()?;
+            #[cfg(all(feature = "crashsim", unix))]
+            enchudb_oplog::crashsim::file_synced(&tmp);
         }
         before_rename();
         rename_released(&tmp, &base_path(dir, hid))?;
@@ -1445,13 +1744,18 @@ impl HistCol {
 
     /// 区間の大きさ (entry 2^`shift` 件) を決めて作る。
     pub fn create_with(dir: &Path, hid: u16, horizon: u64, slots: u32, shift: u32) -> io::Result<Self> {
+        Self::create_in(dir, hid, horizon, slots, shift, false)
+    }
+
+    /// `lane`: 他の peer の行の棚 (heads を詰めて置き、 書き手の番号から引く)。
+    fn create_in(dir: &Path, hid: u16, horizon: u64, slots: u32, shift: u32, lane: bool) -> io::Result<Self> {
         let shift = shift.clamp(MIN_SECTION_SHIFT, 31);
         std::fs::create_dir_all(dir.join("hist"))?;
         Self::remove_files(dir, hid);
         let meta = SegmentMap::create(&entry_path(dir, hid), HEADER, HEADER)?;
         // heads は塊を最初に書く時に作る (宣言の後に engine の枠が伸びても (`grow_entity_cap`) どの場所も heads を持つ)
         let _ = slots;
-        let heads = Heads::new()?;
+        let heads = Heads::new(lane)?;
         let c = HistCol::new(dir, hid, meta, shift, heads, horizon, false);
         c.write_header(0);
         c.meta.flush(0, HEADER)?;
@@ -1470,9 +1774,13 @@ impl HistCol {
     /// 開く。 header が読めなければ Err (呼び手は宣言を捨てる)。 土台の file があれば読み、 その境より前の区間の file (捨てる途中で
     /// 落ちた残り) を消す。
     pub fn open(dir: &Path, hid: u16, slots: u32, readonly: bool) -> io::Result<Self> {
+        Self::open_in(dir, hid, slots, readonly, false)
+    }
+
+    fn open_in(dir: &Path, hid: u16, slots: u32, readonly: bool, lane: bool) -> io::Result<Self> {
         let meta = SegmentMap::open(&entry_path(dir, hid), HEADER, readonly)?;
         let _ = slots;
-        let heads = Heads::new()?;
+        let heads = Heads::new(lane)?;
         if meta.committed() < HEADER {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "hist: short header"));
         }
@@ -1643,6 +1951,8 @@ impl HistCol {
             trim_req: AtomicU64::new(0),
             trim_done: AtomicU64::new(0),
             trim_block: AtomicU64::new(0),
+            lanes: OnceLock::new(),
+            lane_peer: 0,
         }
     }
 
@@ -1650,6 +1960,265 @@ impl HistCol {
     /// entry は値の行集合を差分で直す。 sync しない列にした時は何も変えない (sync を外す道は無い)。
     pub fn set_sync(&self, on: bool) {
         self.sync.store(on, Ordering::Release);
+        for l in self.lanes() {
+            l.set_sync(on);
+        }
+    }
+
+    // ─── 他の peer の行の棚 ([`Lanes`]) ───
+
+    /// 書き手 `peer` の棚 (無ければ None)。
+    #[inline]
+    pub fn lane(&self, peer: u32) -> Option<&HistCol> {
+        self.lanes.get()?.find(peer)
+    }
+
+    /// 棚を全部 (集めずに回す: 書き出しと裏の係が周ごとに呼ぶ)。
+    pub fn lanes(&self) -> impl Iterator<Item = &HistCol> + '_ {
+        self.lanes.get().into_iter().flat_map(|l| l.all())
+    }
+
+    /// 棚の列なら書き手の peer (本体は 0)。
+    pub fn lane_peer(&self) -> u32 {
+        self.lane_peer
+    }
+
+    /// 書き手 `peer` の棚 (無ければ作る: 始まり・線・求めは本体と同じ)。 作る順: 一時の dir (`hist/lane-PPPPPPPP.new-HHHH/`、 棚の dir は
+    /// 宣言した列で共有するので列ごと) に file を作って header を書き出し (msync)、 file を棚の dir へ rename する。 entry の file (開く道が
+    /// 棚が在ると見る印) は最後に rename するので、 棚の名前で見えた時には header が disk に在る (header の届いていない棚の file を開く像を
+    /// 作らない)。 その後に棚の dir (中の `hist/`、 棚、 本体の `hist/`) を fsync する。 一時の dir の残りは開く時に消す。
+    pub fn lane_or_make(&self, peer: u32) -> io::Result<&HistCol> {
+        if let Some(l) = self.lane(peer) {
+            return Ok(l);
+        }
+        if self.readonly || self.lane_peer != 0 {
+            return Err(io::Error::other("history: no shelf"));
+        }
+        let lanes = self.lanes.get_or_init(|| Box::new(Lanes::new()));
+        let _g = lanes.grow.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(l) = lanes.find(peer) {
+            return Ok(l);
+        }
+        let d = lane_dir(&self.dir, peer);
+        let tmp = lane_tmp_dir(&self.dir, peer, self.hid);
+        let _ = std::fs::remove_dir_all(&tmp);
+        {
+            let c = HistCol::create_in(&tmp, self.hid, self.horizon(), 0, self.shift, true)?;
+            c.advance_line(self.line());
+            c.request_trim(self.trim_request());
+            c.meta.flush(0, HEADER)?;
+        }
+        std::fs::create_dir_all(d.join("hist"))?;
+        // この列の前の残り (entry の file の無い棚: 開く道は拾わない) を消してから、 entry の file を最後に
+        Self::remove_files(&d, self.hid);
+        let entry = entry_path(&tmp, self.hid);
+        let mut names: Vec<PathBuf> = std::fs::read_dir(tmp.join("hist"))?.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| *p != entry).collect();
+        names.push(entry);
+        for f in names {
+            let Some(name) = f.file_name() else { continue };
+            rename_released(&f, &d.join("hist").join(name))?;
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+        // 棚の dir の項目が、 後で書き出す棚の entry より先に disk に届く (届かないと、 entry を書き出して WAL の checkpoint が進んだ後の
+        // 電源断で棚ごと戻り、 再生も足し直さない)。 I/O の点は試験が順を見る
+        #[cfg(not(target_arch = "wasm32"))]
+        for x in [d.join("hist"), d.clone(), self.dir.join("hist")] {
+            crate::db_files::sync_dir_plain(&x, "hist.lane_dir_sync")?;
+        }
+        let mut c = HistCol::open_in(&d, self.hid, 0, false, true)?;
+        c.lane_peer = peer;
+        c.set_sync(self.is_sync());
+        c.top.fetch_max(self.horizon(), Ordering::AcqRel);
+        c.finish_open(Self::lane_slot)?;
+        lanes.push(peer, c)
+    }
+
+    /// 開く時 (本体を開いた後): 棚の dir (`hist/lane-PPPPPPPP/`) を開く。 作る途中の一時の dir (`lane-PPPPPPPP.new-HHHH`) は消す (書き手)。
+    ///
+    /// 棚の entry の file の header が届いていない (0 / 短い) 棚は、 その棚だけ header を本体の列から作り直し (始まり・線・求め・区間の
+    /// 大きさは本体と同じ)、 entry から鎖を全部繋ぎ直す (entry が無ければ空の棚)。 本体と他の棚は巻き込まない。 header が 0 でなく壊れて
+    /// いる (magic・版・列の番号が合わない) 棚は、 自分の書いた順の電源断では作られない像 (disk の壊れ) なので作り直さず Err
+    /// (呼び手は列を開けない時と同じに扱う)。 readonly は作り直せないので Err。
+    pub fn open_lanes(&self) -> io::Result<()> {
+        let Ok(rd) = std::fs::read_dir(self.dir.join("hist")) else { return Ok(()) };
+        let mut found: Vec<u32> = Vec::new();
+        for ent in rd.flatten() {
+            let name = ent.file_name();
+            let Some(hex) = name.to_str().and_then(|n| n.strip_prefix("lane-")) else { continue };
+            if let Some((h, col)) = hex.split_once(".new-") {
+                // 作る途中の一時の dir (この列の物だけ消す: 他の列の棚を作っている途中ではない。 開く道は書き手が居ない)
+                if !self.readonly && u32::from_str_radix(h, 16).is_ok() && u16::from_str_radix(col, 16) == Ok(self.hid) {
+                    let _ = std::fs::remove_dir_all(ent.path());
+                }
+                continue;
+            }
+            let Ok(peer) = u32::from_str_radix(hex, 16) else { continue };
+            if entry_path(&ent.path(), self.hid).exists() {
+                found.push(peer);
+            }
+        }
+        found.sort_unstable();
+        if found.is_empty() {
+            return Ok(());
+        }
+        let lanes = self.lanes.get_or_init(|| Box::new(Lanes::new()));
+        let _g = lanes.grow.lock().unwrap_or_else(|p| p.into_inner());
+        for peer in found {
+            if lanes.find(peer).is_some() {
+                continue;
+            }
+            let d = lane_dir(&self.dir, peer);
+            let mut c = match HistCol::open_in(&d, self.hid, 0, self.readonly, true) {
+                Ok(c) => c,
+                Err(e) if e.kind() == io::ErrorKind::InvalidData && !self.readonly && lane_header_unwritten(&d, self.hid) => {
+                    eprintln!("warning: history of himo {}: the shelf of peer {peer:08x} has no header on disk (a crash while making it); rebuilding its header and relinking its entries", self.hid);
+                    self.rebuild_lane_header(&d)?;
+                    let c = HistCol::open_in(&d, self.hid, 0, false, true)?;
+                    // heads・差分の log は header と別に届いた物: 信じずに entry から全部を繋ぎ直す (`finish_open`)
+                    c.restored_mark.store(u64::MAX, Ordering::Release);
+                    c.heads_stale.store(true, Ordering::Release);
+                    c
+                }
+                Err(e) => return Err(e),
+            };
+            c.lane_peer = peer;
+            c.set_sync(self.is_sync());
+            lanes.push(peer, c)?;
+        }
+        Ok(())
+    }
+
+    /// 棚 `d` の entry の file の header を本体の列から書き直す (header の届いていない棚、 [`Self::open_lanes`])。 長さは 0 (開く道と
+    /// 繋ぎ直しは header の長さより後の entry も拾う)。
+    fn rebuild_lane_header(&self, d: &Path) -> io::Result<()> {
+        let mut h = vec![0u8; HEADER];
+        h[0..4].copy_from_slice(MAGIC);
+        h[4..8].copy_from_slice(&VERSION.to_le_bytes());
+        h[8..12].copy_from_slice(&u32::from(self.hid).to_le_bytes());
+        h[24..32].copy_from_slice(&self.declared_horizon().to_le_bytes());
+        h[32..36].copy_from_slice(&self.shift.to_le_bytes());
+        h[H_LINE..H_LINE + 8].copy_from_slice(&self.line().to_le_bytes());
+        h[H_TRIM_REQ..H_TRIM_REQ + 8].copy_from_slice(&self.trim_request().to_le_bytes());
+        h[H_RESTART..H_RESTART + 8].copy_from_slice(&self.horizon().to_le_bytes());
+        let f = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(entry_path(d, self.hid))?;
+        if f.metadata()?.len() < HEADER as u64 {
+            f.set_len(HEADER as u64)?;
+        }
+        write_all_at(&f, &h, 0)?;
+        f.sync_all()
+    }
+
+    /// sync する DB の列が、 他の peer の行を書き手の棚に置く形か (0.41 の列は false: 開く時に移す)。
+    pub fn lanes_form(&self) -> bool {
+        self.meta_u64(H_LANES) == 1
+    }
+
+    /// 棚に置く形の印を置く (宣言した時 / 移し終えた時。 header を書き出す)。
+    pub fn set_lanes_form(&self) -> io::Result<()> {
+        if self.readonly || self.lanes_form() {
+            return Ok(());
+        }
+        self.put_meta_u64(H_LANES, 1);
+        self.meta.flush(0, HEADER)
+    }
+
+    /// 移す道 (0.41 の列、 開く時): 鎖に繋いだ entry か土台を持つ identity の全部 (番号の順)。
+    pub fn identities(&self) -> Vec<u32> {
+        self.drain();
+        let mut v: Vec<u32> = (self.boundary()..self.len()).filter_map(|i| self.valid(i)).filter(|e| e.flags & flag::VOID == 0).map(|e| e.eid).collect();
+        if let Some(t) = self.trim_state() {
+            v.extend(t.base.iter().map(|b| b.eid));
+        }
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    /// 移す道: identity `eid` の土台 (古い区間を捨てた列の、 捨てた区間の最新: (flags | 深さ, 時刻, 値))。
+    pub fn base_raw(&self, eid: u32) -> Option<(u64, u64, u64)> {
+        self.base_of(eid).map(|b| (b.fd, b.time, b.value))
+    }
+
+    /// 移す道 (棚、 開く時の 1 本の道で entry を足す前): 移す identity の土台 (identity, flags | 深さ, 時刻, 値) を棚の土台に置く
+    /// (土台の file を書き出してから付け替える)。 回の数 (seq) は土台の深さから続く。
+    pub fn adopt_bases(&self, mut recs: Vec<(u32, u64, u64, u64)>) -> io::Result<()> {
+        if recs.is_empty() || self.readonly {
+            return Ok(());
+        }
+        if let Some(t) = self.trim_state() {
+            recs.extend(t.base.iter().map(|b| (b.eid, b.fd, b.time, b.value)));
+        }
+        recs.sort_unstable_by_key(|r| r.0);
+        recs.dedup_by_key(|r| r.0);
+        let next = Trimmed {
+            boundary: self.boundary(),
+            horizon: self.horizon(),
+            base: recs.into_iter().map(|(eid, fd, time, value)| BaseRec { eid, fd, time, value }).collect(),
+        };
+        next.store(&self.dir, self.hid, || {})?;
+        let old = self.trim.swap(Box::into_raw(Box::new(next)), Ordering::AcqRel);
+        if !old.is_null() {
+            self.retired_trims.lock().unwrap_or_else(|p| p.into_inner()).push(old as usize);
+        }
+        self.trimmed.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// 移す道 (本体、 開く時の 1 本の道で): 棚へ移した identity `moved` (番号の順) の土台を外す (外さないと、 値の行集合が土台から
+    /// その行を本体でも数え、 棚の行と 2 回返す)。 土台の file を書き出してから付け替える。
+    pub fn drop_bases(&self, moved: &[u32]) -> io::Result<()> {
+        let Some(t) = self.trim_state() else { return Ok(()) };
+        if self.readonly || !t.base.iter().any(|b| moved.binary_search(&b.eid).is_ok()) {
+            return Ok(());
+        }
+        // 値の行集合 (土台の行を数える) を捨てた事を、 土台を付け替える前に log に届ける (届けないと、 付け替えた後・次の書き出しの前の
+        // 電源断で、 開く道が外した行を数える古い並びを読む: 移した行を本体と棚の両方から返した)
+        self.forget_decks();
+        self.persist_deck_reset()?;
+        let next = Trimmed {
+            boundary: t.boundary,
+            horizon: t.horizon,
+            base: t.base.iter().filter(|b| moved.binary_search(&b.eid).is_err()).map(|b| BaseRec { eid: b.eid, fd: b.fd, time: b.time, value: b.value }).collect(),
+        };
+        next.store(&self.dir, self.hid, || {})?;
+        let old = self.trim.swap(Box::into_raw(Box::new(next)), Ordering::AcqRel);
+        if !old.is_null() {
+            self.retired_trims.lock().unwrap_or_else(|p| p.into_inner()).push(old as usize);
+        }
+        self.forget_decks();
+        Ok(())
+    }
+
+    /// 値の行集合を全部捨てた事 (`forget_decks` の後) を log に書き足して書き出す (今の印のまま)。
+    fn persist_deck_reset(&self) -> io::Result<()> {
+        let Some(dm) = *self.deck_mark.lock().unwrap_or_else(|p| p.into_inner()) else { return Ok(()) };
+        let mut b = Vec::new();
+        encode_deck_ops(&[DeckOp::Reset], &mut b);
+        put_record(&mut b, DECK_MARK, &dm.to_le_bytes());
+        append_synced(&deck_path(&self.dir, self.hid), &b)?;
+        let mut p = self.deck_pending.lock().unwrap_or_else(|p| p.into_inner());
+        p.retain(|o| !matches!(o, DeckOp::Reset));
+        Ok(())
+    }
+
+    /// 移す道: 書き込みを移す ([`Self::note_copy`] と同じだが、 始まりちょうどの entry (宣言の時の値) と印 (削除・「遅くとも」・宣言の時の
+    /// 値) を残す)。 足したら true。
+    pub fn note_moved(&self, slot: u32, eid: u32, value: Option<u64>, time: u64, flags: u32, peer: u32) -> io::Result<bool> {
+        if !self.is_sync() || time < self.horizon() {
+            return Ok(false);
+        }
+        let idx = self.alloc()?;
+        let v = value.unwrap_or(ABSENT);
+        let extra = flags & (flag::DELETE | flag::OBSERVED | flag::BASE);
+        self.write_body(idx, &Entry { flags: flag::VALID | flag::LAZY | extra, depth: 0, eid, prev: NONE, jump: u64::from(slot), time, value: v, peer });
+        Ok(true)
+    }
+
+    /// 棚の場所 = 書き手の番号 (世代 | 場所、 32 bit 全部)。 書き手の場所の bit を知らなくてよい (世代の違う行は別の場所)。 heads は
+    /// 詰めて置く (`Heads::index`) ので、 番号が飛び飛びでも memory と file は触った行の数に比例する。
+    #[inline]
+    pub fn lane_slot(w: u32) -> u32 {
+        w
     }
 
     /// sync する DB の列か。
@@ -1683,6 +2252,9 @@ impl HistCol {
 
     /// 全 peer が受け取り済みの線を `t` へ進める (下げない)。 進んだら true。 header に置く (書き出しで disk へ)。
     pub fn advance_line(&self, t: u64) -> bool {
+        for l in self.lanes() {
+            l.advance_line(t);
+        }
         if self.line.fetch_max(t, Ordering::AcqRel) >= t {
             return false;
         }
@@ -1697,6 +2269,9 @@ impl HistCol {
 
     /// 古い履歴を捨てる求めを `t` へ (下げない、 header に置く)。 求めが進んだら true。
     pub fn request_trim(&self, t: u64) -> bool {
+        for l in self.lanes() {
+            l.request_trim(t);
+        }
         if self.trim_req.fetch_max(t, Ordering::AcqRel) >= t {
             return false;
         }
@@ -1712,12 +2287,18 @@ impl HistCol {
 
     /// 求めを `t` まで当てた (捨てる区間が無かった時も)。
     pub fn note_trim_done(&self, t: u64) {
+        for l in self.lanes() {
+            l.note_trim_done(t);
+        }
         self.trim_done.fetch_max(t, Ordering::AcqRel);
     }
 
     /// 始まりを `t` へ進める (取り直しを受けた: それより前の書き込みは届いていないことがある)。 それより前の時点は `TooOld`。
     /// 進んだら true。 header に置く。
     pub fn restart_at(&self, t: u64) -> bool {
+        for l in self.lanes() {
+            l.restart_at(t);
+        }
         if self.horizon.fetch_max(t, Ordering::AcqRel) >= t {
             return false;
         }
@@ -1797,6 +2378,14 @@ impl HistCol {
 
     /// 列 `hid` の file を全部消す (宣言を外した時)。
     pub fn remove_files(dir: &Path, hid: u16) {
+        // 棚 (他の peer の行) の file も
+        if let Ok(rd) = std::fs::read_dir(dir.join("hist")) {
+            for ent in rd.flatten() {
+                if ent.file_name().to_str().is_some_and(|n| n.starts_with("lane-")) {
+                    Self::remove_files(&ent.path(), hid);
+                }
+            }
+        }
         for p in Self::paths(dir, hid) {
             let _ = remove_released(&p);
         }
@@ -2097,7 +2686,7 @@ impl HistCol {
     }
 
     /// heads の写し (書き手、 行の lock の下): (位置, 最新の entry (prev は 0 = 読まない))。
-    #[inline]
+    #[inline(always)]
     fn head_copy(&self, slot: u32) -> Option<(u64, Entry)> {
         let p = self.heads.slot_ptr(slot)?;
         let link = unsafe { AtomicU64::from_ptr(p as *mut u64) }.load(Ordering::Acquire);
@@ -2151,11 +2740,15 @@ impl HistCol {
             AtomicU64::from_ptr(p as *mut u64).store(if e.is_some() { link } else { NONE }, Ordering::Release);
         }
         // 場所の最大は大体変わらない: 読んで越える時だけ RMW
-        if self.heads.hi.load(Ordering::Relaxed) <= u64::from(slot) {
-            self.heads.hi.fetch_max(u64::from(slot) + 1, Ordering::AcqRel);
-        }
+        self.heads.touch(slot);
         self.head_dirty.lock().unwrap_or_else(|p| p.into_inner()).insert(slot);
         Ok(())
+    }
+
+    /// 測り用: 棚の heads の索引 (書き手の番号 → 詰めた場所) の memory の byte 数 (全部の棚の和)。
+    #[doc(hidden)]
+    pub fn lanes_index_bytes(&self) -> u64 {
+        self.lanes().map(|l| l.heads.index_bytes()).sum()
     }
 
     /// heads の持てる場所の数 (塊を書く時に作るので、 いつも場所の全部 = 2^32)。
@@ -2173,6 +2766,9 @@ impl HistCol {
 
     /// きれいに閉じる時 (書き手の居ない所): heads を file に置く (印 = 書き出した entry の数)。
     pub fn persist_heads(&self) -> io::Result<()> {
+        for l in self.lanes() {
+            l.persist_heads()?;
+        }
         self.drain();
         if self.readonly {
             return Ok(());
@@ -2306,6 +2902,12 @@ impl HistCol {
         };
         let (prev, depth, jump, flags) = match latest {
             Some((li, le)) => {
+                // sync する DB の列: 削除優先。 identity の最新が削除なら、 それより後の時刻の削除でない entry は足さない (受信の道は
+                // 届く前に捨てる。 ここは WAL の再生・開く時の繋ぎ直しが、 削除の後ろへ書き込みを足し直す道の守り: 落ちた後に、 削除より
+                // 先に足した自分の書き込みが削除の後ろに戻った)
+                if sync && extra & flag::DELETE == 0 && !absent_delete_ok(extra) && le.flags & flag::DELETE != 0 && (time, peer) > (le.time, le.peer) {
+                    return None;
+                }
                 if sync {
                     // sync する DB の列: 書き込みの集まり (順は (時刻, peer))。 同じ (時刻, peer, 値) の entry (同じ record の再配送・
                     // 再生) だけを落とす。 値の変わらない書き込みも足す (後から間に届く書き込みがあると変更になる: 届いた順で答えを
@@ -2884,14 +3486,46 @@ impl HistCol {
         let (fl, next) = self.floor(latest, t);
         let uncertain = next.is_some_and(|n| n.flags & flag::OBSERVED != 0);
         match fl {
+            // sync する DB の列: 削除だけの鎖 (値の無いまま消えた行に足した削除) は 「何も無い」
+            Some((i, e)) if self.is_sync() && self.only_deletes(i, e) => At { value: None, seq: None, uncertain },
             Some((_, e)) => At { value: (e.value != ABSENT).then_some(e.value), seq: Some(e.depth), uncertain },
             None => base(next),
         }
     }
 
+    /// sync する DB の列: entry `e` (位置 `idx`) から鎖を前へたどって、 削除の entry だけか (値の無いまま消えた行に足した削除: 読みは
+    /// 「何も無い」 と答える。 書き込みが後から削除より前に入ると普通の鎖になる)。 削除でない entry に当たったら false (普通の読みは
+    /// 1 歩目で戻る)。
+    fn only_deletes(&self, _idx: u64, mut e: Entry) -> bool {
+        loop {
+            if e.flags & flag::DELETE == 0 || e.value != ABSENT {
+                return false;
+            }
+            if e.depth == 0 {
+                return self.base_of(e.eid).is_none();
+            }
+            match self.at(e.prev) {
+                Some((_, pe)) if pe.depth < e.depth => e = pe,
+                _ => return false,
+            }
+        }
+    }
+
+    /// 宣言の時 / 開く道 / 閉じる道: 本体と棚を末尾まで繋ぐ。
+    pub fn catch_up_all(&self) -> usize {
+        let mut n = self.catch_up();
+        for l in self.lanes() {
+            n += l.catch_up();
+        }
+        n
+    }
+
     /// identity `eid` の `n` 回目の entry (最初 = 0)。
     pub fn at_seq(&self, slot: u32, eid: u32, n: u64) -> Option<Change> {
         self.drain();
+        if self.is_sync() && self.history(slot, eid).is_empty() {
+            return None;
+        }
         self.stable(|| {
             // 土台 (捨てた区間の中の最新): その回の変更として答える。 それより前の回は捨てた
             let from_base = || self.base_of(eid).filter(|b| b.fd & DEPTH_MASK == n).map(|b| b.change());
@@ -2936,6 +3570,10 @@ impl HistCol {
                 if low.is_none_or(|d| d == bd + 1) {
                     out.push(b.change());
                 }
+            }
+            // sync する DB の列: 削除だけの鎖は 「何も無い」
+            if self.is_sync() && out.iter().all(|c| c.deleted && c.value.is_none() && !c.base) {
+                out.clear();
             }
             out.reverse();
             out
@@ -3054,7 +3692,7 @@ impl HistCol {
                     }
                     AtomicU64::from_ptr(p as *mut u64).store(link, Ordering::Release);
                 }
-                self.heads.hi.fetch_max(u64::from(slot) + 1, Ordering::AcqRel);
+                self.heads.touch(slot);
             }
             m = to;
             if relinked.is_some_and(|r| to > r) {
@@ -3267,6 +3905,8 @@ impl HistCol {
             let mut f = std::fs::File::create(&tmp)?;
             f.write_all(&b)?;
             f.sync_all()?;
+            #[cfg(all(feature = "crashsim", unix))]
+            enchudb_oplog::crashsim::file_synced(&tmp);
         }
         rename_released(&tmp, &deck_path(&self.dir, self.hid))?;
         if let Ok(d) = std::fs::File::open(self.dir.join("hist")) {
@@ -3283,6 +3923,10 @@ impl HistCol {
         if self.readonly {
             return Ok((0, false));
         }
+        // 棚 (他の peer の行): 場所は書き手の番号の場所
+        for l in self.lanes() {
+            l.finish_open(Self::lane_slot)?;
+        }
         let rm = self.restored_mark.load(Ordering::Acquire);
         // 戻した印が境より前 (古い区間を捨てる途中で落ちた: 土台を付け替えた後・置き直す前) なら、 [印, 境) の差分を当て直せない
         // (境より前は読めない) ので、 印の heads は捨てた区間を指したまま古い: 全部を繋ぎ直す (レビュー C1)
@@ -3293,7 +3937,7 @@ impl HistCol {
                 Err(e) => eprintln!("warning: history of himo {}: relink after the mark failed ({e}); relinking all", self.hid),
             }
         }
-        let full = self.relink(&slot_of).and_then(|_| self.rebase());
+        let full = self.relink_upto(&slot_of, None).and_then(|_| self.rebase_one());
         if let Err(e) = full {
             // heads は entry と合わない: 読みは答えず、 次に開く時に全部を繋ぎ直す
             self.link_failed(&e);
@@ -3451,6 +4095,13 @@ impl HistCol {
         if self.readonly {
             return Ok(());
         }
+        for l in self.lanes() {
+            l.rebase()?;
+        }
+        self.rebase_one()
+    }
+
+    fn rebase_one(&self) -> io::Result<()> {
         let _ck = self.ckpt_lock.lock().unwrap_or_else(|p| p.into_inner());
         let _one = self.apply_lock.lock().unwrap_or_else(|p| p.into_inner());
         let l = self.linked_upto.load(Ordering::Acquire);
@@ -3485,10 +4136,7 @@ impl HistCol {
         encode_deck_ops(&ops, &mut b);
         put_record(&mut b, DECK_MARK, &l.to_le_bytes());
         {
-            use std::io::Write;
-            let mut f = std::fs::OpenOptions::new().append(true).open(deck_path(&self.dir, self.hid))?;
-            f.write_all(&b)?;
-            f.sync_data()?;
+            append_synced(&deck_path(&self.dir, self.hid), &b)?;
         }
         *self.deck_mark.lock().unwrap_or_else(|p| p.into_inner()) = Some(l);
         Ok(())
@@ -3525,7 +4173,15 @@ impl HistCol {
         if self.readonly {
             return Ok(());
         }
+        for l in self.lanes() {
+            l.write_out(all)?;
+        }
         let _ck = self.ckpt_lock.lock().unwrap_or_else(|p| p.into_inner());
+        // 前の書き出しから何も変わっていない列 (書き手の触らなかった棚・本体) は飛ばす: 区間・値の行集合の log・heads の差分の log・
+        // header のどれも書くことが無い (header の msync と log の stat を列ごとに払わない)。 全域の書き出し (`all`) は飛ばさない
+        if !all && self.unchanged_since_write_out() {
+            return Ok(());
+        }
         if self.heads_stale() {
             // 繋げなかった entry がある: heads の file は置かない (次に開く時に entry から全部を繋ぎ直す)。 entry と header だけ書く
             return self.write_out_stale(all);
@@ -3547,9 +4203,10 @@ impl HistCol {
             let ops = std::mem::take(&mut *self.deck_pending.lock().unwrap_or_else(|p| p.into_inner()));
             (l, slots, recs, ops)
         };
+        let grew = !recs.is_empty() || self.mark.load(Ordering::Acquire) != l;
         let res = self.write_out_inner(all, l, &recs, &ops);
         // 差分の log が heads 全体より大きくなったら土台を置き直す (log を空に): 書き出しのたびの書き足しが heads の大きさを越えて溜まらない
-        if res.is_ok() {
+        if res.is_ok() && grew {
             let hsize = std::fs::metadata(hlog_path(&self.dir, self.hid)).map(|m| m.len()).unwrap_or(0);
             let used = self.heads.hi.load(Ordering::Acquire) * HEAD as u64;
             if hsize > used.max(1 << 20) {
@@ -3582,12 +4239,13 @@ impl HistCol {
         self.reset_hlog(u64::MAX)?;
         self.flush_sections(all)?;
         self.write_header(self.len());
-        self.meta.flush_all()?;
+        // header の page の書き込みは全部 page に印を付ける (`write_header` / 求めの書き足し) ので、 印の page だけを書き出して印を
+        // 消す (印が残ると、 次の書き出しが 「書くことの無い列」 を見分けられない)
+        self.meta.flush_dirty()?;
         Ok(())
     }
 
     fn write_out_inner(&self, all: bool, l: u64, recs: &[u8], ops: &[DeckOp]) -> io::Result<()> {
-        use std::io::Write;
         // 1. entry (L より前の糸を file に)
         self.flush_sections(all)?;
         // 2. 値の行集合の書き足しと印
@@ -3596,9 +4254,7 @@ impl HistCol {
             let mut b = Vec::new();
             encode_deck_ops(ops, &mut b);
             put_record(&mut b, DECK_MARK, &l.to_le_bytes());
-            let mut f = std::fs::OpenOptions::new().append(true).open(deck_path(&self.dir, self.hid))?;
-            f.write_all(&b)?;
-            f.sync_data()?;
+            append_synced(&deck_path(&self.dir, self.hid), &b)?;
             *self.deck_mark.lock().unwrap_or_else(|p| p.into_inner()) = Some(l);
         }
         // 3. heads の差分 (前の印 → L)
@@ -3610,19 +4266,39 @@ impl HistCol {
             pay.extend_from_slice(recs);
             let mut b = Vec::new();
             put_record(&mut b, HLOG_DELTA, &pay);
-            let mut f = std::fs::OpenOptions::new().append(true).open(hlog_path(&self.dir, self.hid))?;
-            f.write_all(&b)?;
-            f.sync_data()?;
+            append_synced(&hlog_path(&self.dir, self.hid), &b)?;
             self.mark.store(l, Ordering::Release);
         }
         // 4. header (len)
         self.write_header(self.len());
-        self.meta.flush_all()?;
+        // header の page の書き込みは全部 page に印を付ける (`write_header` / 求めの書き足し) ので、 印の page だけを書き出して印を
+        // 消す (印が残ると、 次の書き出しが 「書くことの無い列」 を見分けられない)
+        self.meta.flush_dirty()?;
         Ok(())
     }
 
+    /// 前の書き出しの後に、 この列 (棚は含めない) に書き出す物が無い: heads が entry と合っていて、 繋いだ所が印のまま、 heads の
+    /// 変わった場所・値の行集合の書き足しが無く、 区間と header の page に印が無く、 header の数が今の数。 `ckpt_lock` の下で呼ぶ。
+    fn unchanged_since_write_out(&self) -> bool {
+        if self.heads_stale() {
+            return false;
+        }
+        let m = self.mark.load(Ordering::Acquire);
+        if self.linked_upto.load(Ordering::Acquire) != m || *self.deck_mark.lock().unwrap_or_else(|p| p.into_inner()) != Some(m) {
+            return false;
+        }
+        if !self.deck_pending.lock().unwrap_or_else(|p| p.into_inner()).is_empty() || self.head_dirty.lock().unwrap_or_else(|p| p.into_inner()).n != 0 {
+            return false;
+        }
+        if self.meta.flush_pending() || self.live_secs().any(|m| m.flush_pending()) {
+            return false;
+        }
+        let h = unsafe { std::slice::from_raw_parts(self.meta.base(), 24) };
+        &h[0..4] == MAGIC && u64::from_le_bytes(h[16..24].try_into().unwrap()) == self.len()
+    }
+
     pub fn has_dirty(&self) -> bool {
-        self.linked_upto.load(Ordering::Acquire) != self.mark.load(Ordering::Acquire)
+        self.lanes().any(|l| l.has_dirty()) || self.linked_upto.load(Ordering::Acquire) != self.mark.load(Ordering::Acquire)
             || !self.deck_pending.lock().unwrap_or_else(|p| p.into_inner()).is_empty()
             || self.meta.flush_pending()
             || self.live_secs().any(|m| m.flush_pending())
@@ -3726,6 +4402,39 @@ impl HistCol {
         self.identity_entries(slot, eid).into_iter().filter(|e| e.3 & flag::DELETE != 0 && e.3 & flag::OBSERVED == 0).map(|e| (e.0, e.1)).collect()
     }
 
+    /// 移す道: identity `eid` (場所 `slot`) の、 鎖に繋いだ entry の (時刻, 書き手の peer, 値, 印, 深さ)、 新しい方から。 外した entry は除く。
+    pub fn identity_entries_with_depth(&self, slot: u32, eid: u32) -> Vec<(u64, u32, Option<u64>, u32, u64)> {
+        self.drain();
+        let mut out = Vec::new();
+        let mut cur = self.latest_of(slot, eid);
+        while let Some((_, e)) = cur {
+            if e.flags & flag::VOID == 0 {
+                out.push((e.time, e.peer, (e.value != ABSENT).then_some(e.value), e.flags, e.depth));
+            }
+            if e.depth == 0 {
+                break;
+            }
+            cur = self.at(e.prev).filter(|(_, p)| p.depth < e.depth && p.eid == eid);
+        }
+        out
+    }
+
+    /// 書き出す (移す道: 写した棚を、 本体の entry を外す前に disk へ)。
+    pub fn write_out_now(&self) -> io::Result<()> {
+        self.catch_up();
+        self.write_out(true)
+    }
+
+    /// 移す道: 棚の始まり (この列の時刻の下限)。
+    pub fn lane_horizon(&self) -> u64 {
+        self.horizon()
+    }
+
+    /// 移す道: 土台の flags | 深さ を作る (entry の印と深さから)。
+    pub fn base_fd(flags: u32, depth: u64) -> u64 {
+        fd_of(flags, depth)
+    }
+
     /// identity `eid` (場所 `slot`) の、 鎖に繋いだ entry の (時刻, 書き手の peer, 値, 印)、 新しい方から。 外した entry は除く。
     pub fn identity_entries(&self, slot: u32, eid: u32) -> Vec<(u64, u32, Option<u64>, u32)> {
         self.drain();
@@ -3795,14 +4504,18 @@ impl HistCol {
 
     /// 繋ぎ直しが要るか (時刻の戻る entry を足した / `VOID` にした)。
     pub fn needs_relink(&self) -> bool {
-        self.voided.load(Ordering::Acquire)
+        self.voided.load(Ordering::Acquire) || self.lanes().any(|l| l.needs_relink())
     }
 
     /// 鎖と heads を entry から作り直す (書き手の居ない時、 開く道だけ)。 header の `len` より後でも flags の立った entry は拾う
     /// (書き出した len の後に OS が書いた entry)。 同じ identity の同じ時刻の entry は 1 つにする。 `slot_of` は eid → 場所。
     /// 作り直した entry の数を返す。
     pub fn relink(&self, slot_of: impl Fn(u32) -> u32) -> io::Result<usize> {
-        self.relink_upto(slot_of, None)
+        let mut n = 0;
+        for l in self.lanes() {
+            n += l.relink_upto(Self::lane_slot, None)?;
+        }
+        Ok(n + self.relink_upto(slot_of, None)?)
     }
 
     /// [`Self::relink`] の、 拾う範囲を [0, `upto`) にする形 (None = commit 済みの全域、 開く道)。 その後ろは裏の係が繋ぐ。 糸なしの
@@ -3898,6 +4611,9 @@ impl HistCol {
     /// 作った差分の並び・控えを捨てる (次に見た時に作り直す)。
     #[doc(hidden)]
     pub fn forget_all_decks(&self) {
+        for l in self.lanes() {
+            l.forget_all_decks();
+        }
         let _one = self.apply_lock.lock().unwrap_or_else(|p| p.into_inner());
         self.forget_decks();
     }
@@ -3969,11 +4685,25 @@ impl HistCol {
             let mut last_time: Option<u64> = base.map(|b| b.time);
             let mut last_value: Option<u64> = base.map(|b| b.value);
             let mut last_peer: Option<u32> = None;
+            // sync する DB の列: この identity の最初の削除 (時刻, peer)。 削除優先: それより後の時刻の削除でない entry (削除を知らずに
+            // 書いた書き込み) は外す。 繋ぐ道 (`apply_e` → `void_after_delete`) と同じ答えを、 開く時の繋ぎ直しでも出す (#1093: 削除の
+            // entry を繋ぐ前に落ちると、 繋ぎ直しが後の書き込みを鎖に残していた)
+            let mut deleted_at: Option<(u64, u32)> = None;
             while i < items.len() && items[i].0 == eid {
                 let (_, t, idx) = items[i];
                 i += 1;
                 // 境より前 (古い区間を捨てた後に拾った位置) は飛ばす。 境は繋ぐ lock の下で動かないので、 普通は通らない
                 let Some(mut e) = self.valid(idx) else { continue };
+                if sync && e.flags & flag::DELETE == 0 && deleted_at.is_some_and(|d| (t, e.peer) > d) {
+                    match out.as_deref_mut() {
+                        Some(o) => {
+                            o.set(idx, [fd_of(e.flags | flag::VOID, e.depth), e.prev, e.jump]);
+                            self.voided.store(true, Ordering::Release);
+                        }
+                        None => self.mark_void(idx),
+                    }
+                    continue;
+                }
                 // 同じ時刻・同じ値 = 同じ書き込み。 値の変わらない entry (書き手は書き直しも足す) と、 identity の最初の 「値なし」 は
                 // 変更ではない。 sync する DB の列は同じ (時刻, peer, 値) だけを落とす (値の変わらない書き込みも書き込みの集まりに残す:
                 // 後から間に届く書き込みで変更になる)
@@ -3996,6 +4726,9 @@ impl HistCol {
                 last_time = Some(t);
                 last_value = Some(e.value);
                 last_peer = Some(e.peer);
+                if sync && e.flags & flag::DELETE != 0 && deleted_at.is_none() {
+                    deleted_at = Some((t, e.peer));
+                }
                 let depth = depth0 + chain.len() as u64;
                 let (prev, jump) = match chain.last() {
                     // 土台から続ける最初の entry: 前は捨てた区間 (糸なし、 読みは土台へ)
@@ -4286,12 +5019,9 @@ impl HistCol {
         if self.readonly || self.relink_noted.load(Ordering::Acquire) {
             return Ok(());
         }
-        use std::io::Write;
         let mut b = Vec::new();
         put_record(&mut b, HLOG_RELINK, &idx.to_le_bytes());
-        let mut f = std::fs::OpenOptions::new().append(true).open(hlog_path(&self.dir, self.hid))?;
-        f.write_all(&b)?;
-        f.sync_data()?;
+        append_synced(&hlog_path(&self.dir, self.hid), &b)?;
         self.relink_noted.store(true, Ordering::Release);
         Ok(())
     }
@@ -4544,182 +5274,6 @@ pub struct Histories {
     /// 試験用: 外しが 「残りなし」 を見た後・印を倒す前に呼ぶ
     #[cfg(test)]
     test_remove_mid: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    /// sync する DB: 場所を使い回した、 他の peer の消えた行 ([`GoneRows`])
-    gone: Mutex<GoneRows>,
-    /// sync する DB: 2 人以上が別々に消した行の、 削除の時刻の全部 ([`DeleteTimes`])
-    dels: Mutex<DeleteTimes>,
-    /// 2 つの表の書き出し ([`Histories::gone_sync`]) を 1 本ずつ (足す側は待たない)
-    gone_sync_lock: Mutex<()>,
-}
-
-/// sync する DB の列の履歴: 2 人以上が別々に消した行の、 受けた削除の時刻の全部 (行の identity (書き手の peer, 書き手の番号) → 削除の
-/// HLC の並び)。 削除の版数 (tombstone) は一番新しい削除だけなので、 一番古い削除が届いた時にその行の宣言した列のどれにも値が無かった
-/// (作成より先に削除が届いた行も) と、 その時刻が残らなかった。 削除より前の書き込みが後で届いた時に、 一番古い削除で線を引き、
-/// 足りない削除の entry を足す (`Engine::hist_note_unapplied`)。
-///
-/// 受信の削除ごとに、 その削除とそれまでに知っていた削除 (行の削除の版数 / 退避表 / 使い回した行の表) を足す。 memory には 1 件の行も
-/// 置き (同じ行への削除が並んで届いた時に、 互いの前を見落とさない)、 file に書くのは 2 件以上になった行だけ (1 件なら削除の版数と同じ:
-/// 落ちた後も削除の版数から戻る)。 全 peer が受け取り済みの線が一番新しい削除を越えたら忘れる (その後に届く書き込みは線以下か、 どの
-/// 削除よりも後 = どちらも入らない。 その後に届く新しい削除は、 前の削除の版数を一番古い削除の代わりに足す: 線以下の時刻なので答えは
-/// 同じ)。
-///
-/// 置き場は `hist/dels.log` (列の履歴を宣言した sync する DB だけ): 1 件 32 B (行の peer u32 / 行の番号 u32 / 削除の peer u32 /
-/// logical u32 / wall u64 / 0 u32 / check u32) を足すだけ (write、 fsync は本体の書き出しで)。 忘れた時は書き直す。
-#[derive(Default)]
-pub struct DeleteTimes {
-    /// 行 → (削除の HLC, file に書いたか) を HLC の順に
-    map: HashMap<(u32, u32), Vec<(enchudb_oplog::Hlc, bool)>>,
-    path: Option<PathBuf>,
-    /// fsync していない件がある
-    unsynced: bool,
-}
-
-fn del_record(key: (u32, u32), d: enchudb_oplog::Hlc) -> [u8; GONE_REC] {
-    let mut b = [0u8; GONE_REC];
-    b[0..4].copy_from_slice(&key.0.to_le_bytes());
-    b[4..8].copy_from_slice(&key.1.to_le_bytes());
-    b[8..12].copy_from_slice(&d.peer.to_le_bytes());
-    b[12..16].copy_from_slice(&d.logical.to_le_bytes());
-    b[16..24].copy_from_slice(&d.wall.to_le_bytes());
-    let c = gone_check(&b);
-    b[28..32].copy_from_slice(&c.to_le_bytes());
-    b
-}
-
-impl DeleteTimes {
-    /// 行 `key` に削除 `ds` (0 は飛ばす) を足し、 2 件以上になった行の書いていない件を返す (file に足す分)。
-    fn absorb(&mut self, key: (u32, u32), ds: &[enchudb_oplog::Hlc], from_file: bool) -> Vec<enchudb_oplog::Hlc> {
-        let v = self.map.entry(key).or_default();
-        for &d in ds {
-            if d == enchudb_oplog::Hlc::ZERO {
-                continue;
-            }
-            match v.binary_search_by(|x| x.0.cmp(&d)) {
-                Ok(i) => v[i].1 |= from_file,
-                Err(i) => v.insert(i, (d, from_file)),
-            }
-        }
-        if v.len() < 2 || from_file {
-            return Vec::new();
-        }
-        v.iter_mut().filter(|x| !x.1).map(|x| {
-            x.1 = true;
-            x.0
-        }).collect()
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn append(&mut self, key: (u32, u32), ds: &[enchudb_oplog::Hlc]) -> io::Result<()> {
-        use std::io::Write;
-        let Some(p) = &self.path else { return Ok(()) };
-        let mut b = Vec::with_capacity(ds.len() * GONE_REC);
-        for &d in ds {
-            b.extend_from_slice(&del_record(key, d));
-        }
-        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(p)?;
-        f.write_all(&b)?;
-        self.unsynced = true;
-        Ok(())
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    fn append(&mut self, _key: (u32, u32), _ds: &[enchudb_oplog::Hlc]) -> io::Result<()> {
-        Ok(())
-    }
-
-    fn rewrite(&mut self) -> io::Result<()> {
-        let Some(p) = self.path.clone() else { return Ok(()) };
-        let mut b = Vec::new();
-        let mut keys: Vec<_> = self.map.iter().filter(|(_, v)| v.len() >= 2).collect();
-        keys.sort_unstable_by_key(|x| *x.0);
-        for (&k, v) in keys {
-            for &(d, _) in v {
-                b.extend_from_slice(&del_record(k, d));
-            }
-        }
-        write_atomic_parts(&p, &[&b])?;
-        for v in self.map.values_mut() {
-            if v.len() >= 2 {
-                v.iter_mut().for_each(|x| x.1 = true);
-            }
-        }
-        self.unsynced = false;
-        Ok(())
-    }
-}
-
-/// sync する DB の列の履歴: 場所を使い回した、 他の peer の消えた行の identity (相手の peer, 相手の番号) → この DB の行の番号
-/// (世代 | 場所) と削除の版数。 削除より前の書き込みが削除の後に届いた時に、 消えた行の鎖を引く (写像は使い回す時に外れ、 退避表
-/// (`foreign_tombs`) は削除の版数しか持たない)。 使い回す時に足し (`Engine::prepare_reuse`)、 全 peer が受け取り済みの線が削除を
-/// 越えたら忘れる (その削除より前の書き込みはもう履歴に入らない)。
-///
-/// 置き場は `hist/gone.log` (列の履歴を宣言した sync する DB だけ): 1 件 32 B (相手の peer u32 / 相手の番号 u32 / 行の番号 u32 /
-/// 削除の HLC の peer u32 / wall u64 / logical u32 / check u32) を足すだけ (write、 fsync は書き出しで)。 忘れた時は書き直す。
-#[derive(Default)]
-pub struct GoneRows {
-    map: HashMap<(u32, u32), (u32, enchudb_oplog::Hlc)>,
-    path: Option<PathBuf>,
-    /// fsync していない件がある
-    unsynced: bool,
-}
-
-const GONE_REC: usize = 32;
-
-fn gone_check(b: &[u8]) -> u32 {
-    (sum64(&b[..28]) as u32) | 1
-}
-
-fn gone_record(key: (u32, u32), row: u32, tomb: enchudb_oplog::Hlc) -> [u8; GONE_REC] {
-    let mut b = [0u8; GONE_REC];
-    b[0..4].copy_from_slice(&key.0.to_le_bytes());
-    b[4..8].copy_from_slice(&key.1.to_le_bytes());
-    b[8..12].copy_from_slice(&row.to_le_bytes());
-    b[12..16].copy_from_slice(&tomb.peer.to_le_bytes());
-    b[16..24].copy_from_slice(&tomb.wall.to_le_bytes());
-    b[24..28].copy_from_slice(&tomb.logical.to_le_bytes());
-    let c = gone_check(&b);
-    b[28..32].copy_from_slice(&c.to_le_bytes());
-    b
-}
-
-impl GoneRows {
-    fn absorb(&mut self, key: (u32, u32), row: u32, tomb: enchudb_oplog::Hlc) -> bool {
-        match self.map.get(&key) {
-            Some(&(r, t)) if r == row && t >= tomb => false,
-            _ => {
-                self.map.insert(key, (row, tomb));
-                true
-            }
-        }
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn append(&mut self, rec: &[u8]) -> io::Result<()> {
-        use std::io::Write;
-        let Some(p) = &self.path else { return Ok(()) };
-        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(p)?;
-        f.write_all(rec)?;
-        self.unsynced = true;
-        Ok(())
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    fn append(&mut self, _rec: &[u8]) -> io::Result<()> {
-        Ok(())
-    }
-
-    fn rewrite(&mut self) -> io::Result<()> {
-        let Some(p) = self.path.clone() else { return Ok(()) };
-        let mut b = Vec::with_capacity(self.map.len() * GONE_REC);
-        let mut keys: Vec<_> = self.map.iter().map(|(&k, &v)| (k, v)).collect();
-        keys.sort_unstable_by_key(|x| x.0);
-        for (k, (row, t)) in keys {
-            b.extend_from_slice(&gone_record(k, row, t));
-        }
-        write_atomic_parts(&p, &[&b])?;
-        self.unsynced = false;
-        Ok(())
-    }
 }
 
 /// 紐 1 本の読み手の印: 世代 (入れ替えるたびに 1 つ進む) の偶奇ごとの数 (thread ごとの line に分ける)。
@@ -4782,179 +5336,11 @@ impl Default for Histories {
             test_fail_unstamp: AtomicBool::new(false),
             #[cfg(test)]
             test_remove_mid: Mutex::new(None),
-            gone: Mutex::new(GoneRows::default()),
-            dels: Mutex::new(DeleteTimes::default()),
-            gone_sync_lock: Mutex::new(()),
         }
     }
 }
 
 impl Histories {
-    /// 消えた行の表 ([`GoneRows`]) を `dir` の `hist/gone.log` に置く (無ければ作らない。 読めた件を戻す)。 2 回目からは何もしない。
-    pub fn gone_attach(&self, dir: &Path) {
-        let mut g = self.gone.lock().unwrap_or_else(|p| p.into_inner());
-        if g.path.is_some() {
-            return;
-        }
-        let p = dir.join("hist").join("gone.log");
-        if let Ok(b) = std::fs::read(&p) {
-            for rec in b.chunks_exact(GONE_REC) {
-                if u32::from_le_bytes(rec[28..32].try_into().unwrap()) != gone_check(rec) {
-                    break; // 書きかけの末尾
-                }
-                let u = |o: usize| u32::from_le_bytes(rec[o..o + 4].try_into().unwrap());
-                let tomb = enchudb_oplog::Hlc { wall: u64::from_le_bytes(rec[16..24].try_into().unwrap()), logical: u(24), peer: u(12) };
-                g.absorb((u(0), u(4)), u(8), tomb);
-            }
-        }
-        g.path = Some(p);
-        drop(g);
-        // 削除の時刻の表 (`hist/dels.log`、 0.41.0 の DB には無い = 空から)
-        let mut d = self.dels.lock().unwrap_or_else(|p| p.into_inner());
-        if d.path.is_some() {
-            return;
-        }
-        let p = dir.join("hist").join("dels.log");
-        if let Ok(b) = std::fs::read(&p) {
-            for rec in b.chunks_exact(GONE_REC) {
-                if u32::from_le_bytes(rec[28..32].try_into().unwrap()) != gone_check(rec) {
-                    break; // 書きかけの末尾
-                }
-                let u = |o: usize| u32::from_le_bytes(rec[o..o + 4].try_into().unwrap());
-                let del = enchudb_oplog::Hlc { wall: u64::from_le_bytes(rec[16..24].try_into().unwrap()), logical: u(12), peer: u(8) };
-                d.absorb((u(0), u(4)), &[del], true);
-            }
-        }
-        d.path = Some(p);
-    }
-
-    /// 消えた行の表と削除の時刻の表の file を消す (宣言を全部外した時)。
-    pub fn gone_detach(&self) {
-        let mut g = self.gone.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(p) = g.path.take() {
-            let _ = std::fs::remove_file(p);
-        }
-        g.map.clear();
-        g.unsynced = false;
-        drop(g);
-        let mut d = self.dels.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(p) = d.path.take() {
-            let _ = std::fs::remove_file(p);
-        }
-        d.map.clear();
-        d.unsynced = false;
-    }
-
-    /// 行 `key` (書き手の peer, 書き手の番号) に届いた削除 `del` と、 それまでに知っていた削除 `known` (行の削除の版数など、 0 = なし)
-    /// を足す ([`DeleteTimes`])。 列の履歴を宣言した sync する DB の受信の削除から。
-    pub fn del_note(&self, key: (u32, u32), del: enchudb_oplog::Hlc, known: enchudb_oplog::Hlc) {
-        let mut d = self.dels.lock().unwrap_or_else(|p| p.into_inner());
-        if d.path.is_none() {
-            return; // 宣言の無い間 (attach の前)
-        }
-        let new = d.absorb(key, &[known, del], false);
-        if !new.is_empty()
-            && let Err(e) = d.append(key, &new)
-        {
-            eprintln!("warning: history: cannot record a delete time ({e}); a write between two deletes of a row may enter its history");
-        }
-    }
-
-    /// 行 `key` の、 知っている削除の全部 (HLC の順。 1 件の行は memory にある間だけ)。
-    pub fn del_times(&self, key: (u32, u32)) -> Vec<enchudb_oplog::Hlc> {
-        let d = self.dels.lock().unwrap_or_else(|p| p.into_inner());
-        d.map.get(&key).map(|v| v.iter().map(|x| x.0).collect()).unwrap_or_default()
-    }
-
-    /// 他の peer の消えた行 `key` (相手の peer, 相手の番号) は、 この DB の行 `row` (世代 | 場所)、 削除の版数 `tomb`。
-    pub fn gone_note(&self, key: (u32, u32), row: u32, tomb: enchudb_oplog::Hlc) {
-        let mut g = self.gone.lock().unwrap_or_else(|p| p.into_inner());
-        if g.absorb(key, row, tomb)
-            && let Err(e) = g.append(&gone_record(key, row, tomb))
-        {
-            eprintln!("warning: history: cannot record a removed row ({e}); a write older than its delete may not reach its history");
-        }
-    }
-
-    /// 他の peer の消えた行 `key` の (行の番号, 削除の版数)。
-    pub fn gone_of(&self, key: (u32, u32)) -> Option<(u32, enchudb_oplog::Hlc)> {
-        let g = self.gone.lock().unwrap_or_else(|p| p.into_inner());
-        if g.map.is_empty() {
-            return None;
-        }
-        g.map.get(&key).copied()
-    }
-
-    /// 削除の時刻 (詰めた時刻) が `line` 以下の消えた行を忘れる (その削除より前の書き込みは、 もう履歴に入らない)。
-    pub fn gone_forget_upto(&self, line: u64) {
-        let mut g = self.gone.lock().unwrap_or_else(|p| p.into_inner());
-        let n = g.map.len();
-        g.map.retain(|_, (_, t)| pack(*t) > line);
-        if g.map.len() != n
-            && let Err(e) = g.rewrite()
-        {
-            eprintln!("warning: history: cannot rewrite the removed rows ({e})");
-        }
-        drop(g);
-        // 削除の時刻: 一番新しい削除が線以下の行を忘れる (その後に届く書き込みは線以下か、 どの削除よりも後)
-        let mut d = self.dels.lock().unwrap_or_else(|p| p.into_inner());
-        let mut written = false;
-        d.map.retain(|_, v| {
-            let keep = v.last().is_some_and(|x| pack(x.0) > line);
-            written |= !keep && v.iter().any(|x| x.1);
-            keep
-        });
-        if written && let Err(e) = d.rewrite() {
-            eprintln!("warning: history: cannot rewrite the delete times ({e})");
-        }
-    }
-
-    /// 書き出し: 消えた行の表と削除の時刻の表の足した件を fsync する。 本体の書き出しが tomb.seg の前 (使い回しの門を閉じた後、 0 にした
-    /// tomb.seg・生きている印より先) と最後に呼ぶ。 表の lock は fsync の間持たない (使い回しを待たせない): 印を下ろしてから書き出し、
-    /// 失敗したら印を戻す。 印を下ろした後に足した件は印を立て直す (次の書き出しで届く)。 書き出す側は 1 本ずつ (`gone_sync_lock`):
-    /// 並んだ書き出し (consumer の周期と `oplog_sync` の呼び手) の後の方が、 前の方の下ろした印を見て fsync の済む前に返らない。
-    pub fn gone_sync(&self) -> io::Result<()> {
-        let _one = self.gone_sync_lock.lock().unwrap_or_else(|p| p.into_inner());
-        fn sync_one(path: Option<PathBuf>) -> io::Result<()> {
-            let Some(p) = path else { return Ok(()) };
-            let f = std::fs::OpenOptions::new().append(true).open(&p)?;
-            f.sync_data()?;
-            #[cfg(all(feature = "crashsim", unix))]
-            enchudb_oplog::crashsim::file_synced(&p);
-            Ok(())
-        }
-        let take = |unsynced: &mut bool, path: &Option<PathBuf>| -> Option<Option<PathBuf>> {
-            if !*unsynced {
-                return None;
-            }
-            *unsynced = false;
-            Some(path.clone())
-        };
-        let gone = {
-            let mut g = self.gone.lock().unwrap_or_else(|p| p.into_inner());
-            let GoneRows { unsynced, path, .. } = &mut *g;
-            take(unsynced, path)
-        };
-        if let Some(p) = gone
-            && let Err(e) = sync_one(p)
-        {
-            self.gone.lock().unwrap_or_else(|p| p.into_inner()).unsynced = true;
-            return Err(e);
-        }
-        let dels = {
-            let mut d = self.dels.lock().unwrap_or_else(|p| p.into_inner());
-            let DeleteTimes { unsynced, path, .. } = &mut *d;
-            take(unsynced, path)
-        };
-        if let Some(p) = dels
-            && let Err(e) = sync_one(p)
-        {
-            self.dels.lock().unwrap_or_else(|p| p.into_inner()).unsynced = true;
-            return Err(e);
-        }
-        Ok(())
-    }
-
     #[inline(always)]
     pub fn get(&self, hid: usize) -> Option<&HistCol> {
         if !self.any.load(Ordering::Acquire) {
@@ -5075,7 +5461,11 @@ impl Histories {
             .name("enchudb-hist-link".into())
             .spawn(move || {
                 while !c.linker_stop.load(Ordering::Acquire) {
-                    if c.catch_up_behind(c.linker_start.load(Ordering::Relaxed), LINKER_GAP, false) == 0 {
+                    let mut n = c.catch_up_behind(c.linker_start.load(Ordering::Relaxed), LINKER_GAP, false);
+                    for l in c.lanes() {
+                        n += l.catch_up_behind(c.linker_start.load(Ordering::Relaxed), LINKER_GAP, false);
+                    }
+                    if n == 0 {
                         std::thread::sleep(std::time::Duration::from_micros(c.linker_period_us.load(Ordering::Relaxed)));
                     }
                 }
