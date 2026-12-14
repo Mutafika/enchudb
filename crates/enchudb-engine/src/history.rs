@@ -210,6 +210,12 @@ pub mod flag {
     pub const LAZY: u32 = 0x01;
 }
 
+/// 削除優先の守り ([`HistCol::plan`]) を通さない entry: 宣言の時の値 (始まりちょうど)。
+#[inline]
+fn absent_delete_ok(extra: u32) -> bool {
+    extra & flag::BASE != 0
+}
+
 /// HLC を時刻に詰める: wall ms << 20 | logical (logical は 2^20 未満に切る。 1 ms に 100 万回は書かない)。
 pub fn pack(h: enchudb_oplog::Hlc) -> u64 {
     (h.wall << 20) | u64::from(h.logical.min((1 << 20) - 1))
@@ -2896,6 +2902,12 @@ impl HistCol {
         };
         let (prev, depth, jump, flags) = match latest {
             Some((li, le)) => {
+                // sync する DB の列: 削除優先。 identity の最新が削除なら、 それより後の時刻の削除でない entry は足さない (受信の道は
+                // 届く前に捨てる。 ここは WAL の再生・開く時の繋ぎ直しが、 削除の後ろへ書き込みを足し直す道の守り: 落ちた後に、 削除より
+                // 先に足した自分の書き込みが削除の後ろに戻った)
+                if sync && extra & flag::DELETE == 0 && !absent_delete_ok(extra) && le.flags & flag::DELETE != 0 && (time, peer) > (le.time, le.peer) {
+                    return None;
+                }
                 if sync {
                     // sync する DB の列: 書き込みの集まり (順は (時刻, peer))。 同じ (時刻, peer, 値) の entry (同じ record の再配送・
                     // 再生) だけを落とす。 値の変わらない書き込みも足す (後から間に届く書き込みがあると変更になる: 届いた順で答えを

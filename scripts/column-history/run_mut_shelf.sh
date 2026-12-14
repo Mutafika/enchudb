@@ -10,3 +10,5 @@ cargo test --release -q -p enchudb-sync --features crashsim --test column_histor
 cargo test --release -q -p enchudb-transport --test column_history_host
 cargo test --release -q -p enchudb-engine --features crashsim --lib -- radix:: manifest_tests mirror_answers_like_the_map
 cargo test --release -q -p enchudb-oplog --features crashsim --test crashsim_inode_reuse
+# 4 周目: レビューの試験 (書き手の数・#1093 の落ちた後・作りかけの棚の file)
+REVIEW_PEERS=65 cargo test --release -q -p enchudb-sync --features crashsim --test review_hist_repro -- more_than_64_writers a_late_delete_after_pull_at a_torn_shelf_file
