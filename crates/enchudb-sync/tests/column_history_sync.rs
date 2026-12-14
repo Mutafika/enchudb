@@ -723,7 +723,8 @@ fn deletes_at_the_same_wall_and_logical_answer_the_same_in_every_order() {
 /// 行に、 開き直した後で 2 つの削除の間の書き込みが届いても入らない。
 #[test]
 fn the_delete_times_survive_reopen_and_crash() {
-    let base: u64 = std::env::var("COLHIST_DT_BASE").ok().and_then(|b| b.parse().ok()).unwrap_or_else(|| now_ms() + 5_000);
+    // 子は親の検証が終わってから履歴を宣言する。両方が同じ時刻を読めるよう余裕を取る。
+    let base: u64 = std::env::var("COLHIST_DT_BASE").ok().and_then(|b| b.parse().ok()).unwrap_or_else(|| now_ms() + 60_000);
     let world = enchudb_oplog::make_eid(1, 0);
     let recs = |eng: &Engine| {
         let (note, plain) = (eng.himo_id(COL).unwrap() as u16, eng.himo_id("notes.plain").unwrap() as u16);
@@ -897,7 +898,8 @@ fn a_late_write_to_an_own_row_that_was_deleted_and_reused() {
 /// 後に届く形 (消えた行の表 `hist/gone.log` を開き直しで戻す)。
 #[test]
 fn a_late_write_after_a_reuse_survives_reopen_and_crash() {
-    let base: u64 = std::env::var("COLHIST_BD_BASE").ok().and_then(|b| b.parse().ok()).unwrap_or_else(|| now_ms() + 5_000);
+    // 子は親の検証が終わってから履歴を宣言する。両方が同じ時刻を読めるよう余裕を取る。
+    let base: u64 = std::env::var("COLHIST_BD_BASE").ok().and_then(|b| b.parse().ok()).unwrap_or_else(|| now_ms() + 60_000);
     let world = enchudb_oplog::make_eid(1, 0);
     let recs = |hid: u16| {
         (
@@ -970,6 +972,10 @@ fn rows_bound_by_name_answer_the_same_in_every_order() {
     for note_first in [true, false] {
         let w1 = enchudb_oplog::make_eid(1, 0);
         let w3 = enchudb_oplog::make_eid(3, 0);
+        // 全受信側の履歴の宣言を終えてから共通の時刻を決める。DB の作成時間に依存させない。
+        let cases: Vec<_> = merges(&[2, 2]).into_iter().enumerate()
+            .map(|(n, order)| (order, small_peer(&format!("bind-{note_first}-{n}"), 2, 64, true)))
+            .collect();
         let base = now_ms() + 5_000;
         let p = |t: u64| pack(h(t, 0, 0));
         let mk = |eng: &Engine| {
@@ -988,8 +994,7 @@ fn rows_bound_by_name_answer_the_same_in_every_order() {
         };
         let times: Vec<u64> = (0..=60).step_by(5).map(|d| p(base + d)).collect();
         let mut first: Option<Peer> = None;
-        for (n, m) in merges(&[2, 2]).into_iter().enumerate() {
-            let b = small_peer(&format!("bind-{note_first}-{n}"), 2, 64, true);
+        for (m, b) in cases {
             let (a, c) = mk(&b.eng);
             let (mut ia, mut ic) = (0, 0);
             for &k in &m {
