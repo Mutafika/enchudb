@@ -723,7 +723,8 @@ fn deletes_at_the_same_wall_and_logical_answer_the_same_in_every_order() {
 /// 行に、 開き直した後で 2 つの削除の間の書き込みが届いても入らない。
 #[test]
 fn the_delete_times_survive_reopen_and_crash() {
-    let base: u64 = std::env::var("COLHIST_DT_BASE").ok().and_then(|b| b.parse().ok()).unwrap_or_else(|| now_ms() + 5_000);
+    // 子は親の検証が終わってから履歴を宣言する。両方が同じ時刻を読めるよう余裕を取る。
+    let base: u64 = std::env::var("COLHIST_DT_BASE").ok().and_then(|b| b.parse().ok()).unwrap_or_else(|| now_ms() + 60_000);
     let world = enchudb_oplog::make_eid(1, 0);
     let recs = |eng: &Engine| {
         let (note, plain) = (eng.himo_id(COL).unwrap() as u16, eng.himo_id("notes.plain").unwrap() as u16);
@@ -897,7 +898,8 @@ fn a_late_write_to_an_own_row_that_was_deleted_and_reused() {
 /// 後に届く形 (消えた行の表 `hist/gone.log` を開き直しで戻す)。
 #[test]
 fn a_late_write_after_a_reuse_survives_reopen_and_crash() {
-    let base: u64 = std::env::var("COLHIST_BD_BASE").ok().and_then(|b| b.parse().ok()).unwrap_or_else(|| now_ms() + 5_000);
+    // 子は親の検証が終わってから履歴を宣言する。両方が同じ時刻を読めるよう余裕を取る。
+    let base: u64 = std::env::var("COLHIST_BD_BASE").ok().and_then(|b| b.parse().ok()).unwrap_or_else(|| now_ms() + 60_000);
     let world = enchudb_oplog::make_eid(1, 0);
     let recs = |hid: u16| {
         (
@@ -970,6 +972,10 @@ fn rows_bound_by_name_answer_the_same_in_every_order() {
     for note_first in [true, false] {
         let w1 = enchudb_oplog::make_eid(1, 0);
         let w3 = enchudb_oplog::make_eid(3, 0);
+        // 全受信側の履歴の宣言を終えてから共通の時刻を決める。DB の作成時間に依存させない。
+        let cases: Vec<_> = merges(&[2, 2]).into_iter().enumerate()
+            .map(|(n, order)| (order, small_peer(&format!("bind-{note_first}-{n}"), 2, 64, true)))
+            .collect();
         let base = now_ms() + 5_000;
         let p = |t: u64| pack(h(t, 0, 0));
         let mk = |eng: &Engine| {
@@ -988,8 +994,7 @@ fn rows_bound_by_name_answer_the_same_in_every_order() {
         };
         let times: Vec<u64> = (0..=60).step_by(5).map(|d| p(base + d)).collect();
         let mut first: Option<Peer> = None;
-        for (n, m) in merges(&[2, 2]).into_iter().enumerate() {
-            let b = small_peer(&format!("bind-{note_first}-{n}"), 2, 64, true);
+        for (m, b) in cases {
             let (a, c) = mk(&b.eng);
             let (mut ia, mut ic) = (0, 0);
             for &k in &m {
@@ -1168,5 +1173,76 @@ fn a_late_write_after_a_reuse_survives_power_loss() {
         b.receive(5, &e);
         assert!(b.eng.history_row_of(world).is_some(), "{what}: 消えた行を引けない (`gone.log` の件を失った)。 段 {:?}", trail.lock().unwrap());
         assert_same_everywhere(&b, &r, world, &times, &[1, 2, 3, 4], &what);
+    }
+}
+
+/// 電源断で長さだけ届き、末尾の 2 件が 0 でも DB を開いて履歴を使い続けられる。
+#[test]
+fn open_with_two_unwritten_history_records() {
+    let Peer { eng, transport, syncer, _dir: dir } = Peer::new("torn-logs", 2);
+    eng.oplog_sync().unwrap();
+    drop((syncer, transport, eng));
+    for name in ["gone.log", "dels.log"] {
+        std::fs::write(format!("{}/hist/{name}", dir.0), [0u8; 64]).unwrap();
+    }
+    let eng = Engine::open_concurrent_with_oplog(&dir.0, CAP).unwrap();
+    assert!(eng.history_declarations().iter().any(|c| c == COL));
+    eng.oplog_sync().unwrap();
+    drop(eng);
+    for name in ["gone.log", "dels.log"] {
+        assert_eq!(std::fs::metadata(format!("{}/hist/{name}", dir.0)).unwrap().len(), 0);
+    }
+}
+
+/// 2 件目の削除が途中で切れた全パターン。最新の削除は本体にあるが、古い方はログにしかない。
+/// 復旧の同期と再起動を挟んでも、最初の削除の前の書き込みだけが履歴に入る。
+#[test]
+fn valid_first_delete_survives_repair_and_another_reopen() {
+    let base = now_ms() + 300_000;
+    let world = enchudb_oplog::make_eid(1, 0);
+    for len in (32..=64).rev() {
+        let b = small_peer("dt-prefix", 2, 4, false);
+        let note = b.hid();
+        let plain = b.eng.himo_id("notes.plain").unwrap() as u16;
+        b.receive(
+            1,
+            &[
+                tie(h(base, 0, 1), 1, world, plain, 9),
+                delete(h(base + 20, 0, 1), 1, world),
+            ],
+        );
+        b.receive(5, &[delete(h(base + 40, 0, 5), 5, world)]);
+        b.eng.oplog_sync().unwrap();
+        let Peer {
+            eng,
+            transport,
+            syncer,
+            _dir: dir,
+        } = b;
+        drop((syncer, transport, eng));
+        let log = format!("{}/hist/dels.log", dir.0);
+        let original = std::fs::read(&log).unwrap();
+        assert_eq!(original.len(), 64);
+        assert_eq!(
+            u64::from_le_bytes(original[16..24].try_into().unwrap()),
+            base + 20
+        );
+        std::fs::write(&log, &original[..len]).unwrap();
+        let eng = Engine::open_concurrent_with_oplog(&dir.0, CAP).unwrap();
+        eng.oplog_sync().unwrap();
+        drop(eng);
+        let restored = std::fs::metadata(&log).unwrap().len();
+        let b = Peer::open(dir.0.clone(), 2);
+        b.receive(
+            3,
+            &[
+                tie(h(base + 10, 0, 3), 3, world, note, 2),
+                tie(h(base + 30, 0, 3), 3, world, note, 4),
+            ],
+        );
+        assert_eq!(b.at(world, pack(h(base + 15, 0, 0))).value, Some(2));
+        let v = b.at(world, pack(h(base + 35, 0, 0))).value;
+        assert_eq!(restored, (len / 32 * 32) as u64, "復旧前の長さ {len}");
+        assert_eq!(v, None, "log {len} -> {restored}");
     }
 }

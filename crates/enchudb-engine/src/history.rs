@@ -4572,6 +4572,8 @@ pub struct DeleteTimes {
     path: Option<PathBuf>,
     /// fsync していない件がある
     unsynced: bool,
+    // 末尾が壊れているか追記に失敗したら、次の同期でメモリの表から全体を書き直す。
+    needs_rewrite: bool,
 }
 
 fn del_record(key: (u32, u32), d: enchudb_oplog::Hlc) -> [u8; GONE_REC] {
@@ -4630,7 +4632,11 @@ impl DeleteTimes {
     fn rewrite(&mut self) -> io::Result<()> {
         let Some(p) = self.path.clone() else { return Ok(()) };
         let mut b = Vec::new();
-        let mut keys: Vec<_> = self.map.iter().filter(|(_, v)| v.len() >= 2).collect();
+        // 2 件目が書きかけなら、ログから読めた 1 件目は最新の削除より古いことがある。
+        // 再起動後も最初の削除で線を引けるように、読み戻した 1 件も残す。
+        let mut keys: Vec<_> = self.map.iter()
+            .filter(|(_, v)| v.len() >= 2 || v.first().is_some_and(|x| x.1))
+            .collect();
         keys.sort_unstable_by_key(|x| *x.0);
         for (&k, v) in keys {
             for &(d, _) in v {
@@ -4643,6 +4649,7 @@ impl DeleteTimes {
                 v.iter_mut().for_each(|x| x.1 = true);
             }
         }
+        self.needs_rewrite = false;
         self.unsynced = false;
         Ok(())
     }
@@ -4661,6 +4668,8 @@ pub struct GoneRows {
     path: Option<PathBuf>,
     /// fsync していない件がある
     unsynced: bool,
+    // 末尾が壊れているか追記に失敗したら、次の同期でメモリの表から全体を書き直す。
+    needs_rewrite: bool,
 }
 
 const GONE_REC: usize = 32;
@@ -4717,6 +4726,7 @@ impl GoneRows {
             b.extend_from_slice(&gone_record(k, row, t));
         }
         write_atomic_parts(&p, &[&b])?;
+        self.needs_rewrite = false;
         self.unsynced = false;
         Ok(())
     }
@@ -4789,43 +4799,63 @@ impl Default for Histories {
     }
 }
 
+// 書き手だけが呼ぶ。未完の末尾を残して追記すると、次の open がその先の正常な記録も読めなくなる。
+fn read_history_log(path: &Path) -> io::Result<(Vec<u8>, bool)> {
+    let mut bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), false)),
+        Err(e) => return Err(e),
+    };
+    // 長さだけが先に届くと、末尾の数件がまとめて 0 になる。0.41.1 と同じく先頭から読めた分を使う。
+    let valid = bytes.chunks_exact(GONE_REC)
+        .take_while(|rec| u32::from_le_bytes(rec[28..32].try_into().unwrap()) == gone_check(rec))
+        .count() * GONE_REC;
+    let torn = valid != bytes.len();
+    if torn {
+        eprintln!("warning: history: {}: ignoring {} bytes from offset {valid}; will rewrite on sync",
+            path.display(), bytes.len() - valid);
+        bytes.truncate(valid);
+    }
+    Ok((bytes, torn))
+}
+
 impl Histories {
-    /// 消えた行の表 ([`GoneRows`]) を `dir` の `hist/gone.log` に置く (無ければ作らない。 読めた件を戻す)。 2 回目からは何もしない。
+    /// 既存の呼び出しとの互換用。DB を開く経路は try_gone_attach で読み取りエラーを呼び手に返す。
     pub fn gone_attach(&self, dir: &Path) {
+        if let Err(e) = self.try_gone_attach(dir) {
+            eprintln!("warning: history: cannot attach history logs ({e})");
+        }
+    }
+
+    /// 両方のログが読めてから登録する。片方の失敗で次の attach を飛ばさない。
+    pub(crate) fn try_gone_attach(&self, dir: &Path) -> io::Result<()> {
         let mut g = self.gone.lock().unwrap_or_else(|p| p.into_inner());
         if g.path.is_some() {
-            return;
+            return Ok(());
         }
-        let p = dir.join("hist").join("gone.log");
-        if let Ok(b) = std::fs::read(&p) {
-            for rec in b.chunks_exact(GONE_REC) {
-                if u32::from_le_bytes(rec[28..32].try_into().unwrap()) != gone_check(rec) {
-                    break; // 書きかけの末尾
-                }
-                let u = |o: usize| u32::from_le_bytes(rec[o..o + 4].try_into().unwrap());
-                let tomb = enchudb_oplog::Hlc { wall: u64::from_le_bytes(rec[16..24].try_into().unwrap()), logical: u(24), peer: u(12) };
-                g.absorb((u(0), u(4)), u(8), tomb);
-            }
-        }
-        g.path = Some(p);
-        drop(g);
-        // 削除の時刻の表 (`hist/dels.log`、 0.41.0 の DB には無い = 空から)
         let mut d = self.dels.lock().unwrap_or_else(|p| p.into_inner());
-        if d.path.is_some() {
-            return;
+        let gone = dir.join("hist").join("gone.log");
+        let dels = dir.join("hist").join("dels.log");
+        let mut rows = GoneRows::default();
+        let (records, torn) = read_history_log(&gone)?;
+        rows.needs_rewrite = torn;
+        for rec in records.chunks_exact(GONE_REC) {
+            let u = |o: usize| u32::from_le_bytes(rec[o..o + 4].try_into().unwrap());
+            let tomb = enchudb_oplog::Hlc { wall: u64::from_le_bytes(rec[16..24].try_into().unwrap()), logical: u(24), peer: u(12) };
+            rows.absorb((u(0), u(4)), u(8), tomb);
         }
-        let p = dir.join("hist").join("dels.log");
-        if let Ok(b) = std::fs::read(&p) {
-            for rec in b.chunks_exact(GONE_REC) {
-                if u32::from_le_bytes(rec[28..32].try_into().unwrap()) != gone_check(rec) {
-                    break; // 書きかけの末尾
-                }
-                let u = |o: usize| u32::from_le_bytes(rec[o..o + 4].try_into().unwrap());
-                let del = enchudb_oplog::Hlc { wall: u64::from_le_bytes(rec[16..24].try_into().unwrap()), logical: u(12), peer: u(8) };
-                d.absorb((u(0), u(4)), &[del], true);
-            }
+        drop(records);
+        let (records, torn) = read_history_log(&dels)?;
+        d.needs_rewrite = torn;
+        for rec in records.chunks_exact(GONE_REC) {
+            let u = |o: usize| u32::from_le_bytes(rec[o..o + 4].try_into().unwrap());
+            let del = enchudb_oplog::Hlc { wall: u64::from_le_bytes(rec[16..24].try_into().unwrap()), logical: u(12), peer: u(8) };
+            d.absorb((u(0), u(4)), &[del], true);
         }
-        d.path = Some(p);
+        rows.path = Some(gone);
+        *g = rows;
+        d.path = Some(dels);
+        Ok(())
     }
 
     /// 消えた行の表と削除の時刻の表の file を消す (宣言を全部外した時)。
@@ -4834,15 +4864,13 @@ impl Histories {
         if let Some(p) = g.path.take() {
             let _ = std::fs::remove_file(p);
         }
-        g.map.clear();
-        g.unsynced = false;
+        *g = GoneRows::default();
         drop(g);
         let mut d = self.dels.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(p) = d.path.take() {
             let _ = std::fs::remove_file(p);
         }
-        d.map.clear();
-        d.unsynced = false;
+        *d = DeleteTimes::default();
     }
 
     /// 行 `key` (書き手の peer, 書き手の番号) に届いた削除 `del` と、 それまでに知っていた削除 `known` (行の削除の版数など、 0 = なし)
@@ -4854,8 +4882,10 @@ impl Histories {
         }
         let new = d.absorb(key, &[known, del], false);
         if !new.is_empty()
+            && !d.needs_rewrite
             && let Err(e) = d.append(key, &new)
         {
+            d.needs_rewrite = true;
             eprintln!("warning: history: cannot record a delete time ({e}); a write between two deletes of a row may enter its history");
         }
     }
@@ -4870,8 +4900,10 @@ impl Histories {
     pub fn gone_note(&self, key: (u32, u32), row: u32, tomb: enchudb_oplog::Hlc) {
         let mut g = self.gone.lock().unwrap_or_else(|p| p.into_inner());
         if g.absorb(key, row, tomb)
+            && !g.needs_rewrite
             && let Err(e) = g.append(&gone_record(key, row, tomb))
         {
+            g.needs_rewrite = true;
             eprintln!("warning: history: cannot record a removed row ({e}); a write older than its delete may not reach its history");
         }
     }
@@ -4910,9 +4942,10 @@ impl Histories {
     }
 
     /// 書き出し: 消えた行の表と削除の時刻の表の足した件を fsync する。 本体の書き出しが tomb.seg の前 (使い回しの門を閉じた後、 0 にした
-    /// tomb.seg・生きている印より先) と最後に呼ぶ。 表の lock は fsync の間持たない (使い回しを待たせない): 印を下ろしてから書き出し、
+    /// tomb.seg・生きている印より先) と最後に呼ぶ。 通常の追記では表の lock は fsync の間持たない (使い回しを待たせない): 印を下ろしてから書き出し、
     /// 失敗したら印を戻す。 印を下ろした後に足した件は印を立て直す (次の書き出しで届く)。 書き出す側は 1 本ずつ (`gone_sync_lock`):
     /// 並んだ書き出し (consumer の周期と `oplog_sync` の呼び手) の後の方が、 前の方の下ろした印を見て fsync の済む前に返らない。
+    /// 未完の末尾や追記の失敗から戻す時だけ、表の lock を持ったまま全体を書き直して同期する。
     pub fn gone_sync(&self) -> io::Result<()> {
         let _one = self.gone_sync_lock.lock().unwrap_or_else(|p| p.into_inner());
         fn sync_one(path: Option<PathBuf>) -> io::Result<()> {
@@ -4932,6 +4965,9 @@ impl Histories {
         };
         let gone = {
             let mut g = self.gone.lock().unwrap_or_else(|p| p.into_inner());
+            if g.needs_rewrite {
+                g.rewrite()?;
+            }
             let GoneRows { unsynced, path, .. } = &mut *g;
             take(unsynced, path)
         };
@@ -4943,6 +4979,9 @@ impl Histories {
         }
         let dels = {
             let mut d = self.dels.lock().unwrap_or_else(|p| p.into_inner());
+            if d.needs_rewrite {
+                d.rewrite()?;
+            }
             let DeleteTimes { unsynced, path, .. } = &mut *d;
             take(unsynced, path)
         };
@@ -6118,3 +6157,144 @@ mod tests {
     }
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod history_log_recovery {
+    use super::*;
+    use enchudb_oplog::Hlc;
+    use std::{fs, io::Write};
+
+    struct Temp(PathBuf);
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    fn temp() -> Temp {
+        let p = std::env::temp_dir().join(format!(
+            "enchu-hist-{}",
+            format_args!(
+                "{}-{:?}-{}",
+                std::process::id(),
+                std::thread::current().id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            )
+        ));
+        fs::create_dir(&p).unwrap();
+        fs::create_dir(p.join("hist")).unwrap();
+        Temp(p)
+    }
+    const A: Hlc = Hlc {
+        peer: 1,
+        wall: 100,
+        logical: 0,
+    };
+    const B: Hlc = Hlc {
+        peer: 2,
+        wall: 200,
+        logical: 0,
+    };
+    fn note(h: &Histories, key: u32) {
+        h.del_note((1, key), B, A);
+        h.gone_note((1, key), 7, B);
+    }
+    fn check(h: &Histories, key: u32) {
+        assert_eq!(h.del_times((1, key)), vec![A, B]);
+        assert_eq!(h.gone_of((1, key)), Some((7, B)));
+    }
+    #[test]
+    fn append_after_torn_tail_survives_reopen() {
+        for len in [0, 1, 3, 31, 32, 33, 40, 64, 96, 4096] {
+            let t = temp();
+            let h = Histories::default();
+            h.try_gone_attach(&t.0).unwrap();
+            note(&h, 1);
+            h.gone_sync().unwrap();
+            drop(h);
+            for name in ["gone.log", "dels.log"] {
+                fs::OpenOptions::new()
+                    .append(true)
+                    .open(t.0.join("hist").join(name))
+                    .unwrap()
+                    .write_all(&vec![0; len])
+                    .unwrap();
+            }
+            let h = Histories::default();
+            h.try_gone_attach(&t.0).unwrap();
+            note(&h, 2);
+            h.gone_sync().unwrap();
+            drop(h);
+            let h = Histories::default();
+            h.try_gone_attach(&t.0).unwrap();
+            check(&h, 1);
+            check(&h, 2);
+        }
+    }
+    #[test]
+    fn failed_append_is_retried_by_sync() {
+        let t = temp();
+        let h = Histories::default();
+        h.try_gone_attach(&t.0).unwrap();
+        let dir = t.0.join("hist");
+        fs::remove_dir(&dir).unwrap();
+        fs::write(&dir, []).unwrap();
+        note(&h, 1);
+        assert!(h.gone_sync().is_err());
+        note(&h, 2);
+        fs::remove_file(&dir).unwrap();
+        fs::create_dir(&dir).unwrap();
+        h.gone_sync().unwrap();
+        drop(h);
+        let h = Histories::default();
+        h.try_gone_attach(&t.0).unwrap();
+        check(&h, 1);
+        check(&h, 2);
+    }
+    #[test]
+    fn corrupt_middle_keeps_prefix_and_defers_rewrite() {
+        let t = temp();
+        let h = Histories::default();
+        h.try_gone_attach(&t.0).unwrap();
+        note(&h, 1);
+        note(&h, 2);
+        note(&h, 3);
+        h.gone_sync().unwrap();
+        drop(h);
+        let paths = [t.0.join("hist/gone.log"), t.0.join("hist/dels.log")];
+        let damaged = paths.each_ref().map(|path| {
+            let mut b = fs::read(path).unwrap();
+            let offset = b.len() / 3;
+            b[offset..offset + GONE_REC].fill(0);
+            fs::write(path, &b).unwrap();
+            b
+        });
+        let h = Histories::default();
+        h.try_gone_attach(&t.0).unwrap();
+        check(&h, 1);
+        note(&h, 4);
+        for (path, old) in paths.iter().zip(damaged) {
+            assert_eq!(fs::read(path).unwrap(), old);
+        }
+        h.gone_sync().unwrap();
+        drop(h);
+        let h = Histories::default();
+        h.try_gone_attach(&t.0).unwrap();
+        check(&h, 1);
+        check(&h, 4);
+    }
+
+    #[test]
+    fn unreadable_log_can_be_attached_after_retry() {
+        let t = temp();
+        let p = t.0.join("hist/dels.log");
+        fs::create_dir(&p).unwrap();
+        let h = Histories::default();
+        assert!(h.try_gone_attach(&t.0).is_err());
+        fs::remove_dir(&p).unwrap();
+        fs::write(&p, del_record((1, 1), B)).unwrap();
+        h.try_gone_attach(&t.0).unwrap();
+        assert_eq!(h.del_times((1, 1)), vec![B]);
+    }
+}
