@@ -1150,8 +1150,15 @@ impl HistCol {
         self.trim_state().map_or(0, |t| t.boundary)
     }
 
-    /// identity `eid` の土台 (捨てた区間の中の最新の entry)。
+    /// identity `eid` の土台 (捨てた区間の中の最新の entry)。 最新が値なし (外した / 消した) の土台は無いとして返す (読み・繋ぎは
+    /// 土台の無い identity と同じ)。
     fn base_of(&self, eid: u32) -> Option<BaseRec> {
+        self.base_with_absent(eid).filter(|b| b.value != ABSENT)
+    }
+
+    /// [`Self::base_of`] の、 値なしの土台も返す版 (時刻で比べる所: 捨てる時に前の土台と比べる、 デッキを作る時に土台より古い entry を
+    /// 飛ばす)。
+    fn base_with_absent(&self, eid: u32) -> Option<BaseRec> {
         self.trim_state().and_then(|t| t.get(eid).copied())
     }
 
@@ -1920,7 +1927,7 @@ impl HistCol {
         // 捨てた区間の後は、 土台がその値の identity を最初の束に
         let mut init: Vec<Vec<u32>> = vec![Vec::new(); want.len()];
         if let Some(t) = self.trim_state() {
-            for b in &t.base {
+            for b in t.base.iter().filter(|b| b.value != ABSENT) {
                 if let Ok(i) = want.binary_search(&b.value) {
                     init[i].push(b.eid);
                 }
@@ -2058,6 +2065,11 @@ impl HistCol {
             }
             let Some(e) = e else { continue };
             if e.flags & (flag::VOID | flag::LAZY) != 0 {
+                continue;
+            }
+            // 土台 (捨てた entry の最新) より時刻の古い entry: 地平以後はどの時点でも土台が勝つ (残した区間にある時刻の戻る entry。
+            // 鎖でその次の entry は捨てた区間に居て、 抜ける差分が並びに来ない)。 土台が最初の束に入っているので差分を足さない
+            if self.base_with_absent(e.eid).is_some_and(|b| b.time > e.time) {
                 continue;
             }
             // 前の entry を捨てた区間に置いた entry の前の値は土台
@@ -3054,9 +3066,18 @@ impl HistCol {
             return Ok(None);
         }
         let scan_ms = t0.elapsed().as_secs_f64() * 1e3;
-        // 前の土台に重ねる。 値の無い土台 (外した / 消した) は持たない (読みは値なしで同じ)
-        let mut base: Vec<BaseRec> = cur.map(|c| c.base.iter().filter(|b| !latest.contains_key(&b.eid)).copied().collect()).unwrap_or_default();
-        base.extend(latest.into_values().map(|(_, _, r)| r).filter(|r| r.value != ABSENT));
+        // 前の土台に重ねる: identity ごとに前の土台と今回の最新を (時刻, 位置) で比べて新しい方 (前の土台の位置は今回の entry のどれより
+        // 前なので、 時刻が同じなら今回の方)。 区間の順に時刻が進む間は今回の最新がいつも勝つが、 時刻の戻る entry (開く時の再生 /
+        // 突き合わせが末尾に足す) が後ろの区間にあると、 前に捨てた entry の方が新しい。 値なしの最新 (外した / 消した) も時刻を持つ
+        // 土台として残す (読みには値なし = `base_of` は返さない): 無くすと、 さらに後ろの区間にある古い entry を次に捨てる時に比べる
+        // 相手が無く、 古い値が土台になる
+        let mut base: Vec<BaseRec> = match cur {
+            Some(c) => c.base.iter().filter(|b| latest.get(&b.eid).is_none_or(|&(lt, _, _)| lt < b.time)).copied().collect(),
+            None => Vec::new(),
+        };
+        base.extend(
+            latest.into_values().map(|(_, _, r)| r).filter(|r| cur.and_then(|c| c.get(r.eid)).is_none_or(|b| r.time >= b.time)),
+        );
         base.sort_unstable_by_key(|b| b.eid);
         let next = Trimmed { boundary: k << self.shift, horizon: h, base };
         let base_bytes = next.store(&self.dir, self.hid, || {
@@ -3065,7 +3086,7 @@ impl HistCol {
         })?;
         #[cfg(feature = "crashsim")]
         self.test_abort_point(2);
-        let bases = next.base.len() as u64;
+        let bases = next.base.iter().filter(|b| b.value != ABSENT).count() as u64;
         // 見せる: 境・土台は 1 つの物で入れ替える (読み手は 1 回の読みの間 1 つを掴む)。 地平は後 (地平より後の読みは新しい境で答えられる)
         let old = self.trim.swap(Box::into_raw(Box::new(next)), Ordering::AcqRel);
         self.trimmed.store(true, Ordering::Release);
@@ -3637,5 +3658,200 @@ mod tests {
         assert_eq!(c.value_at(5, 5, 1005).unwrap().value, Some(90));
         assert_eq!(c.value_at(5, y, 5500).unwrap().value, Some(1000));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 区間の終わりまで場所 2 (identity 2) の entry で埋める (時刻 `*t` から 1 ずつ、 値は毎回違う)。 埋めた後の時刻の最大。
+    fn pad_section(c: &HistCol, t: &mut u64, v: &mut u64) -> u64 {
+        while !c.len().is_multiple_of(1 << c.shift) {
+            *v += 1;
+            assert!(c.note(2, 2, Some(*v), *t, 0).unwrap());
+            *t += 1;
+        }
+        *t - 1
+    }
+
+    /// 時刻の戻る entry (開く時の再生 / 突き合わせが末尾に足す) が後ろの区間にある時、 2 回に分けて捨てても地平以後の答えは捨てる前と
+    /// 同じ。 区間は 16 件 (shift 4、 下限)。 identity 1 (場所 1) の entry:
+    ///
+    /// - 区間 0: (値の形) 時刻 5・値 50 / (値なしの形) 時刻 1・値 10、 時刻 5・値 50
+    /// - 区間 1: 時刻 3 の entry (値の形は値 30、 値なしの形は外した = 値なし)。 `note` で前の時刻を渡すと、 繋ぐ時の計画 (`plan`) が
+    ///   「時刻の戻る entry」 と見て場所を繋ぎ直す (`apply_e` → `relink_slot`)。 開く時の WAL の再生 (`hist_replayed` → `note_raw` →
+    ///   係が繋ぐ) と同じ道で、 時刻 3 の entry の page だけ電源断で失い、 再生がそれを末尾に足し直した像。 再生は地平より後の時刻しか
+    ///   足さないので、 この像は 「捨てる前の session の開く時に足され、 捨てるのはその後」。 crashsim で実際に落とす形より近道だが、
+    ///   足した後の entry と鎖は同じ (違いは誰が `note_raw` を呼ぶかだけ)
+    ///
+    /// 他の identity (場所 2) の entry で区間を埋め、 区間 1 に時刻の大きい entry を置いて 1 回目を区間 0 で止める。 2 回目は区間 1 も
+    /// 捨てる。 鎖は 時刻 3 → 時刻 5 の順なので、 地平以後の値は 50。 前の作り方は 2 回目に土台を今回の最新 (時刻 3) で時刻を比べずに
+    /// 置き換え、 30 / 値なし を返した。 デッキは捨てる前に見始めた形 (畳む道 `EDeck::compact`) と、 捨てた後に初めて見る形 (残した
+    /// 区間をなめて作る道 `observe_e` / `scan_decks`) の両方を見る。
+    fn drop_twice_with_an_older_entry_behind(absent: bool, deck_before: bool) {
+        let d = tmp(&format!("drop_older_{absent}_{deck_before}"));
+        let c = HistCol::create_with(&d, 7, 0, 64, MIN_SECTION_SHIFT).unwrap();
+        let tag = format!("absent={absent} deck_before={deck_before}");
+        let (mut t, mut v) = (6u64, 100u64);
+        // 区間 0
+        if absent {
+            assert!(c.note(1, 1, Some(10), 1, 0).unwrap());
+        }
+        assert!(c.note(1, 1, Some(50), 5, 0).unwrap());
+        let max0 = pad_section(&c, &mut t, &mut v);
+        // 区間 1: 時刻の戻る entry (時刻 3) と、 1 回目を止める時刻の大きい entry
+        let older = if absent { None } else { Some(30) };
+        assert!(c.note(1, 1, older, 3, 0).unwrap(), "{tag}: 時刻の戻る entry が鎖に残る");
+        t = 1000;
+        let max1 = pad_section(&c, &mut t, &mut v);
+        // 区間 2 (埋めない: 2 回目を区間 1 で止める)
+        assert!(c.note(2, 2, Some(1), 5000, 0).unwrap());
+        // 前提: 捨てる前、 鎖は 時刻 3 → 時刻 5 の順で地平以後の値は 50、 時点 4 は時刻 3 の entry
+        assert_eq!(c.value_at(1, 1, 100).unwrap().value, Some(50), "{tag}: 前提");
+        assert_eq!(c.value_at(1, 1, 4).unwrap().value, older, "{tag}: 前提");
+        if deck_before {
+            assert_eq!(c.pull_at_e(50, 100).unwrap(), vec![1], "{tag}: 前提");
+            assert!(c.pull_at_e(30, 100).unwrap().is_empty(), "{tag}: 前提");
+            assert!(c.pull_at_e(10, 100).unwrap().is_empty(), "{tag}: 前提");
+        }
+        let see = |c: &HistCol, when: &str, t: u64| {
+            assert_eq!(c.value_at(1, 1, t).unwrap().value, Some(50), "{tag} {when}: value_at t={t}");
+            assert_eq!(c.pull_at_e(50, t).unwrap(), vec![1], "{tag} {when}: pull_at 50 t={t}");
+            assert!(c.pull_at_e(30, t).unwrap().is_empty(), "{tag} {when}: pull_at 30 t={t}");
+            assert!(c.pull_at_e(10, t).unwrap().is_empty(), "{tag} {when}: pull_at 10 t={t}");
+            let h = c.history(1, 1);
+            assert_eq!(h.last().map(|x| (x.time, x.value)), Some((5, Some(50))), "{tag} {when}: history {h:?}");
+        };
+        // 1 回目: 区間 0 だけ (区間 1 の最大は 1000 台)
+        let r = c.drop_before(500, || {}).unwrap().expect("1 回目");
+        assert_eq!((r.sections, r.horizon), (1, max0), "{tag}");
+        see(&c, "1 回目の後", max0);
+        see(&c, "1 回目の後", 4000);
+        c.forget_decks();
+        see(&c, "1 回目の後に作り直したデッキ", 4000);
+        // 2 回目: 区間 1 も (区間 2 は埋まっていない)
+        let r = c.drop_before(4000, || {}).unwrap().expect("2 回目");
+        assert_eq!((r.sections, r.horizon), (1, max1), "{tag}");
+        see(&c, "2 回目の後", max1);
+        see(&c, "2 回目の後", 4000);
+        c.forget_decks();
+        see(&c, "2 回目の後に作り直したデッキ", 4000);
+        assert_eq!(c.history(1, 1).len(), 1, "{tag}: 全部捨てた identity の一覧は土台だけ");
+        // 開き直しても同じ (土台は file から)
+        c.rebase().unwrap();
+        drop(c);
+        let c = HistCol::open(&d, 7, 64, false).unwrap();
+        c.finish_open(|e| e).unwrap();
+        see(&c, "開き直した後", 4000);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn drop_twice_keeps_the_newer_base_over_an_older_entry_behind() {
+        for deck_before in [false, true] {
+            drop_twice_with_an_older_entry_behind(false, deck_before);
+        }
+    }
+
+    #[test]
+    fn drop_twice_keeps_the_base_over_an_older_untie_behind() {
+        for deck_before in [false, true] {
+            drop_twice_with_an_older_entry_behind(true, deck_before);
+        }
+    }
+
+    /// 同じ時刻で値の違う 2 つの entry (時刻を詰める所で logical を切った / 時計の entry) が前と後ろの区間に分かれた時: 鎖は位置の順
+    /// (後ろが勝つ) なので、 2 回目に捨てた後も後ろの値。 前の土台と比べる時、 時刻が同じなら今回の方 (位置が後ろ)。 デッキを作る時も
+    /// 土台と同じ時刻の entry は飛ばさない。
+    #[test]
+    fn drop_twice_with_the_same_time_keeps_the_later_entry() {
+        for deck_before in [false, true] {
+            let d = tmp(&format!("drop_same_time_{deck_before}"));
+            let c = HistCol::create_with(&d, 7, 0, 64, MIN_SECTION_SHIFT).unwrap();
+            let (mut t, mut v) = (6u64, 100u64);
+            assert!(c.note(1, 1, Some(50), 5, 0).unwrap());
+            let max0 = pad_section(&c, &mut t, &mut v);
+            assert!(c.note(1, 1, Some(30), 5, 0).unwrap(), "同じ時刻で値の違う entry");
+            t = 1000;
+            let max1 = pad_section(&c, &mut t, &mut v);
+            assert!(c.note(2, 2, Some(1), 5000, 0).unwrap());
+            assert_eq!(c.value_at(1, 1, 100).unwrap().value, Some(30), "前提");
+            if deck_before {
+                assert_eq!(c.pull_at_e(30, 100).unwrap(), vec![1], "前提");
+            }
+            for (cut, horizon) in [(500u64, max0), (4000, max1)] {
+                let r = c.drop_before(cut, || {}).unwrap().expect("捨てた");
+                assert_eq!((r.sections, r.horizon), (1, horizon));
+                assert_eq!(r.bases, 2, "土台は identity ごとに 1 つ (identity 1 と 2)");
+                for fresh in [false, true] {
+                    if fresh {
+                        c.forget_decks();
+                    }
+                    for at in [horizon, 4000] {
+                        let tag = format!("deck_before={deck_before} fresh={fresh} {cut} まで捨てた後 t={at}");
+                        assert_eq!(c.value_at(1, 1, at).unwrap().value, Some(30), "{tag}");
+                        assert_eq!(c.pull_at_e(30, at).unwrap(), vec![1], "{tag}");
+                        assert!(c.pull_at_e(50, at).unwrap().is_empty(), "{tag}");
+                    }
+                }
+                assert_eq!(c.history(1, 1).last().map(|x| x.value), Some(Some(30)));
+            }
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    /// 値なしの最新 (外した) が前の土台より新しく、 さらに後ろの区間にそれより古い entry がある時: 3 回に分けて捨てても地平以後は値なし。
+    /// 値なしの最新を 「土台なし」 にすると 2 回目で前の土台 (時刻 5) を外した後、 3 回目に時刻 3 の entry と比べる物が無く、 時刻 3 の
+    /// 値が土台になる。 値なしも時刻を持つ土台 (読みには値なし) として残す。
+    #[test]
+    fn drop_three_times_keeps_a_newer_untie_over_an_older_entry_behind() {
+        for deck_before in [false, true] {
+            let d = tmp(&format!("drop_older_3_{deck_before}"));
+            let c = HistCol::create_with(&d, 7, 0, 64, MIN_SECTION_SHIFT).unwrap();
+            let (mut t, mut v) = (6u64, 100u64);
+            // 区間 0: 時刻 5・値 50
+            assert!(c.note(1, 1, Some(50), 5, 0).unwrap());
+            let max0 = pad_section(&c, &mut t, &mut v);
+            // 区間 1: 時刻 200 で外す
+            assert!(c.note(1, 1, None, 200, 0).unwrap());
+            t = 201;
+            let max1 = pad_section(&c, &mut t, &mut v);
+            // 区間 2: 時刻の戻る entry (時刻 3・値 30) と時刻の大きい entry
+            assert!(c.note(1, 1, Some(30), 3, 0).unwrap());
+            t = 1000;
+            let max2 = pad_section(&c, &mut t, &mut v);
+            // 区間 3
+            assert!(c.note(2, 2, Some(1), 5000, 0).unwrap());
+            assert_eq!(c.value_at(1, 1, 300).unwrap().value, None, "前提");
+            assert_eq!(c.value_at(1, 1, 100).unwrap().value, Some(50), "前提");
+            assert_eq!(c.value_at(1, 1, 4).unwrap().value, Some(30), "前提");
+            if deck_before {
+                assert!(c.pull_at_e(30, 300).unwrap().is_empty(), "前提");
+                assert!(c.pull_at_e(50, 300).unwrap().is_empty(), "前提");
+            }
+            for (cut, horizon) in [(100u64, max0), (500, max1), (4000, max2)] {
+                let r = c.drop_before(cut, || {}).unwrap().expect("捨てた");
+                assert_eq!((r.sections, r.horizon), (1, horizon));
+                // 持っていたデッキ (畳んだ物) と、 捨てた後に作り直したデッキ (残した区間をなめる)
+                for fresh in [false, true] {
+                    if fresh {
+                        c.forget_decks();
+                    }
+                    for at in [horizon, 4000] {
+                        let tag = format!("deck_before={deck_before} fresh={fresh} {cut} まで捨てた後 t={at}");
+                        // 時刻 200 で外すまでは 50
+                        let want = (at < 200).then_some(50);
+                        assert_eq!(c.value_at(1, 1, at).unwrap().value, want, "{tag}");
+                        assert!(c.pull_at_e(30, at).unwrap().is_empty(), "{tag}: pull_at 30");
+                        let deck = c.pull_at_e(50, at).unwrap();
+                        assert_eq!(deck, if want.is_some() { vec![1] } else { vec![] }, "{tag}: pull_at 50");
+                    }
+                }
+                // 外した所まで捨てた後の一覧は空 (値なしの土台は読みに見せない)
+                let h = c.history(1, 1);
+                if horizon >= 200 {
+                    assert!(h.is_empty(), "deck_before={deck_before} {cut} まで捨てた後: {h:?}");
+                } else {
+                    assert_eq!(h.last().map(|x| x.value), Some(None), "deck_before={deck_before} {cut} まで捨てた後: {h:?}");
+                }
+            }
+            let _ = std::fs::remove_dir_all(&d);
+        }
     }
 }
