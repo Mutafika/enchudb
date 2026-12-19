@@ -1,0 +1,56 @@
+[
+ {
+  "name": "O1 前の土台と時刻で比べない (今回の最新で置き換える、 値なしの土台は残す)",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        let mut base: Vec<BaseRec> = match cur {\n            Some(c) => c.base.iter().filter(|b| latest.get(&b.eid).is_none_or(|&(lt, _, _)| lt < b.time)).copied().collect(),\n            None => Vec::new(),\n        };\n        base.extend(\n            latest.into_values().map(|(_, _, r)| r).filter(|r| cur.and_then(|c| c.get(r.eid)).is_none_or(|b| r.time >= b.time)),\n        );\n",
+  "replace": "        let mut base: Vec<BaseRec> = cur.map(|c| c.base.iter().filter(|b| !latest.contains_key(&b.eid)).copied().collect()).unwrap_or_default();\n        base.extend(latest.into_values().map(|(_, _, r)| r));\n"
+ },
+ {
+  "name": "O2 前の作り方に戻す (時刻で比べない + 値なしの土台を持たない)",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        let mut base: Vec<BaseRec> = match cur {\n            Some(c) => c.base.iter().filter(|b| latest.get(&b.eid).is_none_or(|&(lt, _, _)| lt < b.time)).copied().collect(),\n            None => Vec::new(),\n        };\n        base.extend(\n            latest.into_values().map(|(_, _, r)| r).filter(|r| cur.and_then(|c| c.get(r.eid)).is_none_or(|b| r.time >= b.time)),\n        );\n",
+  "replace": "        let mut base: Vec<BaseRec> = cur.map(|c| c.base.iter().filter(|b| !latest.contains_key(&b.eid)).copied().collect()).unwrap_or_default();\n        base.extend(latest.into_values().map(|(_, _, r)| r).filter(|r| r.value != ABSENT));\n"
+ },
+ {
+  "name": "O3 値なしの最新を土台なしにする (時刻では比べる)",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "latest.into_values().map(|(_, _, r)| r).filter(|r| cur.and_then",
+  "replace": "latest.into_values().map(|(_, _, r)| r).filter(|r| r.value != ABSENT).filter(|r| cur.and_then"
+ },
+ {
+  "name": "O4 時刻が同じなら前の土台を残す (前の土台の側)",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "is_none_or(|&(lt, _, _)| lt < b.time)",
+  "replace": "is_none_or(|&(lt, _, _)| lt <= b.time)"
+ },
+ {
+  "name": "O5 時刻が同じなら前の土台を残す (今回の側)",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "is_none_or(|b| r.time >= b.time)",
+  "replace": "is_none_or(|b| r.time > b.time)"
+ },
+ {
+  "name": "O6 デッキを作る時に土台より古い entry を飛ばさない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "if self.base_with_absent(e.eid).is_some_and(|b| b.time > e.time) {",
+  "replace": "if false && self.base_with_absent(e.eid).is_some_and(|b| b.time > e.time) {"
+ },
+ {
+  "name": "O7 デッキを作る時に土台と同じ時刻の entry も飛ばす",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "if self.base_with_absent(e.eid).is_some_and(|b| b.time > e.time) {",
+  "replace": "if self.base_with_absent(e.eid).is_some_and(|b| b.time >= e.time) {"
+ },
+ {
+  "name": "O8 デッキを作る時に値のある土台だけを見る (値なしの土台より古い entry を飛ばさない)",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "if self.base_with_absent(e.eid).is_some_and(|b| b.time > e.time) {",
+  "replace": "if self.base_of(e.eid).is_some_and(|b| b.time > e.time) {"
+ },
+ {
+  "name": "O9 読みに値なしの土台を見せる",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "self.base_with_absent(eid).filter(|b| b.value != ABSENT)",
+  "replace": "self.base_with_absent(eid)"
+ }
+]
