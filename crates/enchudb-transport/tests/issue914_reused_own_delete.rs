@@ -267,13 +267,19 @@ fn a_later_delete_by_another_peer_reaches_the_reused_name_after_reopen() {
     later_delete_by_another_peer("later-delete-reopen", true);
 }
 
-/// #915 の改名の形: B が X を名前 8 に改名する (A の X の削除を知らずに)。 名前 8 の行 W は X の削除より前からある = 削除を先に
-/// 受けた peer では、 消えた行への改名でその名前も消した名前になり、 W も消える (#551)。 3 台で同じ答え。
-///
-/// master では A がその改名を入口で捨て、 W は A でだけ生きた。
+/// #915 / #1097: X の削除を知らない B が名前 8 に改名する。削除より前の改名だけが W を消す。
 #[test]
-fn a_rename_of_the_deleted_row_reaches_the_name() {
-    let dir = Dir::new("rename");
+fn a_rename_before_deletion_reaches_the_name() {
+    rename_around_delete(true);
+}
+
+#[test]
+fn a_rename_after_deletion_spares_the_name() {
+    rename_around_delete(false);
+}
+
+fn rename_around_delete(before: bool) {
+    let dir = Dir::new(if before { "rename-before" } else { "rename-after" });
     let tr = Arc::new(InMemoryTransport::new());
     for id in [A, B, P] {
         tr.register_peer(id);
@@ -284,28 +290,33 @@ fn a_rename_of_the_deleted_row_reaches_the_name() {
     all(&[&a, &b, &p]);
     // W (名前 8) を足し (B はまだ受けない)、 X を消して名前 9 の Y で場所を使い回す
     a.create(8, 80);
+    let rename = || b.eng.tie_to(b.row(7), "notes.k", 8u32);
+    tick();
+    if before {
+        rename();
+        tick();
+    }
     let (_y, _) = delete_and_reuse(&a, x, 9, 90);
     a.push();
     tick();
-    // B は X を名前 8 に改名する
-    let x_b = b.row(7);
-    b.eng.tie_to(x_b, "notes.k", 8u32);
+    if !before {
+        rename();
+    }
     b.push();
     p.pull(A);
     p.pull(B);
     a.pull(B);
     all(&[&a, &b, &p]);
     eprintln!("#915 改名: 名前 8 A {:?} B {:?} P {:?} / 名前 9 A {:?} B {:?} P {:?}", a.v(8), b.v(8), p.v(8), a.v(9), b.v(9), p.v(9));
-    assert_eq!([a.v(8), b.v(8), p.v(8)], [vec![], vec![], vec![]], "消えた X への改名の名前 8 の行 W が 3 台で消えない [A, B, P]");
+    let want = if before { vec![] } else { vec![80] };
+    assert_eq!([a.v(8), b.v(8), p.v(8)], [want.clone(), want.clone(), want], "改名が削除より前か = {before}");
     assert_eq!([a.v(9), b.v(9), p.v(9)], [vec![90], vec![90], vec![90]], "使い回した行 Y (名前 9) はそのまま");
     assert_eq!([a.v(1), b.v(1), p.v(1)], [vec![10], vec![10], vec![10]], "他の行はそのまま");
 }
 
-/// #915 の改名の形 (後から届く行): 名前 8 の行 V を P が X の削除より前に作り、 出すのは最後。 消えた X への改名で名前 8 は X の
-/// 削除の時刻に消した名前になる = 後から届いた V も、 消えたデッキの一員として 3 台で消える (A は改名を入口で捨てても、 名前を
-/// 消した名前として覚える)。
+/// #1097: 名前 8 の行 V を削除前に作り、削除後の改名より後に届けても、V は残る。
 #[test]
-fn a_rename_of_the_deleted_row_reaches_a_row_that_arrives_later() {
+fn a_rename_after_deletion_spares_a_row_that_arrives_later() {
     let dir = Dir::new("rename-late");
     let tr = Arc::new(InMemoryTransport::new());
     for id in [A, B, P] {
@@ -329,7 +340,7 @@ fn a_rename_of_the_deleted_row_reaches_a_row_that_arrives_later() {
     b.pull(A);
     all(&[&a, &b, &p]);
     eprintln!("#915 改名 (後から届く行): 名前 8 A {:?} B {:?} P {:?}", a.v(8), b.v(8), p.v(8));
-    assert_eq!([a.v(8), b.v(8), p.v(8)], [vec![], vec![], vec![]], "後から届いた名前 8 の行 V が 3 台で消えない [A, B, P]");
+    assert_eq!([a.v(8), b.v(8), p.v(8)], [vec![80], vec![80], vec![80]], "後から届いた名前 8 の行 V が残る [A, B, P]");
     assert_eq!([a.v(9), b.v(9), p.v(9)], [vec![90], vec![90], vec![90]], "使い回した行 Y (名前 9) はそのまま");
 }
 

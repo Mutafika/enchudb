@@ -343,9 +343,7 @@ fn a_rename_before_the_bridge_reaches_the_peer_after_a_crash() {
 ///
 /// 前は A が改名を identity の名前に足すだけで L の前の名前 5 を外さず、 A でだけ Z を L に束ねた。
 ///
-/// #1095 (12-21 に決めた): 消えた行への改名の名前 5 は、 X の削除の時刻で消した名前になり、 名前の削除はその名前を削除より前に持った
-/// ことのある行も消す。 L は X の削除の時に名前 5 だったので、 A でも P でも消える (Z は削除の後に作ったので残る)。 消えた行への
-/// 削除より後の改名で削除を広げない形は別の issue。
+/// #1097: X の削除より後の改名は名前を解放するが、 L へ削除を広げない。
 #[test]
 fn a_rename_of_the_reused_deleted_row_releases_the_former_name() {
     let dir = Dir::new("former");
@@ -391,5 +389,5 @@ fn a_rename_of_the_reused_deleted_row_releases_the_former_name() {
     p.pull(C);
     eprintln!("[5]: 名前 5 A {:?} P {:?} / 名前 6 A {:?} P {:?}", a.v(5), p.v(5), a.v(6), p.v(6));
     assert_eq!([a.v(5), a.v(6)], [p.v(5), p.v(6)], "名前 5 の Z を L に束ねるかが A と P で割れた ([名前 5, 名前 6])");
-    assert_eq!([p.v(5), p.v(6)], [vec![55], vec![]], "前提: P は Z を L に束ねず、 L は名前 5 の削除で消える (#1095)");
+    assert_eq!([p.v(5), p.v(6)], [vec![55], vec![50]], "Z を L に束ねず、削除後の改名で L を消さない (#1097)");
 }
