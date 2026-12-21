@@ -138,6 +138,10 @@ pub(crate) struct PkFormer {
     cards: HashMap<u32, Vec<BoundCard>>,
     /// slot → 名前の年表。 改名した行だけ
     timeline: HashMap<u32, Vec<NameWrite>>,
+    /// #1095: 名前 → 年表にその名前への書き込みがある slot (昇順)。 `timeline` から作れる索引で、 書き出さない。 名前の削除が 「その名前を
+    /// 持ったことのある行」 を引くのに使う (無いと改名した行の年表の全部をなめる: 改名 1 万行で削除 1 件 0.4 → 38 µs)。 `timeline` を
+    /// 変える所は全部 [`Self::held_add`] / [`Self::held_drop`] を通す
+    held: HashMap<Name, Vec<u32>>,
     /// 追記の log (`pkformer.log`) の様子と、 前の書き出しから変わった slot / identity (#720)
     log: LogTrack,
 }
@@ -164,8 +168,50 @@ impl PkFormer {
             return false;
         }
         v.push((id, himo, key.into(), hlc));
+        self.held_add(slot, himo, key);
         self.touch(slot);
         true
+    }
+
+    /// #1095: 索引に 「slot の年表に名前 `(himo, key)` がある」 を足す。
+    fn held_add(&mut self, slot: u32, himo: u16, key: &[u8]) {
+        let v = self.held.entry((himo, key.into())).or_default();
+        if let Err(i) = v.binary_search(&slot) {
+            v.insert(i, slot);
+        }
+    }
+
+    /// #1095: slot の年表から外した書き込み `removed` の名前のうち、 今の年表にもう無いものを索引から外す (`timeline` を変えた後に呼ぶ)。
+    fn held_drop(&mut self, slot: u32, removed: &[NameWrite]) {
+        for w in removed {
+            if self.timeline.get(&slot).is_some_and(|v| v.iter().any(|x| x.1 == w.1 && x.2 == w.2)) {
+                continue;
+            }
+            let k = (w.1, w.2.clone());
+            if let Some(v) = self.held.get_mut(&k) {
+                if let Ok(i) = v.binary_search(&slot) {
+                    v.remove(i);
+                }
+                if v.is_empty() {
+                    self.held.remove(&k);
+                }
+            }
+        }
+    }
+
+    /// #1095 (試験 / debug の確かめ): 索引が年表の全部と一致するか。
+    #[cfg(any(test, debug_assertions))]
+    pub(crate) fn held_matches_timeline(&self) -> bool {
+        let mut want: HashMap<Name, Vec<u32>> = HashMap::new();
+        for (&slot, v) in &self.timeline {
+            for w in v {
+                let e = want.entry((w.1, w.2.clone())).or_default();
+                if let Err(i) = e.binary_search(&slot) {
+                    e.insert(i, slot);
+                }
+            }
+        }
+        want == self.held
     }
 
     /// 年表の上で、 行 `slot` は時刻 `t` に名前 `(himo, key)` だったか (module doc の 「名前の年表」)。 年表の無い行は None
@@ -226,11 +272,10 @@ impl PkFormer {
     /// #1095: 名前の年表の上で、 時刻 `t` より前に名前 `(himo, key)` だったことのある行 (年表に `t` より前のその名前への書き込みが
     /// ある行)。 名前の削除 (時刻 `t`) は、 その名前を削除より前に持ったことのある行も消す (今は別の名前に改名していても)。
     pub(crate) fn slots_held_before(&self, himo: u16, key: &[u8], t: enchudb_oplog::Hlc) -> Vec<u32> {
-        self.timeline
-            .iter()
-            .filter(|(_, v)| v.iter().any(|w| w.1 == himo && &w.2[..] == key && w.3 < t))
-            .map(|(&slot, _)| slot)
-            .collect()
+        #[cfg(debug_assertions)]
+        debug_assert!(self.held_matches_timeline(), "名前の索引が年表とずれた");
+        let Some(slots) = self.held.get(&(himo, Box::<[u8]>::from(key))) else { return Vec::new() };
+        slots.iter().copied().filter(|&slot| self.held_before(slot, himo, key, t)).collect()
     }
 
     /// #1095: 行 `slot` の名前の年表に、 時刻 `t` より前の名前 `(himo, key)` への書き込みがあるか。
@@ -274,6 +319,7 @@ impl PkFormer {
             *self.timeline.get_mut(&slot).unwrap() = kept;
         }
         if !taken.is_empty() {
+            self.held_drop(slot, &taken);
             self.touch(slot);
         }
         taken
@@ -503,6 +549,7 @@ impl PkFormer {
     pub(crate) fn move_names(&mut self, from: u32, to: u32) -> bool {
         let moved_timeline = match self.timeline.remove(&from) {
             Some(v) => {
+                self.held_drop(from, &v);
                 self.put_names(to, v);
                 true
             }
@@ -530,8 +577,11 @@ impl PkFormer {
 
     /// slot を別の行に使い回す前に、 その行の前の名前を外す。 変えたら true。
     pub(crate) fn forget_slot(&mut self, slot: u32) -> bool {
-        let unbound =
-            self.bound.remove(&slot).is_some() | self.cards.remove(&slot).is_some() | self.timeline.remove(&slot).is_some();
+        let names = self.timeline.remove(&slot);
+        if let Some(v) = &names {
+            self.held_drop(slot, v);
+        }
+        let unbound = self.bound.remove(&slot).is_some() | self.cards.remove(&slot).is_some() | names.is_some();
         if unbound {
             self.touch(slot);
         }
@@ -1030,7 +1080,12 @@ impl PkFormer {
                 if !cards.is_empty() {
                     self.cards.insert(slot, cards);
                 }
-                self.timeline.remove(&slot);
+                if let Some(old) = self.timeline.remove(&slot) {
+                    self.held_drop(slot, &old);
+                }
+                for w in &timeline {
+                    self.held_add(slot, w.1, &w.2);
+                }
                 if !timeline.is_empty() {
                     self.timeline.insert(slot, timeline);
                 }
@@ -1644,6 +1699,8 @@ mod tests {
             14 => drop(f.forget_identity(id.0, id.1)),
             _ => drop(f.note_name(slot, id, himo, key, t)),
         }
+        // #1095: 名前の索引は、 年表を変えるどの method の後も年表と一致する
+        assert!(f.held_matches_timeline(), "名前の索引が年表とずれた");
     }
 
     /// #720: どの method で変えても、 変わった所には印が付く = 追記した log を当てた disk の中身が memory と同じ。 まとめ直しと
@@ -1665,7 +1722,9 @@ mod tests {
                     Some(_) => rewrites += 1,
                     None => {}
                 }
-                assert_eq!(disk.load().serialize(), f.serialize(), "seed {seed} round {round}: disk と memory が違う");
+                let loaded = disk.load();
+                assert_eq!(loaded.serialize(), f.serialize(), "seed {seed} round {round}: disk と memory が違う");
+                assert!(loaded.held_matches_timeline(), "seed {seed} round {round}: 読み込んだ名前の索引が年表とずれた (#1095)");
                 // #959 / review987 [1]: 書き出しの lock の外で disk からまとめ直す (大きくなった時 / 最初の書き出しの後の道。 ここでは
                 // 大きさによらず踏む)。 まとめ直す間に書き手が進み、 別の書き出しが log に追記する (置く時に当てて作り直す)。 置かずに
                 // 残った印は次の書き出しで新しい log に足される
