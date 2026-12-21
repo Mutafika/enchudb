@@ -2444,13 +2444,15 @@ impl<'a> RowBuilder<'a> {
             (None, Some(row)) => row,
             (None, None) => eng.write_row(eid),
         };
-        for (cd, v) in resolved {
-            if let Err(e) = tie_value(eng, eid, cd, v) {
-                // #316: 新しい row を書きかけで残さない (既存 row の upsert は書けた列までが残る)
-                if target_eid.is_none() {
+        if target_eid.is_some() {
+            write_existing(eng, eid, resolved)?;
+        } else {
+            for (cd, v) in resolved {
+                if let Err(e) = tie_value(eng, eid, cd, v) {
+                    // #316: 新しい row を書きかけで残さない
                     eng.delete(eid);
+                    return Err(e);
                 }
-                return Err(e);
             }
         }
         Ok(eid)
@@ -7708,16 +7710,33 @@ impl<'a> EntityUpdate<'a> {
         self
     }
     pub fn commit(self) -> Result<(), SchemaError> {
+        self.commit_checked(None).map(|_| ())
+    }
+
+    /// 同じ writer 内で、行を握ったまま期待値と比較して更新する。値がない・違う時は
+    /// Ok(false)、更新できたら Ok(true)。未知の列、型違い、削除済みの行、書き込みの失敗は Err。
+    /// 期待値に Null は使えない。別の peer との排他や複数列のクラッシュ時の原子性は保証しない。
+    pub fn commit_if_eq(self, col: &str, expected: impl Into<Value>) -> Result<bool, SchemaError> {
+        let cd = self.table.col_ref(col).get()?;
+        let expected = expected.into();
+        self.commit_checked(Some((cd, expected)))
+    }
+
+    fn commit_checked(self, condition: Option<(&ColumnInner, Value)>) -> Result<bool, SchemaError> {
         let eng = self.db.engine();
+        for (col, _) in &self.values {
+            col.get()?;
+        }
         // #601: 名前を書き換えるなら、 別の生きた行が既にその名前なら断る (名前が同じなら同じデッキ)。 確かめと書き込みは名前の
         // lock で並べる (insert / upsert と同じ lock)
         let pk = self.table.pk.map(|i| &self.table.cols[i]).and_then(|pc| {
-            self.values.iter().rev().find(|(c, _)| matches!(c, ColRef::Known(k) if k.name == pc.name)).map(|(_, v)| (pc, v))
+            self.values.iter().enumerate().rev().find_map(|(i, (c, v))| {
+                matches!(c, ColRef::Known(k) if k.himo_id == pc.himo_id).then_some((i, pc, v))
+            })
         });
-        let _name_guard = pk.map(|(_, v)| self.table.name_locks.lock(v));
-        if let Some((pc, v)) = pk
-            && !matches!(v, Value::Null)
-        {
+        let _name_guard = pk.map(|(_, _, v)| self.table.name_locks.lock(v));
+        let mut new_name = None;
+        if let Some((i, pc, v)) = pk {
             let raw = value_to_raw_for_query(eng, pc, v)?;
             if raw != u64::MAX {
                 eng.rebuild();
@@ -7727,6 +7746,7 @@ impl<'a> EntityUpdate<'a> {
                     return Err(SchemaError::DuplicatePk);
                 }
             }
+            new_name = Some((i, pc.himo_id, raw));
         }
         // #206: 行の列を 1 回の書き込みとして書く (read_consistent に途中の組を見せない)
         let _row = eng.write_row(self.eid);
@@ -7739,23 +7759,67 @@ impl<'a> EntityUpdate<'a> {
                 self.table.name, self.eid
             )));
         }
-        let name = self.table.pk.map(|i| &self.table.cols[i]);
-        for (col, v) in &self.values {
-            let cd = col.get()?;
-            // #581: 名前を今と同じ値で書くのは書かない (名前の版数 = その名前になった時刻を保つ)
-            if let Some(nc) = name
-                && cd.name == nc.name
-                && !matches!(v, Value::Null)
-                && let Ok(raw) = value_to_raw_for_query(eng, cd, v)
-                && raw != u64::MAX
-                && eng.get_by_id(self.eid, cd.himo_id) == Some(raw)
-            {
-                continue;
+        if let Some((cd, expected)) = condition {
+            // Tag の辞書番号と Ref の行き先も、行を握ってから解決する。Leaf は値の bytes で比べる。
+            let raw = value_to_raw_for_query(eng, cd, &expected)?;
+            let matches = match (cd.ty, &expected) {
+                (ColumnType::Leaf, Value::Text(s)) => eng.get_text_owned(self.eid, &cd.himo_name).as_deref() == Some(s.as_bytes()),
+                _ => raw != u64::MAX && eng.get_by_id(self.eid, cd.himo_id) == Some(raw),
+            };
+            if !matches {
+                return Ok(false);
             }
-            tie_value(eng, self.eid, cd, v)?;
         }
-        Ok(())
+        // #715: 検査し、lock した最後の名前だけを書く。途中の名前は WAL にも載せない。
+        // #581: 名前が同じなら、名前になった時刻を保つ。
+        let write_name = new_name.and_then(|(i, hid, raw)| {
+            (raw == u64::MAX || eng.get_by_id(self.eid, hid) != Some(raw)).then_some(i)
+        });
+        let resolved = self.values.iter().enumerate().filter_map(|(i, (col, v))| {
+            let cd = col.get().ok()?;
+            if new_name.is_some_and(|(_, hid, _)| cd.himo_id == hid) && Some(i) != write_name {
+                return None;
+            }
+            Some((cd, v))
+        });
+        write_existing(eng, self.eid, resolved)?;
+        Ok(true)
     }
+}
+
+/// 呼び手は行の lock を保持する。列の準備が全部通るまで cell・WAL・購読を変えない。
+/// WAL の書き出し自体が途中で失敗した場合は、既に書いた列を巻き戻せない。
+fn write_existing<'a>(
+    eng: &Engine, eid: EntityId, values: impl Iterator<Item = (&'a ColumnInner, &'a Value)> + Clone,
+) -> Result<(), SchemaError> {
+    let mut probe = values.clone();
+    let Some((first, value)) = probe.next() else { return Ok(()) };
+    if probe.next().is_none() {
+        return tie_value(eng, eid, first, value);
+    }
+
+    // 不正な値なら辞書にも文字列を足さない。
+    for (cd, v) in values.clone() {
+        if !matches!((cd.ty, v), (ColumnType::Tag | ColumnType::Leaf, Value::Text(_))) {
+            let raw = value_to_raw_for_query(eng, cd, v)?;
+            eng.prepare_update_cell(eid, cd.himo_id, raw)?;
+        }
+    }
+    let mut text = Vec::new();
+    for (cd, v) in values.clone() {
+        if let Value::Text(s) = v {
+            text.push(eng.prepare_update_text(eid, cd.himo_id, s)?);
+        }
+    }
+    let mut text = text.into_iter();
+    for (cd, v) in values {
+        if matches!(v, Value::Text(_)) {
+            text.next().expect("one reservation per text column").publish()?;
+        } else {
+            tie_value(eng, eid, cd, v)?;
+        }
+    }
+    Ok(())
 }
 
 // ─────────────────────────── helpers ───────────────────────────

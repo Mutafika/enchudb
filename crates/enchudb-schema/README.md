@@ -113,6 +113,29 @@ users.entity(alice).delete()?;
 eid を払い出した順の逆 — table の枠を使い切った後に削除済みの eid が使い直された時と、 sync で届いた row
 (届いた順) は書き込みの順とずれる。 時刻で並べたいなら時刻の列で `order_by_desc(col).limit(n)`。
 
+## 条件付き更新と書き込みの失敗
+
+同じ DB の writer 内で、列の現在値を確かめてから書き換えるには `commit_if_eq` を使う。
+たとえば `owner` に最初は `"ready"`、取得時に実行ごとに異なる ID を置く。
+
+```rust
+let run_id: &str = "run-123";
+let claimed = jobs.entity(id).set("owner", run_id).commit_if_eq("owner", "ready")?;
+if claimed {
+    // この実行だけが処理する。解放時にも同じ実行か確かめる。
+    let released = jobs.entity(id).set("owner", "ready").commit_if_eq("owner", run_id)?;
+}
+```
+
+比較と書き込みは同じ行の lock の下で行う。値が未設定か異なれば `Ok(false)`、成功は `Ok(true)`。
+未知の列、期待値の型違い、削除済みの行、書き込み失敗は `Err`。別の peer も独立に書けるので、
+端末間の排他には使えない。実行途中で落ちたときの再開や外部処理の重複排除は呼び手が行う。
+
+既存行への `update` と `upsert` は最初の列を書く前に、列名・型・値域、列と文字列の格納領域、
+WAL の 1 件あたりの上限を確認する。未知の列より前に指定した列も、エラー時には元の値を保つ。
+主キーを複数回指定すると、最後の指定だけを使う。準備時に辞書に追加した語が残ることはある。
+書き込み開始後の I/O エラーや電源断では一部の列だけが残りうる。実行権のように分割できない値は 1 列にまとめる。
+
 ## relation (cross-table ref)
 
 ```rust

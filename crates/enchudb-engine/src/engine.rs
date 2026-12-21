@@ -16550,6 +16550,38 @@ pub struct Engine {
     backing: Backing, // 最後に drop されるよう最終フィールド
 }
 
+/// 既存行の複数列更新用。公開まで Leaf の新しい場所または Tag の参照を持つ。
+#[doc(hidden)]
+#[must_use = "dropping this reservation discards the pending text write"]
+pub struct PreparedText<'a> {
+    eng: &'a Engine,
+    app: enchudb_oplog::EntityId,
+    slot: u32,
+    himo: u16,
+    text: &'a str,
+    value: u32,
+}
+
+impl PreparedText<'_> {
+    pub fn publish(mut self) -> Result<(), TieRejected> {
+        self.eng.publish_text(&mut self)
+    }
+}
+
+impl Drop for PreparedText<'_> {
+    fn drop(&mut self) {
+        let hid = self.himo as usize;
+        if let Some(leaf) = self.eng.leaf_for(hid) {
+            // 公開済みの場所は cell が持つ。後続列の準備で失敗した時はここで返す。
+            if self.value != u32::MAX {
+                leaf.free(self.value);
+            }
+        } else {
+            self.eng.vocab_unpin(hid, self.value);
+        }
+    }
+}
+
 impl Engine {
     /// 現行の単独 Engine を作る(WAL 無し、&mut self で mutation)。
     /// 元は `Engine::create` の別名だったが、現在の `Engine::create` は WAL 付き
@@ -33190,7 +33222,40 @@ impl Engine {
 
     /// `tie_text_to_by_id` の結果付き版 (#316)。 書かなかった時は理由を返す (oplog にも積まない)。
     pub fn try_tie_text_to_by_id(&self, eid: enchudb_oplog::EntityId, himo_id: u16, value: &str) -> Result<(), TieRejected> {
-        let app = eid;
+        self.prepare_update_text(eid, himo_id, value)?.publish()
+    }
+
+    /// 1 件で区画を越える記録は先に断る。進行中の書き出しの失敗は append で扱う。
+    fn check_record_size(&self, op: enchudb_oplog::oplog::Op<'_>) -> Result<(), TieRejected> {
+        if self.oplog.as_ref().is_some_and(|wal| !wal.record_fits(&op)) {
+            return Err(self.wal_rejected(&io::Error::new(io::ErrorKind::InvalidInput, "oplog: the record is larger than the WAL")));
+        }
+        Ok(())
+    }
+
+    /// schema で既存行の複数列を書き換える前に、数と参照の列・版数の領域を伸ばす。
+    #[doc(hidden)]
+    pub fn prepare_update_cell(&self, app: enchudb_oplog::EntityId, himo_id: u16, value: u64) -> Result<(), TieRejected> {
+        self.check_writable();
+        let slot = self.app_slot(app).ok_or(TieRejected::DeadRow)?;
+        if self.refuses_walless_sync_write(slot) {
+            return Err(TieRejected::Fault(FaultKind::NoWal));
+        }
+        let hid = himo_id as usize;
+        if !self.fits(hid, value) {
+            return Err(TieRejected::Fault(FaultKind::ValueOutOfRange));
+        }
+        self.ensure_cell_room(hid, slot)?;
+        if !self.himo_is_in_engine_internal_table(hid) {
+            self.check_record_size(enchudb_oplog::oplog::Op::Tie { eid: app, himo_id, value })?;
+        }
+        Ok(())
+    }
+
+    /// 文字列を置く場所を先に確保する。cell と WAL への書き込みは publish 時。
+    #[doc(hidden)]
+    pub fn prepare_update_text<'a>(&'a self, app: enchudb_oplog::EntityId, himo_id: u16, value: &'a str) -> Result<PreparedText<'a>, TieRejected> {
+        use enchudb_oplog::oplog::Op;
         self.check_writable();
         // #731: 消えた行 / 場所を使い回す前の eid は書かない (#612: 畳んだ自分の行の eid は残す行へ)
         let eid = self.app_slot(app).ok_or(TieRejected::DeadRow)?;
@@ -33202,19 +33267,11 @@ impl Engine {
         debug_assert!(hid < self.himos.len(),
             "himo_id {} out of range (max {})", himo_id, self.himos.len());
         self.ensure_cell_room(hid, eid)?;
-        // v6 (#88): Leaf は LeafStore へ (vocab の vid は使わない)。 sync は bytes 同乗 TieLeaf。
-        // #106: 書込順は insert(新 slot) → set(column publish) → free(旧 slot) の順。
-        //   - 旧: free → insert (best-fit で旧 slot 即再利用) → set だと、 reader が
-        //     set 前に握った旧 offset が別世代 bytes に上書きされ torn read になった。
-        //   - 新: 新 slot は誰も参照しない状態で payload を書き切ってから column を
-        //     publish するので in-place 上書きが消える。 旧 slot は最後に free するので、
-        //     旧 offset を掴んだ reader は column 再読 (get_text_owned) で stale を検出。
-        if let Some(leaf) = self.leaf_for(hid) {
-            let bytes = value.as_bytes();
-            // #135: 旧 slot を読んでから free するまで同じ cell の書き手を入れない (2 本が同じ旧 slot を
-            // free すると、 cell が free 済みの slot を指す)
-            let row = self.lock_app_row(app, eid).ok_or(TieRejected::DeadRow)?;
-            let old = self.himos[hid].get_value32(eid);
+        let bytes = value.as_bytes();
+        let raw = if let Some(leaf) = self.leaf_for(hid) {
+            self.check_record_size(Op::TieLeaf {
+                eid: app, himo_name: &self.himo_names[hid], himo_kind: self.value_types[hid] as u8, bytes,
+            })?;
             let off = leaf.insert(bytes);
             if off == u32::MAX {
                 // #167: leaf payload を書けなかった (commit を伸ばせない = ディスク
@@ -33225,12 +33282,39 @@ impl Engine {
                 );
                 return Err(TieRejected::Fault(FaultKind::DiskSpace));
             }
+            off
+        } else {
+            if !self.himo_is_in_engine_internal_table(hid) {
+                self.check_record_size(Op::Vocab { vid: 0, bytes })?;
+                self.check_record_size(Op::Tie { eid: app, himo_id, value: 0 })?;
+            }
+            match self.value_types[hid] {
+                ValueType::Tag => {
+                    self.step_vocab_refs();
+                    self.vocab.try_get_or_insert_pinned(bytes)
+                }
+                ValueType::Leaf => self.vocab.try_insert(bytes),
+                ht => panic!("tie_text_to_by_id on non-text himo_id {}: {:?}", himo_id, ht),
+            }.map_err(|f| self.vocab_rejected(f))?
+        };
+        Ok(PreparedText { eng: self, app, slot: eid, himo: himo_id, text: value, value: raw })
+    }
+
+    fn publish_text(&self, prepared: &mut PreparedText<'_>) -> Result<(), TieRejected> {
+        let PreparedText { app, slot: eid, himo: himo_id, text: value, value: raw, .. } = *prepared;
+        let hid = himo_id as usize;
+        // #135 / #731: 住人を確かめ直し、旧 slot を読む前から入れ替え終わるまで同じ行を握る。
+        let row = self.lock_app_row(app, eid).ok_or(TieRejected::DeadRow)?;
+        if let Some(leaf) = self.leaf_for(hid) {
+            let bytes = value.as_bytes();
+            let old = self.himos[hid].get_value32(eid);
+            let off = raw;
             // request17 step 4: WAL 先行で採番 → 値と版数を不可分に書く。 不採用なら
             // **今 insert した payload** を捨てる (cell は旧 offset を指したままなので
             // 旧 payload は生きている)。
             let oplog_eid = self.oplog_eid(eid);
             let applying = self.local_apply(hid);
-            let hlc = match self.append_local_op(
+            let hlc = self.append_local_op(
                 enchudb_oplog::oplog::Op::TieLeaf {
                     eid: oplog_eid,
                     himo_name: &self.himo_names[hid],
@@ -33238,41 +33322,21 @@ impl Engine {
                     bytes,
                 },
                 applying.mark(),
-            ) {
-                Ok(h) => h,
-                Err(r) => {
-                    leaf.free(off);
-                    return Err(r);
-                }
-            };
+            )?;
             self.at_apply_point(true);
-            let written = self.set_cell_in(Some(&row), eid, himo_id, off, hlc);
-            drop(applying);
-            if !written {
+            // cell 公開後の panic で Drop が使用中の場所を空きに戻さないよう先に所有権を移す。
+            prepared.value = u32::MAX;
+            if !self.set_cell_in(Some(&row), eid, himo_id, off, hlc) {
                 leaf.free(off);
                 self.warn_local_write_rejected(eid, himo_id, hlc);
                 return Err(TieRejected::OlderThanCell);
             }
+            drop(applying);
             if let Some(old) = old { self.retire_leaf_slot(leaf, old); }
             self.note_local_card(eid, himo_id, || crate::pk_former::Card::Bytes(bytes.into()), hlc);
             return Ok(());
         }
-        // Tag は dedupe、Leaf は常に新規 id。
-        let vid = match self.value_types[hid] {
-            ValueType::Tag => {
-                // #381: 書くまでの間に回収されないよう押さえる (書いた後で `vocab_unpin`)
-                self.step_vocab_refs();
-                self.vocab.try_get_or_insert_pinned(value.as_bytes())
-            }
-            ValueType::Leaf => self.vocab.try_insert(value.as_bytes()),
-            ht => panic!("tie_text_to_by_id on non-text himo_id {}: {:?}", himo_id, ht),
-        };
-        let vid = match vid {
-            Ok(v) => v,
-            // panic せず write を拒否 + 計上 (sentinel を cell に書くと read 側が
-            // 「値なし」 と区別できない壊れ方をする)。
-            Err(f) => return Err(self.vocab_rejected(f)),
-        };
+        let vid = raw;
         // WAL に Vocab + Tie を流す。 schema layer (enchudb-schema) は同期版の
         // tie_text_to を経由するため、 ここで append しないと WAL が空のままで
         // peer 同期が成立しない (publish 側が iter_committed で 0 件を見る).
@@ -33283,11 +33347,6 @@ impl Engine {
         // Tie が先に採番されると受信側で vid mapping が未登録のまま Tie を適用し、
         // 生の remote vid で誤 bind する (#141)。
         let reserved = self.himo_is_in_engine_internal_table(hid);
-        // 行を握ってから WAL に積む (`append_local_op` の doc)。 #731: lock の下で住人を確かめ直す
-        let Some(row) = self.lock_app_row(app, eid) else {
-            self.vocab_unpin(hid, vid);
-            return Err(TieRejected::DeadRow);
-        };
         let row = Some(row);
         // #1016 (0.39): WAL の無い engine は印も門も持たない (`LocalApply::off`) ので作らない (None の drop は分岐 1 つ。 off の drop は
         // 呼び出しのままの drop glue で 30 命令ほど)
@@ -33297,27 +33356,18 @@ impl Engine {
         } else {
             let oplog_eid = self.oplog_eid(eid);
             // Vocab は cell を持たない (= 版数の対象外)。
-            let appended = match self.oplog.as_ref() {
+            match self.oplog.as_ref() {
                 Some(wal) => self.append_vocab_record(wal, vid, value.as_bytes()),
                 None => Ok(()),
             }
             .and_then(|()| {
                 self.append_local_op(enchudb_oplog::oplog::Op::Tie { eid: oplog_eid, himo_id, value: vid as u64 }, applying.as_ref().and_then(LocalApply::mark))
-            });
-            match appended {
-                Ok(h) => h,
-                Err(r) => {
-                    drop(row);
-                    self.vocab_unpin(hid, vid);
-                    return Err(r);
-                }
-            }
+            })?
         };
         self.at_apply_point(!reserved);
         let written = self.set_cell_in(row.as_ref(), eid, himo_id, vid, hlc);
         drop(applying);
         drop(row);
-        self.vocab_unpin(hid, vid);
         if !written {
             self.warn_local_write_rejected(eid, himo_id, hlc);
             return Err(TieRejected::OlderThanCell);

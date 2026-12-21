@@ -1942,6 +1942,13 @@ impl OpLog {
         size > self.hot.halves[0].size().saturating_sub(HEADER_SIZE as u64)
     }
 
+    /// 空の区画にこの操作と閉じの Commit が入るか。空きの予約はしない。
+    #[doc(hidden)]
+    pub fn record_fits(&self, op: &Op<'_>) -> bool {
+        let reserve = if matches!(op, Op::Commit) { 0 } else { self.commit_room.load(Ordering::Relaxed) };
+        !self.larger_than_ring(self.record_size_of(op.payload_size()) as u64 + reserve)
+    }
+
     /// 新規 WAL ファイル作成。capacity は初期サイズ(bytes)。 2 区画にできる大きさ (`2 * HALF_ALIGN` 以上) なら v5、 できなければ
     /// 1 区画の v5 (版の数は 6)。 header ([`HEADER_SIZE`]) より小さい capacity は 1 区画も作れないので `InvalidInput` (前は header を
     /// 書く所で範囲外の panic、 file は truncate した後。 PR #986 の読み直し 3 の [2])。

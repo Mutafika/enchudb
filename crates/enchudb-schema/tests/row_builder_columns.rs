@@ -1,9 +1,8 @@
 //! 書き込みの builder (`insert` / `upsert` / `entity().update()` / `entity().set()`) の列の扱い。 列は `set` の時に引く
-//! (前は列の名前を写して commit で引き直していた)。 振る舞いは前と同じ:
+//! (前は列の名前を写して commit で引き直していた)。 確かめること:
 //!
 //! - 列の名前は大文字小文字を区別しない
-//! - 知らない列: `insert` / `upsert` は何も書かずに `UnknownColumn` (行も作らない)。 `update` は書く順に書いていき、 知らない列の
-//!   所で `UnknownColumn` (その前の列は書いてある)
+//! - 知らない列: `insert` / `upsert` / `update` とも書き込み前に `UnknownColumn` を返す。
 //! - 同じ列を 2 回 `set` したら後の値
 
 use enchudb_schema::{Database, SchemaError, Value};
@@ -72,7 +71,7 @@ fn unknown_column_in_insert_writes_nothing() {
 }
 
 #[test]
-fn unknown_column_in_update_stops_there() {
+fn unknown_column_in_update_writes_nothing() {
     let (path, db) = open("update");
     let t = db.get_table("users").unwrap();
     let e = t.insert().set("id", 1i64).set("age", 30i64).set("name", "Alice").commit().unwrap();
@@ -80,7 +79,7 @@ fn unknown_column_in_update_stops_there() {
         Err(SchemaError::UnknownColumn(c)) => assert_eq!(c, "height"),
         other => panic!("UnknownColumn のはず: {other:?}"),
     }
-    assert_eq!(t.entity(e).get("age"), Some(Value::Number(31)), "知らない列の前は書いてある");
+    assert_eq!(t.entity(e).get("age"), Some(Value::Number(30)), "知らない列の前にも書かない");
     assert_eq!(t.entity(e).get("name"), Some(Value::Text("Alice".into())), "知らない列の後は書かない");
     match t.entity(e).set("weight", 60i64).commit() {
         Err(SchemaError::UnknownColumn(c)) => assert_eq!(c, "weight"),
