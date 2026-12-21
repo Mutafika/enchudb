@@ -28441,31 +28441,77 @@ impl Engine {
         Some(self.remove_rows_named(local, himo, value, tomb))
     }
 
-    /// 削除優先 (#551): 主キー `value` を今持つ、 行 `local` (`u32::MAX` = 除く行なし) でない生きた行のうち、 `tomb` より前にその名前になった行を `tomb` で消す
-    /// (同じ名前 = 同じ行)。 呼び手は行の lock を握っていない。 戻り値は消した行の数。
+    /// 削除優先 (#551): 主キー `value` を `tomb` より前に持ったことのある、 行 `local` (`u32::MAX` = 除く行なし) でない生きた行を
+    /// `tomb` で消す (同じ名前 = 同じ行)。 呼び手は行の lock を握っていない。 戻り値は消した行の数。
+    ///
+    /// #1095: 持ったことのある行 = 今その名前で、 その名前になったのが削除より前の行と、 名前の年表に削除より前のその名前への書き込みが
+    /// ある行 (その名前で作られて、 後で別の名前に改名した行も)。 消した行の名前 (消えた時の名前と前の名前) も `tomb` で消した名前に
+    /// なるので、 その名前を持ったことのある行も同じく消す (連鎖、 増えなくなるまで)。 前は今その名前の行だけを見て、 連鎖もしなかった:
+    /// 削除を先に受けた peer は、 後から届く古い名前の書き込みで行を消す (`name_deleted_at` の確かめ) のに、 削除を後に受けた peer は
+    /// 改名した行を消さず、 届いた順で答えが割れた。
     fn remove_rows_named(&self, local: u32, himo: u16, value: u64, tomb: enchudb_oplog::Hlc) -> usize {
+        self.remove_rows_named_chain(local, vec![(himo, value)], tomb)
+    }
+
+    /// [`Self::remove_rows_named`] の名前の組の版。 連鎖を 1 つの見た名前の集まりで回す。
+    fn remove_rows_named_chain(&self, local: u32, names: Vec<(u16, u64)>, tomb: enchudb_oplog::Hlc) -> usize {
+        let mut work = names;
+        let mut seen: Vec<(u16, u64)> = Vec::new();
         let mut removed = 0;
-        for e in self.query_by_id64(&[(himo, value)]) {
-            let l = self.slot_unchecked(e);
-            if l == local || self.version_of(l, himo) >= tomb {
+        while let Some((himo, value)) = work.pop() {
+            if seen.contains(&(himo, value)) {
                 continue;
             }
-            #[cfg(test)]
-            if let Some(wal) = self.oplog.as_ref() {
-                named_rows_hook::call(wal);
+            seen.push((himo, value));
+            let mut slots: Vec<u32> =
+                self.query_by_id64(&[(himo, value)]).into_iter().map(|e| self.slot_unchecked(e)).collect();
+            if !self.pk_former_empty.load(std::sync::atomic::Ordering::Acquire)
+                && let Some(more) = self.with_pk_key(himo, PkValue::Local(value), |k| {
+                    self.pk_former.read().unwrap().slots_held_before(himo, k, tomb)
+                })
+            {
+                slots.extend(more);
             }
-            // 読み直し [B4]: 場所の今の行がまだその名前で、 その名前になったのが削除より前かを、 行の lock の下で確かめてから消す
-            // (その場で引き直した時と同じ決め方)。 前は版数を lock の外で見て照合なしで消し、 引いた後に消して場所を使い回した行 (削除の
-            // 後にその名前を持った行・別の名前の行も) を消した。 引いた行が消えただけなら名前の cell が無いので外れる
-            let guard = self.row_locks.write(l);
-            if self.himos[himo as usize].get_value(l) != Some(value) || self.version_of(l, himo) >= tomb {
-                continue;
-            }
-            if self.apply_delete_in(Some(&guard), l, tomb, None) {
-                removed += 1;
+            slots.sort_unstable();
+            slots.dedup();
+            for l in slots {
+                if l == local {
+                    continue;
+                }
+                #[cfg(test)]
+                if let Some(wal) = self.oplog.as_ref() {
+                    named_rows_hook::call(wal);
+                }
+                // 読み直し [B4]: 場所の今の行がまだその名前を削除より前に持っていたかを、 行の lock の下で確かめてから消す
+                // (その場で引き直した時と同じ決め方)。 前は版数を lock の外で見て照合なしで消し、 引いた後に消して場所を使い回した行 (削除の
+                // 後にその名前を持った行・別の名前の行も) を消した。 引いた行が消えただけなら名前の cell が無いので外れる
+                let guard = self.row_locks.write(l);
+                if self.slot_is_dead(l) || !self.held_name_before(l, himo, value, tomb) {
+                    continue;
+                }
+                if self.apply_delete_in(Some(&guard), l, tomb, None) {
+                    removed += 1;
+                    for (h, k) in self.names_of_dead_slot(l) {
+                        if let Some(v) = self.pk_value_of_key(h, &k) {
+                            work.push((h, v));
+                        }
+                    }
+                }
             }
         }
         removed
+    }
+
+    /// #1095: 行 `l` は主キー `value` を `tomb` より前に持ったことがあるか (今その名前でその名前になったのが削除より前、 または名前の
+    /// 年表に削除より前のその名前への書き込み)。 呼び手は行 `l` の lock を握っている。
+    fn held_name_before(&self, l: u32, himo: u16, value: u64, tomb: enchudb_oplog::Hlc) -> bool {
+        if self.himos[himo as usize].get_value(l) == Some(value) && self.version_of(l, himo) < tomb {
+            return true;
+        }
+        !self.pk_former_empty.load(std::sync::atomic::Ordering::Acquire)
+            && self
+                .with_pk_key(himo, PkValue::Local(value), |k| self.pk_former.read().unwrap().held_before(l, himo, k, tomb))
+                .unwrap_or(false)
     }
 
     /// 削除優先 (#551) と改名の時刻: 消した行 `local` の前の名前 (`names`) を今持つ別の行のうち、 `tomb` より前にその名前になった行も
@@ -28476,11 +28522,22 @@ impl Engine {
     /// 名前は行 `local` の lock の下で取る ([`Self::former_names_of_slot`]、 review930 [4]: 放した後に場所で引くと、 その間に場所が
     /// 使い回されて名前の記録が外れ、 前の名前で消す行がこの peer でだけ残った。 使い回しは場所の行を握ってから外す (#931))。
     fn remove_rows_holding_names(&self, local: u32, names: Vec<(u16, Box<[u8]>)>, tomb: enchudb_oplog::Hlc) -> usize {
-        names
-            .into_iter()
-            .filter_map(|(h, k)| Some((h, self.pk_value_of_key(h, &k)?)))
-            .map(|(h, v)| self.remove_rows_named(local, h, v, tomb))
-            .sum()
+        let names: Vec<(u16, u64)> = names.into_iter().filter_map(|(h, k)| Some((h, self.pk_value_of_key(h, &k)?))).collect();
+        if names.is_empty() {
+            return 0;
+        }
+        self.remove_rows_named_chain(local, names, tomb)
+    }
+
+    /// #1095: 行 `local` の今の名前 (主キーの himo, 値の鍵)。 改名の無い DB は何もしない (改名が無ければ、 消した行の今の名前を
+    /// 削除より前に持ったことのある別の生きた行は無い: 同じ時刻に同じ名前の行は同じ行に束なる)。 呼び手は行の lock を握っている。
+    fn current_pk_name(&self, local: u32) -> Option<(u16, Box<[u8]>)> {
+        if self.pk_former_empty.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        let pk = self.pk_himo_of_slot(local)?;
+        let v = self.himos.get(pk as usize)?.get_value(local)?;
+        self.with_pk_key(pk, PkValue::Local(v), |k| (pk, Box::<[u8]>::from(k)))
     }
 
     /// 行 `local` の前の名前 (`pk_former`)。 呼び手は行の lock を握っている ([`Self::remove_rows_holding_names`])。 改名の無い DB は
@@ -31817,10 +31874,15 @@ impl Engine {
             if was_dead && self.hist.any() {
                 self.hist_note_dead_delete(local, hlc);
             }
+            // #1095: 1 人目の削除も、 消える時の名前で探す (その名前を削除より前に持ったことのある、 今は別の名前の行)。 名前の
+            // 記録は積んだまま (載せない)、 行の cell から読む
+            let current = if was_dead { None } else { self.current_pk_name(local) };
             if !self.apply_delete_in(Some(&guard), local, hlc, None) {
                 return RemoteApply::Stale;
             }
-            if raised { self.names_of_dead_slot(local) } else { self.former_names_of_slot(local) }
+            let mut names = if raised { self.names_of_dead_slot(local) } else { self.former_names_of_slot(local) };
+            names.extend(current);
+            names
         };
         #[cfg(test)]
         if let Some(wal) = self.oplog.as_ref() {
@@ -33809,10 +33871,19 @@ impl Engine {
         }
         let hlc = self.append_local_op(enchudb_oplog::oplog::Op::Delete { eid: oplog_eid }, applying.mark())?;
         self.at_apply_point(true);
+        // #1095: 消える時の名前も (その名前を削除より前に持ったことのある、 今は別の名前の行)。 行の cell から読む (削除の道は
+        // 名前の記録を積むだけ、 載せない)
+        let current = self.current_pk_name(eid);
         let applied = self.apply_delete_in(row.as_ref(), eid, hlc, applying.row_valued());
         drop(applying);
         // 前の名前は行の lock の下で取る (review930 [4]、 `remove_rows_holding_names`)
-        let names = if applied { self.former_names_of_slot(eid) } else { Vec::new() };
+        let names = if applied {
+            let mut n = self.former_names_of_slot(eid);
+            n.extend(current);
+            n
+        } else {
+            Vec::new()
+        };
         drop(row);
         if applied {
             #[cfg(test)]

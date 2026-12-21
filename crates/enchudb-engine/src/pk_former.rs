@@ -223,6 +223,21 @@ impl PkFormer {
         v.iter().filter(named).filter(|w| w.3 >= created).filter(renamed_into).map(|w| w.3).min().unwrap_or(created)
     }
 
+    /// #1095: 名前の年表の上で、 時刻 `t` より前に名前 `(himo, key)` だったことのある行 (年表に `t` より前のその名前への書き込みが
+    /// ある行)。 名前の削除 (時刻 `t`) は、 その名前を削除より前に持ったことのある行も消す (今は別の名前に改名していても)。
+    pub(crate) fn slots_held_before(&self, himo: u16, key: &[u8], t: enchudb_oplog::Hlc) -> Vec<u32> {
+        self.timeline
+            .iter()
+            .filter(|(_, v)| v.iter().any(|w| w.1 == himo && &w.2[..] == key && w.3 < t))
+            .map(|(&slot, _)| slot)
+            .collect()
+    }
+
+    /// #1095: 行 `slot` の名前の年表に、 時刻 `t` より前の名前 `(himo, key)` への書き込みがあるか。
+    pub(crate) fn held_before(&self, slot: u32, himo: u16, key: &[u8], t: enchudb_oplog::Hlc) -> bool {
+        self.timeline.get(&slot).is_some_and(|v| v.iter().any(|w| w.1 == himo && &w.2[..] == key && w.3 < t))
+    }
+
     /// 行 `slot` の名前の年表で、 identity `id` 宛ての最初の書き込みの版数 (その identity の作成)。
     pub(crate) fn first_name_write(&self, slot: u32, id: (u32, u32)) -> Option<enchudb_oplog::Hlc> {
         self.timeline.get(&slot)?.iter().filter(|w| w.0 == id).map(|w| w.3).min()

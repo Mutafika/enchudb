@@ -155,6 +155,18 @@ fn permutations(n: u32) -> Vec<Vec<u32>> {
 /// 書き手 1..=AUTHORS に `script` を書かせ、 受け手を書き手の全部の順に 1 台ずつ作って pull させる。 書き手どうしも互いを pull する。
 /// 答えが全部同じなら None、 割れたら (順, 答え) の並び。
 fn run(tag: &str, script: impl Fn(&[Peer])) -> Option<Vec<(String, Vec<(Option<Value>, Option<Value>)>)>> {
+    let answers = answers(tag, script);
+    let same = answers.iter().all(|(_, x)| *x == answers[0].1);
+    if same {
+        eprintln!("{tag}: 揃う {:?}", answers[0].1);
+        None
+    } else {
+        Some(answers)
+    }
+}
+
+/// `run` の中身: 全部の peer の (誰, 答え)。
+fn answers(tag: &str, script: impl Fn(&[Peer])) -> Vec<(String, Vec<(Option<Value>, Option<Value>)>)> {
     let dir = Dir::new(tag);
     let orders = permutations(AUTHORS);
     let tr = Arc::new(InMemoryTransport::new());
@@ -188,13 +200,18 @@ fn run(tag: &str, script: impl Fn(&[Peer])) -> Option<Vec<(String, Vec<(Option<V
     for a in &authors {
         answers.push((format!("書き手 {}", a.db.engine().peer_id()), a.rows()));
     }
-    let same = answers.iter().all(|(_, x)| *x == answers[0].1);
     drop(authors);
-    if same {
-        eprintln!("{tag}: 揃う {:?}", answers[0].1);
-        None
-    } else {
-        Some(answers)
+    answers
+}
+
+/// 全部の peer が揃い、 生きている行の主キーが `keys` (昇順) であること。
+fn check_keys(tag: &str, script: impl Fn(&[Peer]), keys: &[&str]) {
+    let answers = answers(tag, script);
+    let want: Vec<Option<Value>> = keys.iter().map(|k| Some(Value::Text((*k).into()))).collect();
+    for (who, rows) in &answers {
+        let mut got: Vec<Option<Value>> = rows.iter().map(|(k, _)| k.clone()).collect();
+        got.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+        assert_eq!(got, want, "{tag}: {who} の行が違う (全部: {answers:?})");
     }
 }
 
@@ -475,4 +492,72 @@ fn a_second_delete_raises_a_name_learned_after_the_first() {
         p[2].upsert("y", "c");
         p[0].delete("y");
     });
+}
+
+/// #1095 の再現 A: A が k2 で作って k1 に改名した後、 B が知らずに k2 で作って消す。 名前の削除は作った時の名前 (削除より前に
+/// その名前だったことのある行) で見るので、 A の行 (今は k1) も消える。 前は B だけ A の行を消し、 他の peer は k1 で残した。
+#[test]
+fn a_delete_reaches_a_row_renamed_away_from_the_name() {
+    check_keys(
+        "renamed-away",
+        |p| {
+            p[0].upsert("k2", "a");
+            p[0].rename("k2", "k1");
+            p[1].upsert("k2", "b");
+            p[1].delete("k2");
+        },
+        &[],
+    );
+}
+
+/// #1095 の再現 B: B は A の前の名前 k0 で作り (改名の後)、 A が消すと一緒に消える。 B の後の改名 (削除より後) は消えた行宛て。
+#[test]
+fn a_rename_after_the_delete_does_not_revive_a_row_named_by_the_former_name() {
+    check_keys(
+        "former-then-rename",
+        |p| {
+            p[1].upsert("k0", "a");
+            p[1].rename("k0", "k1");
+            p[2].upsert("k0", "b");
+            p[1].delete("k1");
+            p[2].rename("k0", "k2");
+        },
+        &[],
+    );
+}
+
+/// #1095 の再現 C: 改名で A の行に束ねた後の削除。 A の後の改名 (削除より後) は消えた行宛て。
+#[test]
+fn a_rename_after_a_delete_of_a_bound_row_is_dropped() {
+    check_keys(
+        "bound-then-rename",
+        |p| {
+            p[2].upsert("k1", "a");
+            p[0].upsert("k2", "b");
+            p[2].rename("k1", "k2");
+            p[2].delete("k2");
+            p[0].rename("k2", "k0");
+        },
+        &[],
+    );
+}
+
+/// #1095: 名前の削除で巻き込まれて消えた行の名前も、 同じ時刻で消した名前になる (連鎖)。 Q は q で作って x に、 D は d で作って e に
+/// 改名する。 R は d で作り (D はもう e なので束ねない)、 q に改名する (Q はもう x なので束ねない)。 D を消すと、 前に d だった R が
+/// 消え、 前に q だった Q も消える。 前は巻き込んだ行の名前で探さず、 Q は全 peer で残り、 R は受け取った順で残る / 消えるが割れた。
+#[test]
+fn a_delete_chains_through_the_names_of_rows_it_takes() {
+    check_keys(
+        "chain",
+        |p| {
+            p[0].upsert("q", "Q");
+            p[0].rename("q", "x");
+            p[1].upsert("d", "D");
+            p[1].rename("d", "e");
+            p[2].upsert("d", "R");
+            p[2].rename("d", "q");
+            p[1].delete("e");
+        },
+        &[],
+    );
 }
