@@ -1797,6 +1797,7 @@ impl HistCol {
 
     /// 列 `hid` の file を全部消す (宣言を外した時)。
     pub fn remove_files(dir: &Path, hid: u16) {
+        let _ = std::fs::remove_dir_all(dir.join("hist").join(format!("{hid:04}.leaf")));
         for p in Self::paths(dir, hid) {
             let _ = remove_released(&p);
         }

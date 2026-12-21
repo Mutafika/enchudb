@@ -2396,6 +2396,12 @@ impl Syncer {
                 let Some(v) = self.engine.try_translate_remote_vid(rec.author_peer, h, *value) else { return };
                 (*eid, h, Some(v))
             }
+            DecodedOp::TieLeaf { eid, himo_name, bytes, .. } => {
+                if let Some(h) = self.engine.himo_id(himo_name) {
+                    self.engine.hist_note_unapplied_leaf(*eid, h as u16, bytes, rec.hlc);
+                }
+                return;
+            }
             DecodedOp::Untie { eid, himo_id } => (*eid, *himo_id, None),
             _ => return,
         };
@@ -2720,6 +2726,9 @@ impl Syncer {
                     return self.apply_one(store, rec, None, dying);
                 }
                 // #928 の読み直し [5]: カードは当てた後に (TieRef と同じ)
+                if r == ApplyResult::SkippedOlder {
+                    self.engine.hist_note_unapplied_leaf(*eid, local_hid, bytes, rec.hlc);
+                }
                 self.engine.note_bound_leaf(local_eid, *eid, local_hid, bytes, rec.hlc);
                 r
             }
@@ -2871,6 +2880,27 @@ mod tests {
         eng.set_peer_id(1);
         let syncer = Syncer::new(eng.clone(), Arc::new(InMemoryTransport::new()));
         (rm, eng, syncer)
+    }
+
+    #[test]
+    fn leaf_history_keeps_out_of_order_bytes_up_to_the_delete() {
+        let (_rm, eng, syncer) = reuse_engine("leaf_history", false);
+        eng.declare_history("t.n").unwrap();
+        let hid = eng.himo_id("t.n").unwrap() as u16;
+        let eid = enchudb_oplog::make_eid(2, 42);
+        let base = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64 + 50;
+        let time = |n: u64| Hlc { wall: base + n, logical: 0, peer: 2 };
+        let write = |n: u64| WireRecord::unsigned(time(n), 2, DecodedOp::TieLeaf {
+            eid, himo_name: "t.n".into(), himo_kind: ValueType::Leaf as u8, bytes: vec![n as u8],
+        });
+        for op in [write(3), write(1), WireRecord::unsigned(time(4), 2, DecodedOp::Delete { eid }), write(2), write(5)] {
+            syncer.apply_records(&[op]);
+        }
+        let row = eng.history_row_of(eid).unwrap();
+        let versions = eng.history(row, "t.n").unwrap();
+        let values: Vec<_> = versions.iter().map(|c| c.value.map(|v| eng.history_leaf_bytes(hid, v).unwrap())).collect();
+        assert_eq!(values, [Some(vec![1]), Some(vec![2]), Some(vec![3]), None]);
+        assert!(versions.last().unwrap().deleted);
     }
 
     fn now_ns() -> u64 {

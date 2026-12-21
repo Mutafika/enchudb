@@ -587,7 +587,7 @@ fn tables_file_carries_his1_only_when_declared() {
     assert!(matches!(eng.history(1, V), Err(HistError::NotDeclared)));
 }
 
-/// 断る宣言: Leaf の列・sync する DB。 履歴のある DB は sync を有効にできない。
+/// 宣言の可否と順序。 履歴のある DB は sync を有効にできない。
 #[test]
 fn declarations_that_are_refused() {
     let s = Scratch::new("refuse");
@@ -598,7 +598,7 @@ fn declarations_that_are_refused() {
     eng.define_himo_in("t", "l", ValueType::Leaf, 0).unwrap();
     eng.flush().unwrap();
     eng.persist_tables().unwrap();
-    assert!(eng.declare_history("t.l").is_err());
+    assert_eq!(eng.declare_history("t.l"), Ok(true));
     assert!(eng.declare_history("nope").is_err());
     eng.declare_history(V).unwrap();
     // sync は宣言より先に有効にする (宣言した後の sync の有効化は断る)

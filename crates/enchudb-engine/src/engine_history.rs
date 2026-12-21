@@ -40,6 +40,10 @@ impl Engine {
     /// (時刻を運べない道) なら 「遅くとも」 の印を付けて列の時計で置く。 書き手は糸なしで足すだけ (裏の係と読み手が繋ぐ)。
     pub(super) fn hist_note(&self, h: &HistCol, slot: u32, value: Option<u64>, hlc: Hlc, deleting: bool) {
         // 行の削除は場所の世代を上げる前に cell を落とす (今の住人)。 開く時の後始末 (死んだ場所の残りの cell) は最後の行
+        let Ok(value) = value.map(|raw| self.history_cell(h.hid, raw)).transpose() else {
+            self.record_fault(FaultKind::DiskSpace, "history: cannot archive Leaf");
+            return;
+        };
         let eid = if deleting { self.last_local_of_slot(slot) } else { self.generations().local(slot) };
         let (time, mut extra) = if hlc == Hlc::ZERO {
             // WAL の無い session のユーザの書き込み / 時刻を運ばない道 (行を畳む等): engine の時計 (印なし)。 WAL があれば WAL の時計も
@@ -88,6 +92,14 @@ impl Engine {
     /// 時点 t の値は t 以前で一番新しい書き込み (どの peer で聞いても同じ答え: 届いた順によらない)。 足さないのは、 削除優先で捨てた
     /// 書き込み (消した行・削除より前の版数)、 同じ record の当て直し、 確定済みの線以下の時刻 (確定した区間は変えない)。
     pub(super) fn hist_note_lost(&self, local: u32, himo_id: u16, value: Option<u64>, hlc: Hlc) {
+        self.hist_note_lost_with(local, himo_id, hlc, || value.map(|raw| self.history_cell(himo_id, raw)).transpose());
+    }
+
+    // A rejected TieLeaf has bytes but no Leaf offset. Convert only after
+    // checking the row identity, deletion and the settled history horizon.
+    pub(super) fn hist_note_lost_with(
+        &self, local: u32, himo_id: u16, hlc: Hlc, value: impl FnOnce() -> io::Result<Option<u64>>,
+    ) {
         let hid = himo_id as usize;
         if hlc == Hlc::ZERO || self.hist.get(hid).is_none_or(|h| !h.is_sync()) {
             return;
@@ -110,6 +122,10 @@ impl Engine {
         if t <= h.fixed() {
             return;
         }
+        let Ok(value) = value() else {
+            self.record_fault(FaultKind::DiskSpace, "history: cannot archive Leaf");
+            return;
+        };
         let eid = self.generations().local(local);
         if h.note_raw_by(local, eid, value, t, 0, hlc.peer).is_err() {
             self.record_fault(FaultKind::DiskSpace, "history: cannot grow the history segment — the change is not in the history");
@@ -267,7 +283,7 @@ impl Engine {
     }
 
     /// 宛名 `world` の行が消えていれば (行の番号, 削除の版数)。 生きている / 引けなければ None。
-    fn hist_dead_row_of(&self, world: enchudb_oplog::EntityId) -> Option<(u32, Hlc)> {
+    pub(super) fn hist_dead_row_of(&self, world: enchudb_oplog::EntityId) -> Option<(u32, Hlc)> {
         let peer = enchudb_oplog::eid_peer(world);
         let number = enchudb_oplog::eid_local(world);
         let dead_slot = |slot: u32| -> Option<(u32, Hlc)> {
@@ -418,7 +434,7 @@ impl Engine {
     ///
     /// - 書き手の居ない時に呼ぶ (宣言の時の値をなめる間の書き込みは、 順序が前後しうる)
     /// - 時刻は書き込みの WAL の record の HLC。 WAL の無い session の書き込みは engine の時計 (壁時計の ms と列の時計の大きい方)
-    /// - 断る: Leaf の列・語を回収する DB の Tag の列・表に属さない紐 / 予約の表の紐・packed / memory の DB・readonly・replica
+    /// - 断る: 語を回収する DB の Tag の列・表に属さない紐 / 予約の表の紐・packed / memory の DB・readonly・replica
     /// - sync する DB (`enable_sync_tables` を宣言より先に呼ぶ) は、 受けた書き込みを書き手の HLC で刻み、 LWW で負けた書き込みも
     ///   入れる (届いた順によらない答え)。 確定の線は全 peer が受け取り済みの線まで (module doc の 「sync する DB」)
     /// - 宣言のある DB は format v16 (sync する DB は v17、 0.39 以前の binary は v16 を、 0.40 以前は v17 を開かない)。 宣言を全部外すと
@@ -472,7 +488,6 @@ impl Engine {
     /// 列 `id` に履歴を持たせられない理由 (宣言の時と開く時に見る)。
     fn hist_refusal(&self, id: usize) -> Option<String> {
         match self.value_types.get(id)? {
-            ValueType::Leaf => return Some("is a Leaf column; Leaf values are not kept per row, so they cannot keep history".into()),
             // 語の回収は次に開いた時から効く: 同じ session で回収を入れた後も断る (header を見る。 レビュー B1)
             ValueType::Tag if self.vocab.reclaim_enabled() || self.vocab_reclaim_stamped() => {
                 return Some("is a Tag column of a DB that reclaims unused words; old values would read back as other words".into());
@@ -557,6 +572,7 @@ impl Engine {
                 if !self.entities.is_live(slot) {
                     continue;
                 }
+                let v = self.history_cell(id as u16, v).map_err(|e| undo(format!("declare_history: {e}")))?;
                 col.note_raw(slot, self.generations().local(slot), Some(v), horizon, flag::BASE).map_err(|e| undo(format!("declare_history: {e}")))?;
             }
             // 宣言の時の値を繋いでから登録する (係は登録で動き出す)
@@ -570,7 +586,7 @@ impl Engine {
             }
             // 宣言 (`HIS1`) を書く前に version を上げる (旧 binary に開かせない)。 上げた後・宣言を書く前に落ちても、 次に書き手で
             // 開いた時に宣言が無ければ戻す (`settle_history_version`)
-            self.stamp_history_version(true).map_err(|e| undo(format!("declare_history: {e}")))?;
+            self.stamp_history_version_for(true, self.value_types[id] == ValueType::Leaf).map_err(|e| undo(format!("declare_history: {e}")))?;
             g = self.hist_decls_guard();
             self.hist.insert(col);
         }
@@ -641,6 +657,10 @@ impl Engine {
     /// header の version を履歴の宣言に合わせる: `on` なら v16 (sync する DB は v17、 上げる前の version を控える)、 でなければ控えた
     /// version に戻す。 既に合っていれば何もしない。 header の他の書き手 (紐の定義・枠の伸ばし・世代への移り) と並べる。
     pub(super) fn stamp_history_version(&self, on: bool) -> io::Result<()> {
+        self.stamp_history_version_for(on, false)
+    }
+
+    fn stamp_history_version_for(&self, on: bool, leaf: bool) -> io::Result<()> {
         #[cfg(not(target_arch = "wasm32"))]
         if matches!(self.backing, Backing::Segments(_)) {
             let _def = self.himo_def_lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -649,7 +669,7 @@ impl Engine {
             let layout = self.layout.write().unwrap();
             let buf = self.backing.header_mut(layout.header_size);
             let cur = u32::from_le_bytes(buf[H_VERSION..H_VERSION + 4].try_into().unwrap());
-            let target = if self.hist_sync() { FILE_VERSION_HISTORY_SYNC } else { FILE_VERSION_HISTORY };
+            let target = if leaf || cur == FILE_VERSION_HISTORY_LEAF { FILE_VERSION_HISTORY_LEAF } else if self.hist_sync() { FILE_VERSION_HISTORY_SYNC } else { FILE_VERSION_HISTORY };
             if (on && cur == target) || (!on && !is_history_version(cur)) {
                 return Ok(());
             }
@@ -671,7 +691,7 @@ impl Engine {
             write_header_crc(buf);
             self.backing.flush_header(layout.header_size)?;
         }
-        let _ = on;
+        let _ = (on, leaf);
         Ok(())
     }
 
@@ -881,6 +901,10 @@ impl Engine {
                 appends.push((slot, r, None, next_first.map(|nf| nf | OBSERVED_AT), true));
             }
             let want = if live { self.himos[hid].get_value(slot) } else { None };
+            let Ok(want) = want.map(|raw| self.history_cell(h.hid, raw)).transpose() else {
+                self.record_fault(FaultKind::DiskSpace, "history: cannot reconcile Leaf");
+                continue;
+            };
             let top = h.latest_value(slot, eid);
             match top {
                 Some((v, _)) if v == want => continue,

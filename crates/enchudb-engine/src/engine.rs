@@ -1630,6 +1630,8 @@ impl RowHids {
 
 #[path = "engine_history.rs"]
 mod engine_history;
+#[path = "history_leaf.rs"]
+mod history_leaf;
 use engine_history::HIST_NO_TIME;
 pub use crate::history::DropReport;
 
@@ -14676,11 +14678,13 @@ const FILE_VERSION_HISTORY: u32 = 16;
 /// 書き込みを履歴に足さずに残す (次にこの版で開くと、 その間の書き込みの抜けた履歴を気づかずに答える) ので開かせない。 控え
 /// (`H_HISTORY_BELOW`) と戻し方は v16 と同じ。
 const FILE_VERSION_HISTORY_SYNC: u32 = 17;
+/// Immutable Leaf payloads in hist/NNNN.leaf/. Older writers cannot maintain these histories.
+const FILE_VERSION_HISTORY_LEAF: u32 = 18;
 
-/// 履歴の宣言で上げた version (v16 / v17) か。
+/// 履歴の宣言で上げた version (v16 / v17 / v18) か。
 #[inline]
 fn is_history_version(v: u32) -> bool {
-    v == FILE_VERSION_HISTORY || v == FILE_VERSION_HISTORY_SYNC
+    v == FILE_VERSION_HISTORY || v == FILE_VERSION_HISTORY_SYNC || v == FILE_VERSION_HISTORY_LEAF
 }
 /// v8 (0.15.0〜0.18.x)。 v9 binary で writer open すると version stamp は 9 に上がる
 /// (layout は変わらない — v9 領域は `H_CELL_VERSION` flag で管理)。
@@ -18115,7 +18119,7 @@ impl Engine {
         let version = u32::from_le_bytes(buf[H_VERSION..H_VERSION + 4].try_into().unwrap());
         let legacy_packed = allow_legacy_packed
             && (FILE_VERSION_LEGACY_V8..=FILE_VERSION_LEGACY_V9).contains(&version);
-        if !(FILE_VERSION..=FILE_VERSION_HISTORY_SYNC).contains(&version) && !legacy_packed {
+        if !(FILE_VERSION..=FILE_VERSION_HISTORY_LEAF).contains(&version) && !legacy_packed {
             return Err(format!(
                 "unsupported EnchuDB file version {} (this build reads v{}; v8 / v9 single-file \
                  databases must be migrated with Engine::migrate_v9_to_v10, older ones are not supported)",
@@ -31668,6 +31672,12 @@ impl Engine {
         // 値を作る前に判定する — 不採用なら LeafStore に payload を確保しない。 削除優先: 消えた行への書き込みは捨てる
         // #705: 同じ record の当て直しは、 cell の今の中身が record の bytes と違う時だけ採用する (同じなら slot を取らない)
         if self.slot_is_dead(local) || !self.accepts_write(local, himo_id, hlc, || self.text_owned_by_id(hid, local).as_deref() != Some(bytes)) {
+            if self.hist_wants(himo_id) && self.leaf_for(hid).is_some() {
+                let _guard = self.row_locks.write(local);
+                if !self.slot_is_dead(local) && self.remote_row_holds_slot(local, row) {
+                    self.hist_note_lost_with(local, himo_id, hlc, || self.archive_leaf(himo_id, bytes).map(Some));
+                }
+            }
             return RemoteApply::Stale;
         }
         #[cfg(test)]
@@ -31696,6 +31706,9 @@ impl Engine {
         }
         // v6 (#88): remote re-tie 上書きで旧 offset を回収。
         // #119: **insert → publish → free** の順 (逆順だと並行 reader が再利用 slot を読む)。
+        if !self.prepare_leaf_history(himo_id, bytes) {
+            return RemoteApply::RejectedCapacity;
+        }
         let old = self.take_leaf_cell(local, hid);
         let value = match self.leaf_for(hid) {
             Some(leaf) => leaf.insert(bytes),
@@ -33126,6 +33139,7 @@ impl Engine {
             // #119: insert → publish → free に揃える (この経路は `&mut self` = 並行 reader
             // なしなので実害はないが、 3 経路で順序が揃っていないと事故の温床になる)。
             let old = self.himos[hid].get_value32(eid);
+            if !self.prepare_leaf_history(himo_id, value.as_bytes()) { return; }
             let off = leaf.insert(value.as_bytes());
             if off == u32::MAX {
                 // #167: leaf payload を書けなかった (commit を伸ばせない = ディスク
@@ -33350,6 +33364,7 @@ impl Engine {
             self.check_record_size(Op::TieLeaf {
                 eid: app, himo_name: &self.himo_names[hid], himo_kind: self.value_types[hid] as u8, bytes,
             })?;
+            if !self.prepare_leaf_history(himo_id, bytes) { return Err(TieRejected::Fault(FaultKind::DiskSpace)); }
             let off = leaf.insert(bytes);
             if off == u32::MAX {
                 // #167: leaf payload を書けなかった (commit を伸ばせない = ディスク
@@ -33586,6 +33601,7 @@ impl Engine {
             // #135: 旧 slot を読んでから free するまで同じ cell の書き手を入れない
             let Some(row) = self.lock_app_row(app, eid) else { return };
             let old = self.himos[hid].get_value32(eid);
+            if !self.prepare_leaf_history(himo_id, value) { return; }
             let off = leaf.insert(value);
             if off == u32::MAX {
                 // #167: leaf payload を書けなかった (commit を伸ばせない = ディスク
@@ -39101,6 +39117,11 @@ impl Engine {
                 if let Ok(hid) = self.ensure_himo_by_full_name(himo_name, ht) {
                     let Some(slot) = self.replay_slot(*eid, true) else { return };
                     let _ = self.remote_tieleaf_apply(enchudb_oplog::make_eid(enchudb_oplog::eid_peer(*eid), slot), hid, bytes, hlc);
+                    if self.hist.get(hid as usize).is_some() {
+                        if let Ok(key) = self.archive_leaf(hid, bytes) {
+                            self.hist_replayed(slot, enchudb_oplog::eid_local(*eid), hid as usize, Some(key), hlc, false);
+                        }
+                    }
                 }
             }
             DecodedOp::TieRef { .. } => {
@@ -39281,8 +39302,13 @@ impl Engine {
             }
             DecodedOp::TieLeaf { eid, himo_name, himo_kind, bytes } => {
                 let Ok(hid) = self.ensure_himo_named(himo_name, *himo_kind) else { return };
-                let Some(le) = resolve(*eid, hid) else { return };
-                refused(self.remote_tieleaf_apply(le, hid, bytes, hlc));
+                let Some(le) = resolve(*eid, hid) else {
+                    self.hist_note_unapplied_leaf(*eid, hid, bytes, hlc);
+                    return;
+                };
+                let r = self.remote_tieleaf_apply(le, hid, bytes, hlc);
+                if r == RemoteApply::Stale { self.hist_note_unapplied_leaf(*eid, hid, bytes, hlc); }
+                refused(r);
             }
             DecodedOp::Untie { eid, himo_id } => {
                 if !resolve(*eid, *himo_id).is_some_and(|le| self.remote_untie_apply(le, *himo_id, hlc)) {

@@ -1737,9 +1737,9 @@ impl<'a> TableBuilder<'a> {
     ///   列の時計 + 1 の大きい方 (同じ ms に 2 回書くと、 時計が壁時計より少し先に出る)
     /// - 消した行を過去の答え (`where_eq`) から主キーで引き直すなら、 主キーの列にも `.history()` を付ける (消した行の今の値は無い)
     /// - 足すだけ (書かない build は宣言を外さない。 外すのは engine の `drop_history` = 履歴を捨てる)
-    /// - 付けられない列 (`build()` が `SchemaError::BadValue` を返す): Leaf の列、 sync する DB (`enable_sync`)、 語を回収する DB の
+    /// - 付けられない列 (`build()` が `SchemaError::BadValue` を返す): 語を回収する DB の
     ///   Tag の列、 packed / memory の DB、 readonly で開いた DB、 wasm
-    /// - 宣言のある DB は format v16 になり、 0.38 以前の binary は開かない (書き込みを履歴に足さないため)。 宣言を全部外して
+    /// - Leaf は本文を列ごとに別保存する (format v18)。通常の履歴は format v16、同期時は v17 になり、 0.38 以前の binary は開かない (書き込みを履歴に足さないため)。 宣言を全部外して
     ///   (engine の `drop_history`) 閉じると元の format に戻る
     pub fn history(mut self, col: &str) -> Self {
         self.history.push(col.to_string());
@@ -2051,16 +2051,13 @@ fn sync_marks(eng: &Engine, t: &TableInner, marks: &[String]) -> Result<(), Sche
     Ok(())
 }
 
-/// `history` (列の名前) を検査する: 列があること、 Leaf でないこと、 同じ列を 2 度書かないこと。
+/// `history` (列の名前) を検査する: 列があること、 同じ列を 2 度書かないこと。
 fn check_history(cols: &[(String, ColumnType)], history: &[String]) -> Result<Vec<String>, SchemaError> {
     let mut out: Vec<String> = Vec::with_capacity(history.len());
     for m in history {
-        let Some((name, ty)) = cols.iter().find(|(n, _)| n.eq_ignore_ascii_case(m)) else {
+        let Some((name, _)) = cols.iter().find(|(n, _)| n.eq_ignore_ascii_case(m)) else {
             return Err(SchemaError::BadValue(format!("history on {m:?}: no such column")));
         };
-        if *ty == ColumnType::Leaf {
-            return Err(SchemaError::BadValue(format!("history on {m:?}: a Leaf column does not take history")));
-        }
         if out.iter().any(|o| o == name) {
             return Err(SchemaError::BadValue(format!("history: column {m:?} written twice")));
         }
@@ -7529,13 +7526,15 @@ fn hist_err(col: &str, e: enchudb_engine::history::HistError) -> TemporalError {
 }
 
 /// 履歴の値 (列の型の生の数) → `Value`。
-fn hist_value(eng: &Engine, cd: &ColumnInner, raw: u64) -> Value {
-    match cd.ty {
+fn hist_value(eng: &Engine, cd: &ColumnInner, raw: u64) -> Result<Value, SchemaError> {
+    Ok(match cd.ty {
         ColumnType::Number => Value::Number(raw as i64),
         ColumnType::BigInt => Value::Number(big_val(raw)),
         ColumnType::Ref => Value::Ref(eng.ref_eid(raw)),
-        ColumnType::Tag | ColumnType::Leaf => Value::Text(String::from_utf8_lossy(eng.vocab_text(raw as u32)).into_owned()),
-    }
+        ColumnType::Tag => Value::Text(String::from_utf8_lossy(eng.vocab_text(raw as u32)).into_owned()),
+        ColumnType::Leaf => Value::Text(String::from_utf8(eng.history_leaf_bytes(cd.himo_id, raw)
+            .map_err(|e| SchemaError::Io(e.to_string()))?).map_err(|e| SchemaError::Parse(e.to_string()))?),
+    })
 }
 
 /// [`Table::for_system_time_as_of`] の時点。
@@ -7551,7 +7550,7 @@ impl<'a> AsOf<'a> {
         let cd = hist_col(self.table, col)?;
         let eng = self.db.engine();
         let at = eng.value_at(eid, &cd.himo_name, self.t).map_err(|e| hist_err(col, e))?;
-        Ok(at.value.map(|v| hist_value(eng, cd, v)))
+        Ok(at.value.map(|v| hist_value(eng, cd, v)).transpose()?)
     }
 
     /// いくつもの列 (どれも履歴を宣言した列)。
@@ -7564,7 +7563,12 @@ impl<'a> AsOf<'a> {
     pub fn where_eq<V: Into<Value>>(&self, col: &str, val: V) -> Result<Vec<EntityId>, TemporalError> {
         let cd = hist_col(self.table, col)?;
         let eng = self.db.engine();
-        let raw = value_to_raw_for_query(eng, cd, &val.into())?;
+        let val = val.into();
+        let raw = match (cd.ty, &val) {
+            (ColumnType::Leaf, Value::Text(s)) => eng.history_leaf_key(cd.himo_id, s.as_bytes())
+                .map_err(|e| SchemaError::Io(e.to_string()))?.unwrap_or(u64::MAX),
+            _ => value_to_raw_for_query(eng, cd, &val)?,
+        };
         if raw == u64::MAX {
             // 辞書に無い語 (どの時点にも無い)。 時点が始まりより前かは見る
             let h = eng.history_starts_at(&cd.himo_name).map_err(|e| hist_err(col, e))?;
@@ -7616,7 +7620,7 @@ impl<'a> SystemTimeRange<'a> {
             };
             if after_from && before_to {
                 out.push(RowVersion {
-                    value: c.value.map(|v| hist_value(eng, cd, v)),
+                    value: c.value.map(|v| hist_value(eng, cd, v)).transpose()?,
                     sys_start_ms: start,
                     sys_end_ms: end,
                     deleted: c.deleted,
