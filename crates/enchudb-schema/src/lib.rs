@@ -61,6 +61,13 @@
 //! 時に自動で復元、 himo_id も再 resolve される。 `Drop` で flush が呼ばれるので
 //! 手動 flush は不要 (明示的に呼びたい場合は `db.engine_mut().flush()`)。
 
+mod column_subscription;
+pub use column_subscription::{ColumnDelta, ColumnSubscription};
+#[cfg(unix)]
+mod transaction;
+#[cfg(unix)]
+pub use transaction::TransactionalDatabase;
+
 use enchudb_engine::{AnswerHandle, AnswerSpec, Engine, ValueType};
 /// #118: growable layout の全 knob を露出する options 型を re-export
 /// (`enchudb_schema::GrowableOptions` / `LeafScale` で使えるように)。

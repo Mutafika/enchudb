@@ -165,6 +165,10 @@ db.cursor_set("adults", Cursor { kind: CURSOR_ANSWER, pos: version, hlc: None })
 - The oplog keeps writes in order: after a crash the replayed DB never has the position without the rows written before it. The other way round (rows without the position) can happen and means "process that batch again".
 - The same table holds changefeed positions: `Cursor { kind: CURSOR_CHANGEFEED, pos }` where `pos` is the next number to receive (`first + records.len()` from the last `on_changes_at`), passed to `add_change_listener_from` after a restart. Writes to local-only tables (`_cursors` included) are not handed to change listeners, so storing the position inside `on_changes_at` does not feed itself back into the stream.
 
+### Conditional writes and local transactions
+
+Use `EntityUpdate::commit_if_eq` to claim a row under the writer's row lock. Use `Query::subscribe_columns` to compare selected values on rows that stay in a query result. On Unix, `TransactionalDatabase` can commit a batch across rows and tables in a separate local store. It stages a database copy and atomically replaces the generation marker. See the [schema examples and limits](./crates/enchudb-schema/README.md#条件付き更新と実行-id).
+
 ### Column history (system-versioned columns)
 
 Declare `.history(col)` on a column and every change to it is kept: what the column held at a past time, which rows had a value at that time, and the list of versions of a row. The reads follow SQL:2011's system-versioned tables; times are UNIX epoch milliseconds.

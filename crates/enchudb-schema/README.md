@@ -407,3 +407,53 @@ use enchudb::schema::{Database, ColumnType};
 - 1 table の col 上限 = engine の `max_himos` (default 256)
 - ALTER TABLE 相当はなし (schema は append-only、 column 削除は untie で代用)
 - `Null` 値の tie は不可 (untie で代用、 unset = engine.get が None)
+
+## 条件付き更新と実行 ID
+
+`entity(eid).set("owner", run_id).commit_if_eq("owner", "idle")?` は行をロックして値を比較し、一致した場合だけ更新する。戻り値は成功が `true`、不一致が `false`。書き込みの失敗はエラーになる。完了処理でも実行 ID の一致を条件にすると、古い実行が新しい所有者の状態を上書きするのを防げる。比較の保証は同じ DB の書き手の中で有効。切断した別の同期先から同時に実行権を取ることは防げない。
+
+## 複数の行や表を一度に確定する
+
+Unix のローカルファイルシステムで、低頻度の一括更新には `TransactionalDatabase` を使える。例えば、ジョブの所有者と実行記録を一緒に確定する。
+
+```rust
+use enchudb_schema::{SchemaError, TransactionalDatabase};
+
+fn claim(store: &TransactionalDatabase, job: &str, run: &str) -> Result<bool, SchemaError> {
+    store.transaction(|db| {
+        let jobs = db.get_table("jobs").ok_or_else(|| SchemaError::UnknownTable("jobs".into()))?;
+        let runs = db.get_table("runs").ok_or_else(|| SchemaError::UnknownTable("runs".into()))?;
+        let Some(eid) = jobs.where_eq("id", job).find_one()? else { return Ok(false) };
+        if !jobs.entity(eid).set("owner", run).commit_if_eq("owner", "idle")? {
+            return Ok(false);
+        }
+        runs.insert().set("id", run).set("job", job).commit()?;
+        Ok(true)
+    })
+}
+```
+
+- 初回は `TransactionalDatabase::create(path, max_entities)` で新しい専用ディレクトリを作り、`transaction` の中で表を宣言する。上の例では両表の `id` を主キーにする。次回からは `TransactionalDatabase::open(path)` を使う。既存の通常 DB は変換しない。
+- 全プロセスがこの API を使い、読み取りは `store.read(|db| ...)` にまとめる。同じストアへの呼び出しは入れ子にしない。書き手は排他ロックを取り、読み手は共有ロックを取る。ロックを持つ間に外部コマンドを実行しない。
+- 書き手は前の世代を複製して処理し、成功時にデータとディレクトリを同期してから `CURRENT` を原子的に置き換える。エラーを `?` で返した場合や確定前に終了した場合、読み手は前の世代を使う。`Ok(false)` を含め、`Ok` なら確定する。切り替え後のディレクトリ同期が失敗したら確定結果は不明なので、再試行前に実行 ID を引き直す。
+- 世代は最大2つ。作業用のコピーや中断した世代は次の書き込みで再利用する。APFS ではクローンを試み、他の環境では DB 全体の複製コストを見込む。ファイルロック、同一ディレクトリ内の原子的な rename、ファイルとディレクトリの永続化が必要。中の DB を直接開いたり、同期や別の書き手を有効にしたりしない。
+- この確定単位は専用ストア内に限られる。通常の `Database` の WAL や、別端末への配信や、外部プロセスの起動は従来どおり個別に扱う。外部処理の再実行は実行 ID で判別する。
+
+## 結果に残った行の変更を受け取る
+
+```rust
+let mut live = tasks.where_eq("status", "ready").subscribe_columns(&["title", "memo"])?;
+let initial = live.poll();  // 初回の added は全件
+let delta = live.poll();    // added / removed / changed
+for (eid, names) in delta.changed {
+    println!("{eid} {names:?}");
+}
+```
+
+指定列は同じ表の列。前回から結果に残っている各行について、`get_many` で取得した値を比較し、変わった列名だけを返す。費用は該当行の指定列全体の大きさに比例する。次の poll までに元の値に戻った変更は出ない。行ごとに読むので、複数行を同一時点で見た結果は保証しない。購読はメモリ上にあり、再起動後は初回の全件を取り直す。
+
+## Leaf の履歴
+
+`.leaf("memo").history("memo")` を宣言すると、`for_system_time_as_of(ms).get(eid, "memo")`、同じ時点の `where_eq`、`for_system_time_all().versions(eid, "memo")` で過去の本文を読める。同じ列の同じ本文は共有する。異なる本文ごとに `hist/` 配下にファイルを追加して同期するため、頻繁に変わる大きな本文は容量と書き込み時間を事前に測ること。`delete_history_before` は版の検索範囲を狭める。本文ファイルは `drop_history` でその列の履歴を外すまで残る。
+
+Leaf の履歴を宣言した DB は形式 v18 になり、0.41.3 以前の書き手は開けない。同期を使う場合は先に同期を有効にし、旧版の書き手を切り替えた後に履歴を宣言する。通常の Leaf は従来どおり使える。
