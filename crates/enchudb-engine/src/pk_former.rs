@@ -242,6 +242,73 @@ impl PkFormer {
         }))
     }
 
+    /// #1097: only names written before the deletion propagate it (#1095).
+    /// A bind first made by a later rename can join two already existing rows.
+    pub(crate) fn before_delete(&self, slot: u32, target: (u32, u32), himo: u16, t: enchudb_oplog::Hlc)
+        -> Option<(Vec<Bound>, Vec<Bound>)>
+    {
+        let writes = self.timeline.get(&slot)?;
+        let bound = self.bound_of(slot);
+        if bound.len() < 2 || !bound.iter().any(|b| b.0 == target) || !writes.iter().any(|w| w.1 == himo && w.3 > t) {
+            return None;
+        }
+        // Follow the same transitive name closure as remove_rows_named_chain,
+        // but only within this bound slot. Never infer a split from missing history.
+        let mut names = HashMap::<_, Vec<&[u8]>>::new();
+        let mut holders = HashMap::<&[u8], Vec<_>>::new();
+        for (id, h, key, at) in writes {
+            if *h != himo { continue; }
+            let entry = names.entry(*id).or_default();
+            if *at <= t {
+                entry.push(key);
+                holders.entry(key).or_default().push(*id);
+            }
+        }
+        if bound.iter().any(|b| !names.contains_key(&b.0)) {
+            return None;
+        }
+        let mut dead = HashSet::from([target]);
+        let mut todo = vec![target];
+        while let Some(id) = todo.pop() {
+            for key in &names[&id] {
+                if let Some(ids) = holders.remove(key) {
+                    for other in ids {
+                        if dead.insert(other) { todo.push(other); }
+                    }
+                }
+            }
+        }
+        let (keep, remove): (Vec<_>, Vec<_>) = bound.iter().copied().partition(|b| !dead.contains(&b.0));
+        keep.iter().any(|b| b.1 <= t).then_some((keep, remove))
+    }
+
+    /// #1096: a late rename can undo a provisional bind, yet the two
+    /// resulting groups may have met again under *another* name. Restrict
+    /// candidates to the reverse index, then intersect the actual intervals.
+    pub(crate) fn overlap(&self, slot: u32, himo: u16) -> Vec<u32> {
+        let Some(writes) = self.timeline.get(&slot) else { return Vec::new() };
+        let mut candidates = std::collections::BTreeSet::new();
+        for w in writes.iter().filter(|w| w.1 == himo) {
+            if let Some(slots) = self.held.get(&(himo, w.2.clone())) {
+                candidates.extend(slots.iter().copied().filter(|&s| s != slot));
+            }
+        }
+        candidates.into_iter().filter(|other| {
+            let mut events = Vec::new();
+            for (side, s) in [slot, *other].into_iter().enumerate() {
+                for w in self.timeline.get(&s).into_iter().flatten().filter(|w| w.1 == himo) {
+                    events.push((w.3, side, &w.2));
+                }
+            }
+            events.sort_unstable();
+            let mut current = [None, None];
+            events.into_iter().any(|(_, side, key)| {
+                current[side] = Some(key);
+                current[0] == current[1]
+            })
+        }).collect()
+    }
+
     /// #614: 行 `slot` の名前の年表で、 名前 `(himo, key)` への最初の書き込みの版数 (その名前で作られた / その名前に改名した時刻。
     /// LWW で負けた書き込みも)。 年表の無い行と、 年表にその名前の無い行は None。
     pub(crate) fn first_held(&self, slot: u32, himo: u16, key: &[u8]) -> Option<enchudb_oplog::Hlc> {

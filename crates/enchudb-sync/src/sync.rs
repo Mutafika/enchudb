@@ -2129,7 +2129,7 @@ impl Syncer {
                 .or_else(|| self.engine.name_deleted_at(*himo_id, PkValue::Local(local_value)).filter(|&t| t > created));
             if let (Some(l), Some(t)) = (existing, dead_at.or_else(|| dying.get(eid).copied())) {
                 // #614: 改名した行は、 その名前を持ち始めた時刻で見る (名前の cell の版数は、 後の改名の版数)
-                if self.engine.name_held_from(l, *himo_id, local_value) > t {
+                if created > t || self.engine.name_held_from(l, *himo_id, local_value) > t {
                     // 足し直した行: 束ねない。 消えた entity は死んだ slot、 この batch で消える entity は普通の払い出し (後の削除で消える)
                     return if dead_at.is_some() { reserve() } else { Ok(None) };
                 }
@@ -2429,7 +2429,7 @@ impl Syncer {
                 }
                 DecodedOp::Tie { himo_id, value, .. } if self.engine.is_pk_himo(*himo_id) => {
                     if let Some(v) = self.engine.try_translate_remote_vid(rec.author_peer, *himo_id, *value) {
-                        self.engine.name_given_to_gone_own_row(eid, *himo_id, v);
+                        self.engine.name_given_to_gone_own_row_at(eid, *himo_id, v, rec.hlc);
                     }
                 }
                 _ => {}
@@ -2543,14 +2543,14 @@ impl Syncer {
                         }
                     }
                 }
-                // 削除優先 (#551): 消えた行への改名は捨てるが、 その名前も消した名前 (改名を先に受けた peer と同じ名前の集まり)
+                // 削除優先 (#551 / #1097): 削除より前の改名だけ、 その名前も消した名前にする
                 if r == ApplyResult::SkippedOlder && self.engine.is_pk_himo(*himo_id) {
                     // review930 [5]: 当てた後に、 その行が消えて場所が使い回された (行の lock の下で見る) なら、 入口からもう一度 (上の
                     // #917 と同じ。 前は lock を取らずに 「消えているか」 を見てから名前を足し、 その間に使い回されると新しい行の場所に
                     // 前の名前を付けた)
                     #[cfg(test)]
                     dead_name_hook::call();
-                    if self.engine.name_given_to_dead_row(local_eid, row, *himo_id, value).is_none() {
+                    if self.engine.name_given_to_dead_row_at(local_eid, row, *himo_id, value, rec.hlc).is_none() {
                         return self.apply_one(store, rec, None, dying);
                     }
                     // #614: 生きた行への、 今の名前より古い名前の書き込み (後の改名を先に受けた)。 その名前がこの書き込みより後に
@@ -2563,6 +2563,9 @@ impl Syncer {
                     {
                         return ApplyResult::RejectedCapacity;
                     }
+                }
+                if split.is_some() && !dying.contains_key(eid) {
+                    self.engine.refold_overlapping_names(local_eid, *himo_id);
                 }
                 r
             }
@@ -3121,7 +3124,7 @@ mod tests {
             yy.set(y);
         });
         // B が (C の削除を知らずに) F0 を名前 5 に改名した
-        let rename = WireRecord::unsigned(Hlc { wall: base + 2, logical: 0, peer: 2 }, 2, DecodedOp::Tie { eid: f0, himo_id: k, value: 5 });
+        let rename = WireRecord::unsigned(Hlc { wall: base, logical: 1, peer: 2 }, 2, DecodedOp::Tie { eid: f0, himo_id: k, value: 5 });
         let out = syncer.apply_records(&[rename]);
         let y = y.get();
         assert_ne!(y, 0, "前提: 割り込み点を通った");
@@ -3160,8 +3163,8 @@ mod tests {
             yy.set(y);
         });
         // B が (X の削除を知らずに、 削除より後の時刻で) X を名前 5 に改名した
-        let later = Hlc { wall: deleted.wall + 1_000, logical: 0, peer: 2 };
-        let out = syncer.apply_records(&[WireRecord::unsigned(later, 2, DecodedOp::Tie { eid: x, himo_id: k, value: 5 })]);
+        let before = Hlc { wall: deleted.wall - 1, logical: 0, peer: 2 };
+        let out = syncer.apply_records(&[WireRecord::unsigned(before, 2, DecodedOp::Tie { eid: x, himo_id: k, value: 5 })]);
         let y = y.get();
         assert_ne!(y, 0, "前提: 割り込み点を通った");
         assert_eq!(slot24(y), slot24(x), "前提: Y は X の場所を使い回した");
@@ -3537,9 +3540,9 @@ mod tests {
             e.tie_to(y, "t.k", 1u32);
             ss.set((y, t));
         });
-        let after = now_ns() + 10_000_000_000;
+        let before = eng.cell_hlc(x, k).wall - 1;
         let out = syncer.apply_records(&[WireRecord::unsigned(
-            Hlc { wall: after, logical: 0, peer: 2 },
+            Hlc { wall: before, logical: 0, peer: 2 },
             2,
             DecodedOp::Tie { eid: x, himo_id: k, value: 8 },
         )]);
@@ -3553,6 +3556,13 @@ mod tests {
             Some(t_x),
             "引いた後に使い回された X への改名 8 を、 消えた行への改名として扱わなかった"
         );
+        // #1097: the same address, but written *after* the tombstone.
+        syncer.apply_records(&[WireRecord::unsigned(
+            Hlc { wall: t_x.wall + 1, logical: 0, peer: 2 },
+            2,
+            DecodedOp::Tie { eid: x, himo_id: k, value: 9 },
+        )]);
+        assert_eq!(eng.name_deleted_at(k, PkValue::Local(9)), None);
         assert!(eng.is_live(y), "Y が消えた");
         assert_eq!(eng.get(y, "t.k"), Some(1));
     }
