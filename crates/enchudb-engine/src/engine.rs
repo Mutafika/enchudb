@@ -27219,11 +27219,12 @@ impl Engine {
             return Ok(());
         }
         let row = |slot| enchudb_oplog::make_eid(self.peer_id(), self.generations().local(slot));
-        let mut at = self.slot_unchecked(eid);
+        // たどり始める行 (切り離したら両方から: 片方からは、 もう片方とだけ時刻の重なる行に届かない)
+        let mut at = vec![self.slot_unchecked(eid)];
         // 1 回で 1 つ切り離すか畳む。 どちらも答えに近づくので単位の数で終わる (上限は他の書き手が割り込み続けた時の守り)
         let mut left = None;
         loop {
-            let Some(units) = self.name_units_around(at, himo) else { return Ok(()) };
+            let Some(units) = self.name_units_around(&at, himo) else { return Ok(()) };
             let left = left.get_or_insert(units.len() * 2);
             if *left == 0 {
                 return Ok(());
@@ -27241,7 +27242,9 @@ impl Engine {
                 let bounds = |v: Vec<usize>| v.into_iter().filter_map(|u| units[u].bound).collect::<Vec<_>>();
                 let (go, stay) = (bounds(go), bounds(stay));
                 let target = go[0].0;
-                self.split_bound_groups(units[a].slot, himo, target, go, stay)?;
+                let split = self.split_bound_groups(units[a].slot, himo, target, go, stay)?;
+                at.push(units[a].slot);
+                at.extend(split.map(|e| self.slot_unchecked(e)));
                 continue;
             }
             // 同じデッキが 2 行に居る: 畳む (自分の行を残す)
@@ -27255,17 +27258,19 @@ impl Engine {
             if self.merge_entity_into(row(src), row(dst)).is_err() || self.entities.is_live(src) {
                 return Ok(());
             }
-            if at == src {
-                at = dst;
-            }
+            at.push(dst);
         }
     }
 
     /// [`Self::settle_names`] の材料: 行 `from` から、 同じ時刻に同じ名前だったかもしれない生きた行をたどった全部の、 名前の書き込みの単位。
     /// 決め直しの要らない時 (改名した行が無い・単位が 1 つ) と、 名前の書き込みの分からない行がある時は None。
-    fn name_units_around(&self, from: u32, himo: u16) -> Option<Vec<crate::pk_former::NameUnit>> {
+    fn name_units_around(&self, from: &[u32], himo: u16) -> Option<Vec<crate::pk_former::NameUnit>> {
         let mut units: Vec<crate::pk_former::NameUnit> = Vec::new();
-        let (mut seen, mut todo) = (vec![from], vec![from]);
+        let (mut seen, mut todo) = (from.to_vec(), from.to_vec());
+        for v in [&mut seen, &mut todo] {
+            v.sort_unstable();
+            v.dedup();
+        }
         let mut names: std::collections::BTreeSet<Box<[u8]>> = Default::default();
         let mut renamed = false;
         while let Some(slot) = todo.pop() {

@@ -683,3 +683,18 @@ fn issue1097_chained_delete_spares_a_row_bound_by_a_later_rename() {
         p[1].rename("x", "y");
     }, &["y"]);
 }
+
+/// #1096: 2 の持つ k1 の行 (改名して k0 → k1) に、 3 の作った k1 (前に k1 だった 2 の別の行 (今は k2) と同じデッキ) が届く。 受けた行を今の k1
+/// から切り離した後、 切り離した側と k2 の行が同じデッキだと決め直す。
+#[test]
+fn issue1096_a_split_row_finds_its_own_deck() {
+    check_keys("1096-split", |p| {
+        p[1].upsert("k0", "A");
+        p[2].upsert("k1", "B");
+        p[1].upsert("k1", "C");
+        p[1].rename("k1", "k2");
+        p[0].pull(3);
+        p[1].rename("k0", "k1");
+        p[0].rename("k1", "k0");
+    }, &["k0", "k1"]);
+}
