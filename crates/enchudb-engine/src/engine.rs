@@ -27261,7 +27261,7 @@ impl Engine {
         }
     }
 
-    /// [`Self::settle_names`] の材料: 行 `from` から、 同じ名前を持ったことのある生きた行をたどった全部の、 名前の書き込みの単位。
+    /// [`Self::settle_names`] の材料: 行 `from` から、 同じ時刻に同じ名前だったかもしれない生きた行をたどった全部の、 名前の書き込みの単位。
     /// 決め直しの要らない時 (改名した行が無い・単位が 1 つ) と、 名前の書き込みの分からない行がある時は None。
     fn name_units_around(&self, from: u32, himo: u16) -> Option<Vec<crate::pk_former::NameUnit>> {
         let mut units: Vec<crate::pk_former::NameUnit> = Vec::new();
@@ -27281,19 +27281,24 @@ impl Engine {
                 let pinned = self.pinned_identity(slot, f.bound_of(slot));
                 f.name_units(slot, himo, pinned, cell)?
             };
+            let mut near = {
+                let f = self.pk_former.read().unwrap();
+                f.near_in_time(slot, himo, &of_slot, |s| self.entities.is_live(s))
+            };
+            // 年表の無い (改名していない) 行は、 今の名前で引く
             for key in of_slot.iter().flat_map(|u| &u.writes).map(|w| &w.1) {
-                if !names.insert(key.clone()) {
-                    continue;
+                if names.insert(key.clone())
+                    && let Some(v) = self.pk_value_of_key(himo, key)
+                {
+                    let rows = self.query_by_id64(&[(himo, v)]);
+                    let f = self.pk_former.read().unwrap();
+                    near.extend(rows.into_iter().map(|e| self.slot_unchecked(e)).filter(|&s| !f.has_timeline(s)));
                 }
-                let mut near = self.pk_former.read().unwrap().slots_named(himo, key).to_vec();
-                if let Some(v) = self.pk_value_of_key(himo, key) {
-                    near.extend(self.query_by_id64(&[(himo, v)]).into_iter().map(|e| self.slot_unchecked(e)));
-                }
-                for s in near {
-                    if !seen.contains(&s) {
-                        seen.push(s);
-                        todo.push(s);
-                    }
+            }
+            for s in near {
+                if !seen.contains(&s) {
+                    seen.push(s);
+                    todo.push(s);
                 }
             }
             units.extend(of_slot);
