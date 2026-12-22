@@ -27148,6 +27148,27 @@ impl Engine {
         true
     }
 
+    /// #1096: 束ねる前の行 `local` の作成 `born` ([`Self::born_of`]、 cell の版数の最小での近似) が、 名前の書き込みの時刻でないか (名前より
+    /// 先に他の列が書かれた。 行を作った peer の record がまだ届いていない等)。 その時の名前は分からないので、 束ねる前に、 分かっている
+    /// 名前の書き込みだけを年表に載せておく (載せないと、 後で束ねた identity の作成の時刻を 「その名前になった時刻」 と読む)。
+    fn name_not_since_birth(&self, local: u32, born: enchudb_oplog::Hlc) -> bool {
+        let Some(pk) = self.pk_himo_of_slot(local) else { return false };
+        let at = self.version_of(local, pk);
+        born != at && at != enchudb_oplog::Hlc::ZERO && !self.is_bound_slot(local) && !self.pk_former.read().unwrap().has_timeline(local)
+    }
+
+    /// 行 `local` の今の名前で名前の年表を作る ([`Self::seed_timeline`])。
+    fn seed_current_name(&self, local: u32) {
+        use std::sync::atomic::Ordering;
+        if let Some(pk) = self.pk_himo_of_slot(local)
+            && let Some(v) = self.himos.get(pk as usize).and_then(|h| h.get_value(local))
+            && self.seed_timeline(local, pk, v, self.version_of(local, pk))
+        {
+            self.pk_former_empty.store(false, Ordering::Release);
+            self.pk_former_dirty.store(true, Ordering::Release);
+        }
+    }
+
     /// 行 `local` の名前の年表に、 identity `id` 宛ての名前 `value` への版数 `hlc` の書き込みを載せる (当てた後に、 LWW で負けた
     /// 書き込みも)。
     ///
@@ -27281,9 +27302,8 @@ impl Engine {
                 let bounds = |v: Vec<usize>| v.into_iter().filter_map(|u| units[u].bound).collect::<Vec<_>>();
                 let (go, stay) = (bounds(go), bounds(stay));
                 let target = go[0].0;
-                let split = self.split_bound_groups(units[a].slot, himo, target, go, stay)?;
-                at.push(units[a].slot);
-                at.extend(split.map(|e| self.slot_unchecked(e)));
+                let (row, other) = self.split_bound_groups(units[a].slot, himo, target, go, stay)?;
+                at.extend([row, other].map(|e| self.slot_unchecked(e)));
                 continue;
             }
             // 同じデッキが 2 行に居る: 畳む (自分の行を残す)
@@ -28765,6 +28785,17 @@ impl Engine {
             return Ok(None);
         }
         let Some(pk) = self.pk_himo_of_slot(local) else { return Ok(None) };
+        // #1096: 消す identity の、 削除より後の名前しか知らない (作成がまだ届いていない) なら、 改名の記録の無い行でも名前の時刻で分ける
+        // (その名前は消した名前ではないので、 同じ名前で束ねた相手は残る)
+        if let DeleteBy::Identity(id) = by {
+            let unborn = {
+                let f = self.pk_former.read().unwrap();
+                !f.has_timeline(local) && f.bound_of(local).iter().any(|b| b.0 == id && b.1 > t)
+            };
+            if unborn {
+                self.seed_current_name(local);
+            }
+        }
         let split = {
             let f = self.pk_former.read().unwrap();
             match by {
@@ -28777,7 +28808,7 @@ impl Engine {
         };
         let Some((keep, remove)) = split else { return Ok(None) };
         let (target, kept) = (remove[0].0, keep[0].0);
-        Ok(self.split_bound_groups(local, pk, target, keep, remove)?.map(|e| (e, kept)))
+        Ok(Some((self.split_bound_groups(local, pk, target, keep, remove)?.0, kept)))
     }
 
     /// [`Self::remove_rows_named`] の名前の組の版。 #1102: 広げるのは直接消した行の名前だけ (1 段)。 巻き添えで消えた行の別の名前へは
@@ -32422,6 +32453,9 @@ impl Engine {
         // 最初に束ねる時は、 今の cell を元の identity のカードとして写す (束ねた後の cell は LWW で混ざる)
         let first = self.pk_former.read().unwrap().bound_of(local).is_empty();
         let native_cards = if first { self.cards_of_cells(local) } else { Vec::new() };
+        if first && self.name_not_since_birth(local, born) {
+            self.seed_current_name(local);
+        }
         let mut f = self.pk_former.write().unwrap();
         let mut changed = false;
         if f.bound_of(local).is_empty() {
@@ -32643,7 +32677,26 @@ impl Engine {
     ) {
         use crate::pk_former::Card;
         let id = self.identity_of_world(foreign_eid); // #731 (段 4): 自分の世界番号は世代を外す
-        self.note_card(self.slot_unchecked(local_eid), id, himo, || value.map_or(Card::Gone, Card::Value), hlc);
+        let local = self.slot_unchecked(local_eid);
+        // #1096: 名前の変わる書き込みは、 カードを書き換える前に年表を作る (LWW で勝った改名は cell に当てる時に作っている。 後で作ると、
+        // identity の作成の時刻に、 書き換えた後の名前を載せる)
+        if let Some(new) = value
+            && self.is_bound_slot(local)
+            && self.is_remembered_pk_himo(himo)
+            && !self.slot_is_dead(local)
+            && matches!(self.pk_former.read().unwrap().card_of(local, id, himo), Some((Card::Value(v), _)) if *v != new)
+        {
+            self.seed_current_name(local);
+        }
+        self.note_card(local, id, himo, || value.map_or(Card::Gone, Card::Value), hlc);
+        // #1096: 作成より先に改名で束ねた identity の作成の時刻を、 後から届いた古い名前の書き込みまで下げる (下げないと、 間の時刻の削除が、
+        // 削除の後に作られた行と読んで残す)
+        if value.is_some() && self.is_bound_slot(local) && self.is_remembered_pk_himo(himo) && !self.slot_is_dead(local) {
+            let mut f = self.pk_former.write().unwrap();
+            if f.bound_of(local).iter().any(|b| b.0 == id && b.1 > hlc) && f.add_bound(local, id, hlc) {
+                self.pk_former_dirty.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
     }
 
     /// [`Engine::note_bound_write`] の Leaf 版 (中身を積む)。
@@ -32704,9 +32757,11 @@ impl Engine {
         if later.is_empty() || earlier.is_empty() {
             return Ok(None);
         }
-        self.split_bound_groups(local, himo, target_id, later, earlier)
+        Ok(Some(self.split_bound_groups(local, himo, target_id, later, earlier)?.0))
     }
 
+    /// 束ねた行 `local` を、 identity の 2 つの組に切り離す ([`Self::split_for_rename`] の本体)。 戻り値は (`target_id` の居る行, もう片方)。
+    /// どちらの組が `local` に残るかは固定の identity で決まるので、 `target_id` の居る行が新しい slot とは限らない。
     fn split_bound_groups(
         &self,
         local: u32,
@@ -32714,7 +32769,7 @@ impl Engine {
         target_id: (u32, u32),
         later: Vec<crate::pk_former::Bound>,
         earlier: Vec<crate::pk_former::Bound>,
-    ) -> Result<Option<enchudb_oplog::EntityId>, RemoteApply> {
+    ) -> Result<(enchudb_oplog::EntityId, enchudb_oplog::EntityId), RemoteApply> {
         use crate::pk_former::newest_per_himo;
         use std::sync::atomic::Ordering;
         let self_peer = self.peer_id();
@@ -32779,7 +32834,7 @@ impl Engine {
         let there = enchudb_oplog::make_eid(self_peer, moved);
         self.apply_cards(here, himo, &stay_cards);
         self.apply_cards(there, himo, &go_cards);
-        Ok(Some(if go_ids.contains(&target_id) { there } else { here }))
+        Ok(if go_ids.contains(&target_id) { (there, here) } else { (here, there) })
     }
 
     /// カードを行 `eid` に当てる (名前の列 `pk` を先に。 版数ごと LWW で当てる)。
