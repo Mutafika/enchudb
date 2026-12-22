@@ -70,7 +70,7 @@
 //! 2 = identity) + 中身の長さ u32 + 中身 + そこまでの FNV-1a 32。 slot の中身は slot u32、 前の名前 (数 u32、 (himo u16, 鍵の長さ
 //! u32, 鍵))、 束ねた identity (数、 (peer, 番号, HLC 16 B))、 カード (数、 (peer, 番号, himo, HLC, 種類 u8, 値 u64 か 長さ u32 +
 //! 中身))、 名前の年表 (数、 (peer, 番号, HLC, himo, 鍵の長さ, 鍵))。 identity の中身は peer u32、 番号 u32、 名前 (数、 (himo,
-//! 鍵の長さ, 鍵))。
+//! 鍵の長さ, 鍵))。 himo 0xFFFF / 0xFFFE は名前でなく印 (直接の削除の版数 / 削除より後に付いた名前の時刻、 [`DIRECT`] / [`LATE`])。
 //!
 //! file: magic "PKFN"(4) + version u32 + count u32、 続いて (himo u16, slot u32, 鍵の長さ u32, 鍵) × count。 version 2 は続けて
 //! identity の名前: count u32、 (peer u32, その peer での番号 u32, himo u16, 鍵の長さ u32, 鍵) × count。 version 3 は続けて
@@ -113,6 +113,37 @@ pub(crate) type NameWrite = ((u32, u32), u16, Box<[u8]>, enchudb_oplog::Hlc);
 /// 消されていない = 名前の削除の巻き添えで消えた)。 年表の形のまま置くので `pkformer` の版は変わらない (印を知らない binary は、 引けない列の
 /// 名前と読んで何もしない)。
 const DIRECT: u16 = u16::MAX;
+
+/// #1097: identity に移した名前の中の 「削除より後に付いた名前」 の印の himo ([`DIRECT`] と同じ置き方。 列が 65,535 本ある DB でだけ列と
+/// 重なる)。 鍵は 版数 16 B + 名前の himo 2 B + 名前の鍵。 印の無い名前は、 削除より前からの名前として扱う (印を知らない binary が書いた物も)。
+const LATE: u16 = u16::MAX - 1;
+
+fn hlc_bytes(t: enchudb_oplog::Hlc) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16);
+    put_hlc(&mut out, t);
+    out
+}
+
+/// [`LATE`] の印の中身 (名前, 最初に付いた時刻)。
+fn late_mark(n: &Name) -> Option<(u16, &[u8], enchudb_oplog::Hlc)> {
+    let mut c = Cur((n.0 == LATE).then_some(&n.1[..])?);
+    let at = c.hlc()?;
+    Some((c.u16()?, c.0, at))
+}
+
+/// identity の名前 `names` に、 名前 `(himo, key)` が削除より後の時刻 `at` に付いた印を置く (前の印より早い時だけ)。 変えたら true。
+fn put_late(names: &mut Vec<Name>, himo: u16, key: &[u8], at: enchudb_oplog::Hlc) -> bool {
+    let old = names.iter().position(|n| late_mark(n).is_some_and(|(h, k, _)| h == himo && k == key));
+    if old.is_some_and(|i| late_mark(&names[i]).is_some_and(|m| m.2 <= at)) {
+        return false;
+    }
+    let mark = (LATE, [&hlc_bytes(at)[..], &himo.to_le_bytes(), key].concat().into());
+    match old {
+        Some(i) => names[i] = mark,
+        None => names.push(mark),
+    }
+    true
+}
 
 /// 名前の書き込みの単位 (#1096): 束ねた行の identity 1 つ、 束ねていない行は行で 1 つ。
 #[derive(Clone, Debug)]
@@ -174,11 +205,8 @@ pub(crate) struct PkFormer {
     by_key: HashMap<Name, u32>,
     /// slot → その行の前の名前 (slot を使い回す時に外す)
     by_slot: HashMap<u32, Vec<Name>>,
-    /// (作った peer, その peer での番号) → slot を使い回した時に移した、 消えた行の名前 (#545)
+    /// (作った peer, その peer での番号) → slot を使い回した時に移した、 消えた行の名前 (#545) と、 その印 ([`DIRECT`] / [`LATE`])
     by_identity: HashMap<(u32, u32), Vec<Name>>,
-    /// #1097: `by_identity` の名前のうち、 その行の削除より後に付いたと分かる物と、 最初に付いた時刻 (後から届くより新しい削除が、 その
-    /// 名前にも広がるかを決める)。 メモリだけに持つ: 開き直すと忘れ、 時刻の分からない名前 = 削除より前からの名前として扱う
-    given_late: HashMap<((u32, u32), Name), enchudb_oplog::Hlc>,
     /// #581: slot → 名前で束ねた identity とその作成の HLC (束ねた slot だけ)
     bound: HashMap<u32, Vec<Bound>>,
     /// slot → 束ねた identity ごとのカード (束ねた slot だけ)
@@ -256,13 +284,7 @@ impl PkFormer {
 
     /// #1102: 場所を使い回して identity `id` に移した行の、 直接の削除の版数 (印の無い identity は None)。
     pub(crate) fn direct_of_identity(&self, id: (u32, u32)) -> Option<enchudb_oplog::Hlc> {
-        let k = &self.by_identity.get(&id)?.iter().find(|n| n.0 == DIRECT)?.1;
-        let part = |r: std::ops::Range<usize>| k.get(r);
-        Some(enchudb_oplog::Hlc {
-            wall: u64::from_le_bytes(part(0..8)?.try_into().ok()?),
-            logical: u32::from_le_bytes(part(8..12)?.try_into().ok()?),
-            peer: u32::from_le_bytes(part(12..16)?.try_into().ok()?),
-        })
+        Cur(&self.by_identity.get(&id)?.iter().find(|n| n.0 == DIRECT)?.1).hlc()
     }
 
     /// #1102: [`Self::direct_of_identity`] を置く (大きい方を残す)。
@@ -270,11 +292,11 @@ impl PkFormer {
         if self.direct_of_identity(id).is_some_and(|d| d >= t) {
             return;
         }
-        if let Some(v) = self.by_identity.get_mut(&id) {
-            v.retain(|n| n.0 != DIRECT);
-        }
-        let key = [&t.wall.to_le_bytes()[..], &t.logical.to_le_bytes(), &t.peer.to_le_bytes()].concat();
-        self.insert_identity(id.0, id.1, DIRECT, &key);
+        self.edit_identity(id, |names| {
+            names.retain(|n| n.0 != DIRECT);
+            names.push((DIRECT, hlc_bytes(t).into()));
+            true
+        });
     }
 
     /// #1102: 行 `slot` の年表で、 identity `id` が時刻 `t` までに書いた名前 (重ならない)。
@@ -746,16 +768,18 @@ impl PkFormer {
     }
 
     /// #1097: 消えた identity に、 削除より後の時刻 `at` の改名で名前 `(himo, key)` が付いた。 削除より前からの名前なら時刻は要らない。
-    /// 変えたら true。
+    /// 名前と時刻は 1 つの record に載る。 変えたら true。
     pub(crate) fn insert_identity_late(&mut self, id: (u32, u32), himo: u16, key: &[u8], at: enchudb_oplog::Hlc) -> bool {
-        let new = self.insert_identity(id.0, id.1, himo, key);
-        let name = (id, (himo, Box::from(key)));
-        if new {
-            self.given_late.insert(name, at);
-        } else if let Some(t) = self.given_late.get_mut(&name) {
-            *t = at.min(*t);
-        }
-        new
+        self.edit_identity(id, |names| {
+            let known = names.iter().any(|(h, k)| *h == himo && &k[..] == key);
+            if known && !names.iter().any(|n| late_mark(n).is_some_and(|(h, k, _)| h == himo && k == key)) {
+                return false;
+            }
+            if !known {
+                names.push((himo, key.into()));
+            }
+            put_late(names, himo, key, at) | !known
+        })
     }
 
     /// #1097: 消えた行 (identity `id` を直接消した削除の版数 `tomb`) の slot `from` から identity `id` (名前の年表の上では `slot_id`) に
@@ -769,12 +793,18 @@ impl PkFormer {
         };
         let late: Vec<(Name, enchudb_oplog::Hlc)> =
             names.iter().filter(|k| !known(k)).filter_map(|k| Some((k.clone(), first(k).filter(|at| *at > tomb)?))).collect();
-        self.given_late.extend(late.into_iter().map(|(k, at)| ((id, k), at)));
+        if !late.is_empty() {
+            self.edit_identity(id, |names| late.iter().fold(false, |c, ((h, k), at)| put_late(names, *h, k, *at) | c));
+        }
     }
 
-    /// #1097: identity の名前 `(himo, key)` は削除より前からの名前だった (遅れて届いた、 削除より前の改名)。
-    pub(crate) fn given_before_delete(&mut self, id: (u32, u32), himo: u16, key: &[u8]) {
-        self.given_late.remove(&(id, (himo, Box::from(key))));
+    /// #1097: identity の名前 `(himo, key)` は削除より前からの名前だった (遅れて届いた、 削除より前の改名)。 変えたら true。
+    pub(crate) fn given_before_delete(&mut self, id: (u32, u32), himo: u16, key: &[u8]) -> bool {
+        self.edit_identity(id, |names| {
+            let before = names.len();
+            names.retain(|n| late_mark(n).is_none_or(|(h, k, _)| h != himo || k != key));
+            names.len() != before
+        })
     }
 
     /// [`Self::insert_identity`] の、 名前をまとめて足す形 (record は 1 つ。 名前ごとに足すと、 その都度 identity の今の中身の
@@ -785,35 +815,39 @@ impl PkFormer {
         foreign_local: u32,
         add: impl IntoIterator<Item = (u16, &'a [u8])>,
     ) -> bool {
-        let names = self.by_identity.entry((peer, foreign_local)).or_default();
+        self.edit_identity((peer, foreign_local), |names| {
+            let len = names.len();
+            for (himo, key) in add {
+                if !names.iter().any(|(h, k)| *h == himo && &k[..] == key) {
+                    names.push((himo, key.into()));
+                }
+            }
+            names.len() != len
+        })
+    }
+
+    /// identity `id` の名前を `edit` で変え、 変わっていれば (戻り値が true) 今の中身の record を 1 つ作る。
+    fn edit_identity(&mut self, id: (u32, u32), edit: impl FnOnce(&mut Vec<Name>) -> bool) -> bool {
+        let names = self.by_identity.entry(id).or_default();
         let before = identity_record_len(names);
-        let len = names.len();
-        for (himo, key) in add {
-            if !names.iter().any(|(h, k)| *h == himo && &k[..] == key) {
-                names.push((himo, key.into()));
+        let changed = edit(names);
+        if changed {
+            // 大きさは目安 (まとめ直す時を決めるだけ)。 数えていない物 (`deserialize` だけで作った) を変えても下に抜けない
+            self.log.live_bytes = (self.log.live_bytes + identity_record_len(names)).saturating_sub(before);
+            if !self.log.off {
+                encode_identity_record(id, names, &mut self.log.id_records);
             }
         }
-        if names.len() == len {
-            if names.is_empty() {
-                self.by_identity.remove(&(peer, foreign_local));
-            }
-            return false;
+        if names.is_empty() {
+            self.by_identity.remove(&id);
         }
-        // 大きさは目安 (まとめ直す時を決めるだけ)。 数えていない物 (`deserialize` だけで作った) を変えても下に抜けない
-        self.log.live_bytes = (self.log.live_bytes + identity_record_len(names)).saturating_sub(before);
-        if !self.log.off {
-            encode_identity_record((peer, foreign_local), names, &mut self.log.id_records);
-        }
-        true
+        changed
     }
 
     /// identity `(peer, foreign_local)` に移した名前を外す (その identity の削除の版数を忘れた時、 engine の
     /// `forget_deletes_before`)。 変えたら true。
     pub(crate) fn forget_identity(&mut self, peer: u32, foreign_local: u32) -> bool {
         let Some(names) = self.by_identity.remove(&(peer, foreign_local)) else { return false };
-        for name in &names {
-            self.given_late.remove(&((peer, foreign_local), name.clone()));
-        }
         self.log.live_bytes = self.log.live_bytes.saturating_sub(identity_record_len(&names));
         if !self.log.off {
             encode_identity_record((peer, foreign_local), &[], &mut self.log.id_records);
@@ -835,8 +869,9 @@ impl PkFormer {
 
     /// identity `(peer, foreign_local)` に移した名前のうち、 時刻 `t` の削除が広がる物 (`t` より後に付いたと分かる名前は外す、 #1097)。
     pub(crate) fn names_of_identity_before(&self, id: (u32, u32), t: enchudb_oplog::Hlc) -> Vec<Name> {
-        let late = |k: &Name| self.given_late.get(&(id, k.clone())).is_some_and(|&at| at > t);
-        self.by_identity.get(&id).into_iter().flatten().filter(|k| k.0 != DIRECT && !late(k)).cloned().collect()
+        let names = self.by_identity.get(&id).map_or(&[][..], |v| &v[..]);
+        let late: HashSet<(u16, &[u8])> = names.iter().filter_map(late_mark).filter(|m| m.2 > t).map(|m| (m.0, m.1)).collect();
+        names.iter().filter(|n| n.0 != DIRECT && n.0 != LATE && !late.contains(&(n.0, &n.1[..]))).cloned().collect()
     }
 
     /// slot `from` の前の名前と名前の年表を slot `to` に移す (行を畳む時)。 変えたら true。
@@ -1724,6 +1759,34 @@ mod tests {
         assert!(PkFormer::deserialize(&extra).is_err());
     }
 
+    /// #1097: 削除より後に付いた名前の時刻は、 読み直した後も (`pkformer` でも log でも) 残り、 それより前の削除を広げない。
+    #[test]
+    fn a_late_name_keeps_its_time_through_the_file_and_the_log() {
+        let id = (7, 1);
+        let name = |k: &[u8]| (3u16, Box::<[u8]>::from(k));
+        let mut f = PkFormer::default();
+        f.insert_identity(7, 1, 3, b"old");
+        assert!(f.insert_identity_late(id, 3, b"new", h(30)));
+        assert!(!f.insert_identity_late(id, 3, b"new", h(40)), "遅い方の時刻は要らない");
+        assert!(f.insert_identity_late(id, 3, b"new", h(20)), "早い方の時刻に置き換える");
+        assert!(!f.insert_identity_late(id, 3, b"old", h(20)), "前からの名前に時刻は要らない");
+        let mut from_log = PkFormer::default();
+        let mut c = Cur(&f.log.id_records);
+        while let Some(kind) = c.u8() {
+            let n = c.u32().unwrap() as usize;
+            from_log.apply_record(kind, c.take(n).unwrap()).unwrap();
+            c.u32().unwrap();
+        }
+        for g in [&f, &PkFormer::deserialize(&f.serialize()).unwrap(), &from_log] {
+            assert_eq!(g.names_of_identity_before(id, h(19)), [name(b"old")]);
+            let mut both = g.names_of_identity_before(id, h(20));
+            both.sort();
+            assert_eq!(both, [name(b"new"), name(b"old")]);
+        }
+        assert!(f.given_before_delete(id, 3, b"new"));
+        assert_eq!(f.names_of_identity_before(id, h(1)), [name(b"old"), name(b"new")]);
+    }
+
     #[test]
     fn identity_names_round_trip_and_version_1_still_reads() {
         let mut f = PkFormer::default();
@@ -1965,7 +2028,7 @@ mod tests {
         let himo = r.below(2) as u16;
         let key = [b"k0".as_slice(), b"k1", b"k2", b"k3"][r.below(4) as usize];
         let t = h(1 + r.below(50));
-        match r.below(16) {
+        match r.below(19) {
             0 => drop(f.insert(himo, key, slot)),
             1 => drop(f.insert_identity(id.0, id.1, himo, key)),
             2 => drop(f.move_names(slot, other)),
@@ -1991,6 +2054,9 @@ mod tests {
             }
             13 => drop(f.move_names_by_timeline(slot, other)),
             14 => drop(f.forget_identity(id.0, id.1)),
+            15 => drop(f.insert_identity_late(id, himo, key, t)),
+            16 => drop(f.given_before_delete(id, himo, key)),
+            17 => f.note_direct_of_identity(id, t),
             _ => drop(f.note_name(slot, id, himo, key, t)),
         }
         // #1095: 名前の索引は、 年表を変えるどの method の後も年表と一致する
