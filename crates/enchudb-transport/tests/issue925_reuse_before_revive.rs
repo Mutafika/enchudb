@@ -337,16 +337,20 @@ fn a_rename_before_the_bridge_reaches_the_peer_after_a_crash() {
     assert_eq!(a.eng.get(y, "notes.v"), Some(30));
 }
 
-/// #921 の読み直し [5]: A の行 L (名前 5) を名前 6 に改名した後、 A が使い回した消えた行 X を B (X の削除を知らない) が名前 5 に
-/// 改名する。 P (X の場所を使い回していない) はその改名で前の名前 5 を消えた X の slot に付け替え、 L は前の名前 5 を持たない。 その
-/// 後に、 L が名前 5 だった間に作られた名前 5 の行 Z (C が作る) が届くと、 A も P も Z を L に束ねない (別の行のまま)。
+/// #921 の読み直し [5] / #1096: A の行 L (名前 5) を名前 6 に改名した後、 A が使い回した消えた行 X を B (X の削除を知らない) が名前 5 に
+/// 改名する。 L が名前 5 だった間に作られた名前 5 の行 Z (C が作る) は、 時刻の順では L と同じデッキ = 名前 6 の 1 行になり、 値は後から
+/// 書いた Z の物。 消えた X への改名は、 X の削除より後なので L も Z も消さず (#1097)、 L が前に名前 5 だったことも消さない。
 ///
-/// 前は A が改名を identity の名前に足すだけで L の前の名前 5 を外さず、 A でだけ Z を L に束ねた。
-///
-/// #1097: X の削除より後の改名は名前を解放するが、 L へ削除を広げない。
+/// 前は Z が X の改名より後に届いた時だけ、 L が前の名前 5 を失っていて Z と別の行のままだった (先に届けば 1 行 = 届く順で割れる)。
 #[test]
-fn a_rename_of_the_reused_deleted_row_releases_the_former_name() {
-    let dir = Dir::new("former");
+fn a_rename_of_the_reused_deleted_row_keeps_the_deck_that_held_the_name() {
+    for z_first in [true, false] {
+        rename_of_the_reused_deleted_row(z_first);
+    }
+}
+
+fn rename_of_the_reused_deleted_row(z_first: bool) {
+    let dir = Dir::new(if z_first { "former-first" } else { "former-last" });
     let tr = transport(&[A, B, P, C]);
     let (a, b, p, c) = (peer(&dir, &tr, A, 2), peer(&dir, &tr, B, 4), peer(&dir, &tr, P, 4), peer(&dir, &tr, C, 4));
     a.create(5, 50);
@@ -377,17 +381,67 @@ fn a_rename_of_the_reused_deleted_row_releases_the_former_name() {
     p.pull(A);
     assert_eq!(p.v(6), vec![50], "前提: P で L は名前 6");
     tick();
+    let z_arrives = || {
+        c.push();
+        a.pull(C);
+        p.pull(C);
+    };
+    if z_first {
+        z_arrives();
+    }
     // B が (X の削除を知らずに) X を名前 5 に改名する
     let x_b = b.row(1);
     b.eng.tie_to(x_b, "notes.k", 5u32);
     b.push();
     a.pull(B);
     p.pull(B);
-    // Z が届く
-    c.push();
-    a.pull(C);
-    p.pull(C);
+    if !z_first {
+        z_arrives();
+    }
     eprintln!("[5]: 名前 5 A {:?} P {:?} / 名前 6 A {:?} P {:?}", a.v(5), p.v(5), a.v(6), p.v(6));
-    assert_eq!([a.v(5), a.v(6)], [p.v(5), p.v(6)], "名前 5 の Z を L に束ねるかが A と P で割れた ([名前 5, 名前 6])");
-    assert_eq!([p.v(5), p.v(6)], [vec![55], vec![50]], "Z を L に束ねず、削除後の改名で L を消さない (#1097)");
+    assert_eq!([a.v(5), a.v(6)], [p.v(5), p.v(6)], "名前 5 の Z を L に束ねるかが A と P で割れた ([名前 5, 名前 6]、 Z が先 = {z_first})");
+    assert_eq!([p.v(5), p.v(6)], [vec![], vec![55]], "Z は L と同じデッキで、 どちらも残る (Z が先 = {z_first})");
+}
+
+/// #1097: A が消して場所を使い回した行 X を、 削除を知らない B も消し、 その後に C が名前 5 に改名する。 改名はどちらの削除よりも後
+/// なので、 名前 5 の行 L は残る。 A に届く順は 3 通り (使い回し → 改名 → 2 人目の削除 / 使い回し → 削除 → 改名 / 改名 → 使い回し →
+/// 削除)、 P は A の後で全部を受ける。
+#[test]
+fn a_second_delete_of_a_reused_row_does_not_follow_a_later_rename() {
+    for order in ["reuse-rename-delete", "reuse-delete-rename", "rename-reuse-delete"] {
+        let dir = Dir::new(order);
+        let tr = transport(&[A, B, P, C]);
+        let (a, b, p, c) = (peer(&dir, &tr, A, 2), peer(&dir, &tr, B, 4), peer(&dir, &tr, P, 4), peer(&dir, &tr, C, 4));
+        a.create(5, 50);
+        let x = a.create(1, 10);
+        a.push();
+        for q in [&b, &p, &c] {
+            q.pull(A);
+        }
+        a.eng.delete(x);
+        a.eng.oplog_commit();
+        tick();
+        b.eng.delete(b.row(1));
+        b.push();
+        tick();
+        c.eng.tie_to(c.row(1), "notes.k", 5u32);
+        c.push();
+        let reuse = || {
+            let y = a.create(9, 90);
+            assert_eq!(a.eng.eid_slot(y), a.eng.eid_slot(x), "前提: Y は X の場所を使い回した");
+            a.push();
+        };
+        for step in order.split('-') {
+            match step {
+                "reuse" => reuse(),
+                "rename" => a.pull(C),
+                _ => a.pull(B),
+            }
+        }
+        for from in [C, B, A] {
+            p.pull(from);
+        }
+        assert_eq!([a.v(5), p.v(5)], [vec![50], vec![50]], "{order}: 名前 5 の行 L が残る [A, P]");
+        assert_eq!([a.v(9), p.v(9)], [vec![90], vec![90]], "{order}: 使い回した行 Y はそのまま");
+    }
 }
