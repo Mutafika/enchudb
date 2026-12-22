@@ -33132,8 +33132,7 @@ impl Engine {
             let new = if at > tomb {
                 f.insert_identity_late((self_peer, gone), himo, k, at)
             } else {
-                f.given_before_delete((self_peer, gone), himo, k);
-                f.insert_identity(self_peer, gone, himo, k)
+                f.given_before_delete((self_peer, gone), himo, k) | f.insert_identity(self_peer, gone, himo, k)
             };
             new | f.release_key(himo, k)
         });

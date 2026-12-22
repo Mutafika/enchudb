@@ -445,3 +445,57 @@ fn a_second_delete_of_a_reused_row_does_not_follow_a_later_rename() {
         assert_eq!([a.v(9), p.v(9)], [vec![90], vec![90]], "{order}: 使い回した行 Y はそのまま");
     }
 }
+
+/// #1097: 上の形で、 2 人目の削除が届く前に A を開き直す (閉じて開く / 落ちた像 (写し) を開く)。 改名の時刻は `pkformer` に残るので、
+/// 名前 5 の行 L は残る。 前は時刻をメモリだけに持ち、 開き直した A でだけ L が消えた。
+#[test]
+fn a_second_delete_after_a_reopen_does_not_follow_a_later_rename() {
+    for crashed in [false, true] {
+        for rename_first in [false, true] {
+            let dir = Dir::new("reopen-rename");
+            let tr = transport(&[A, B, P, C]);
+            let (a, b, p, c) = (peer(&dir, &tr, A, 2), peer(&dir, &tr, B, 4), peer(&dir, &tr, P, 4), peer(&dir, &tr, C, 4));
+            a.create(5, 50);
+            let x = a.create(1, 10);
+            a.push();
+            for q in [&b, &p, &c] {
+                q.pull(A);
+            }
+            a.eng.delete(x);
+            a.eng.oplog_commit();
+            tick();
+            b.eng.delete(b.row(1));
+            b.push();
+            tick();
+            c.eng.tie_to(c.row(1), "notes.k", 5u32);
+            c.push();
+            if rename_first {
+                a.pull(C);
+            }
+            let y = a.create(9, 90);
+            assert_eq!(a.eng.eid_slot(y), a.eng.eid_slot(x), "前提: Y は X の場所を使い回した");
+            a.push();
+            if !rename_first {
+                a.pull(C);
+            }
+            let path = if crashed {
+                let _hold = a.eng.hold_consumer();
+                a.eng.persist_sync_state().unwrap();
+                copy_dir(Path::new(&dir.db(A)), Path::new(&dir.image(A)));
+                dir.image(A)
+            } else {
+                dir.db(A)
+            };
+            drop(a);
+            let a = attach(&path, &tr, A);
+            assert_eq!(a.v(5), vec![50], "前提: 開き直した A に L がある");
+            a.pull(B);
+            for from in [C, B, A] {
+                p.pull(from);
+            }
+            let tag = format!("crashed {crashed} / 改名が先 {rename_first}");
+            assert_eq!([a.v(5), p.v(5)], [vec![50], vec![50]], "{tag}: 名前 5 の行 L が残る [A, P]");
+            assert_eq!([a.v(9), p.v(9)], [vec![90], vec![90]], "{tag}: 使い回した行 Y はそのまま");
+        }
+    }
+}
