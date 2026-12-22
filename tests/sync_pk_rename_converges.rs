@@ -710,7 +710,54 @@ fn issue1102_a_late_direct_delete_spreads_after_reuse_and_reopen() {
         assert_eq!(keys(&db).len(), base.len() + 1, "{tag}: 巻き添えの行の前の名前で B が消えた");
         apply(&db, &[rec(1, 200, DecodedOp::Delete { eid: a })]);
         assert_eq!(keys(&db), base, "{tag}: A 自身の削除が B に広がらない");
+        if apart && !reopen {
+            // A2 は A と同じ道 (4 → 6 → 9) をたどって D (6) の巻き添えで消える。 A2 自身の削除 (740) は 9 に改名する (755) より前なので、 前から 9
+            // だった E には広がらず、 4 だった F にだけ広がる
+            let (a2, d, e, f) = (make_eid(1, 15), make_eid(3, 19), make_eid(2, 17), make_eid(2, 18));
+            apply(&db, &[rec(1, 700, tie(a2, 4)), rec(1, 750, tie(a2, 6)), rec(1, 755, tie(a2, 9)), rec(3, 760, tie(d, 6))]);
+            apply(&db, &[rec(3, 900, DecodedOp::Delete { eid: d })]);
+            assert_eq!(keys(&db), base, "{tag}: 前提: D の削除で A2 も消える");
+            if reuse {
+                let t = db.get_table(T).unwrap();
+                for i in 0..4i64 {
+                    t.insert().set("key", 20 + i).set("title", "w").commit().unwrap();
+                }
+            }
+            let n = keys(&db).len();
+            apply(&db, &[rec(2, 720, tie(f, 4)), rec(2, 730, tie(e, 9))]);
+            assert_eq!(keys(&db).len(), n + 2, "{tag}: 前提: E と F は生きる");
+            apply(&db, &[rec(1, 740, DecodedOp::Delete { eid: a2 })]);
+            let left = keys(&db);
+            assert_eq!(left.len(), n + 1, "{tag}: F だけが消える: {left:?}");
+            assert!(left.iter().any(|k| k.contains('9')), "{tag}: 削除より後の名前へ広がって E が消えた: {left:?}");
+        }
     }
+}
+
+/// #1102: アプリが 「同じ行」 と言って畳んだ行 (名前 7 の X を名前 1 の K に) は、 名前がつながらなくても、 片方宛ての削除で一緒に消える。
+#[test]
+fn issue1102_a_row_folded_by_the_app_goes_as_one() {
+    use enchudb_oplog::make_eid;
+    use enchudb_oplog::oplog::DecodedOp;
+    let dir = Dir::new("1102-folded");
+    let tr = Arc::new(InMemoryTransport::new());
+    tr.register_peer(1);
+    let p = make(&dir, 1, &tr);
+    p.upsert("k1", "K");
+    p.upsert("k7", "X");
+    let (keep, x) = (p.row_of("k1"), p.row_of("k7"));
+    p.db.engine().merge_entity_into(x, keep).unwrap();
+    assert_eq!(p.rows().len(), 1, "前提: 1 行に畳んだ");
+    let hlc = Hlc { wall: u64::MAX / 4, logical: 0, peer: 3 };
+    p.sync.apply_records(&[enchudb::transport::WireRecord {
+        hlc,
+        author_peer: 3,
+        op: DecodedOp::Delete { eid: make_eid(1, enchudb::eid_local(x)) },
+        signature: [0; 64],
+        pubkey_fp: [0; 8],
+        signed_bytes: Vec::new(),
+    }]);
+    assert_eq!(p.rows(), vec![], "畳んだ行の片方が残った");
 }
 
 /// 乱択で割れた手順の 1 手 (`up` / `ren` / `del` / `pull`、 書き手は 1 から)。
@@ -783,6 +830,22 @@ fn issue1102_seed_520() {
 fn issue1102_seed_434() {
     check("1102-s434", |p| {
         play(p, "pull 3<-1 / up 2 k1 / del 2 k1 / up 2 k1 / up 1 k1 / del 1 k1 / up 3 k2 / ren 2 k1->k2 / ren 2 k2->k1 / up 3 k0 / up 3 k1 / pull 2<-3 / up 2 k2 / pull 1<-2")
+    });
+}
+
+/// #1102: 名前で束ねた行の、 間をつないだ物が先に抜けた途中の状態で削除が届いても、 残る行を巻き込まない。
+#[test]
+fn issue1102_seed_733() {
+    check("1102-s733", |p| {
+        play(p, "up 3 k1 / pull 1<-3 / up 3 k0 / up 2 k1 / up 3 k1 / ren 2 k1->k2 / pull 3<-2 / del 3 k2 / up 2 k1 / ren 1 k1->k0 / pull 2<-3 / up 1 k0 / del 2 k0")
+    });
+}
+
+/// #1102: 別の行も前に持った名前 (k0) を、 自分の削除が落とさずに広げる。
+#[test]
+fn issue1102_seed_1852() {
+    check("1102-s1852", |p| {
+        play(p, "up 1 k1 / ren 1 k1->k0 / pull 1<-2 / ren 1 k0->k2 / up 1 k2 / ren 1 k2->k1 / pull 2<-1 / up 3 k0 / ren 3 k0->k2 / pull 2<-3 / up 2 k0 / up 1 k2 / del 2 k1 / ren 1 k1->k0 / up 3 k0")
     });
 }
 

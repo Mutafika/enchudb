@@ -28380,15 +28380,16 @@ impl Engine {
                 let tomb = self.tombstone_version_of(local);
                 for &id in identities {
                     let direct = former.direct_of(local, self.slot_identity(id));
-                    former.carry_late_names(local, id, &names, direct.unwrap_or(tomb));
+                    let of = former.names_to_carry(local, self.slot_identity(id), &names);
+                    former.carry_late_names(local, id, self.slot_identity(id), &of, direct.unwrap_or(tomb));
                     if let Some(d) = direct {
                         former.note_direct_of_identity(id, d);
                     }
                 }
-                names.extend(former.names_of(local).map(|(h, k)| (h, Box::from(k))));
             }
-            for &(peer, foreign_local) in identities {
-                changed |= former.insert_identity_names(peer, foreign_local, names.iter().map(|(h, k)| (*h, &k[..])));
+            for &id in identities {
+                let of = former.names_to_carry(local, self.slot_identity(id), &names);
+                changed |= former.insert_identity_names(id.0, id.1, of.iter().map(|(h, k)| (*h, &k[..])));
             }
         }
         if former_on {
@@ -28419,16 +28420,17 @@ impl Engine {
             let tomb = self.tombstone_version_of(local);
             for &id in identities {
                 let direct = former.direct_of(local, self.slot_identity(id));
-                former.carry_late_names(local, id, &names, direct.unwrap_or(tomb));
+                let of = former.names_to_carry(local, self.slot_identity(id), &names);
+                former.carry_late_names(local, id, self.slot_identity(id), &of, direct.unwrap_or(tomb));
                 if let Some(d) = direct {
                     former.note_direct_of_identity(id, d);
                 }
             }
-            names.extend(former.names_of(local).map(|(h, k)| (h, Box::from(k))));
         }
         let mut changed = false;
-        for &(peer, foreign_local) in identities {
-            changed |= former.insert_identity_names(peer, foreign_local, names.iter().map(|(h, k)| (*h, &k[..])));
+        for &id in identities {
+            let of = former.names_to_carry(local, self.slot_identity(id), &names);
+            changed |= former.insert_identity_names(id.0, id.1, of.iter().map(|(h, k)| (*h, &k[..])));
         }
         if changed {
             self.pk_former_empty.store(false, Ordering::Release);
@@ -34500,7 +34502,9 @@ impl Engine {
         drop(applying);
         // 前の名前は行の lock の下で取る (review930 [4]、 `remove_rows_holding_names`)
         let names = if applied {
+            // #1102: 名前の年表の分も (`by_key` は 1 つの名前に 1 行だけ覚えるので、 別の行も前に持った名前が抜ける)
             let mut n = self.former_names_of_slot(eid);
+            n.extend(self.names_before_delete(eid, hlc));
             n.extend(current);
             n
         } else {
