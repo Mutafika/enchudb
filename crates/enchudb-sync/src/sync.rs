@@ -2141,7 +2141,9 @@ impl Syncer {
                     apply_hook::call();
                     // #970 (読み直し 4 の [1]): 一緒に消す行の切り離しが場所を払い出せなければ、 この record ごと再配送させる (消さずに
                     // 払い出すと、 消えるはずの行が残る)
-                    if self.engine.remote_delete_apply_at_result(l, enchudb_oplog::eid_local(l), t) == RemoteApply::RejectedCapacity {
+                    if self.engine.named_delete_apply_at_result(l, enchudb_oplog::eid_local(l), *himo_id, local_value, t)
+                        == RemoteApply::RejectedCapacity
+                    {
                         return Err(RemoteApply::RejectedCapacity);
                     }
                     return reserve();
@@ -2534,7 +2536,7 @@ impl Syncer {
                             // #970 (読み直し 4 の [1]): 切り離しが場所を払い出せなければ、 この record を再配送させる (届き直すと同じ名前の
                             // 書き込みとして下の #614 の確かめが消し直す)。 読み直し 5 の [B]: 名前の書き込みは当たっている = `AppliedRedeliver`
                             // (中継は載せる。 前は `RejectedCapacity` で、 ホストでない中継が配らなかった)
-                            if self.engine.remote_delete_apply_at_result(local_eid, row, t) == RemoteApply::RejectedCapacity {
+                            if self.engine.named_delete_apply_at_result(local_eid, row, *himo_id, value, t) == RemoteApply::RejectedCapacity {
                                 return ApplyResult::AppliedRedeliver;
                             }
                         }
@@ -2550,7 +2552,7 @@ impl Syncer {
                     // 前の名前を付けた)
                     #[cfg(test)]
                     dead_name_hook::call();
-                    if self.engine.name_given_to_dead_row_at(local_eid, row, *himo_id, value, rec.hlc).is_none() {
+                    if self.engine.name_given_to_dead_row_by(local_eid, row, *eid, *himo_id, value, rec.hlc).is_none() {
                         return self.apply_one(store, rec, None, dying);
                     }
                     // #614: 生きた行への、 今の名前より古い名前の書き込み (後の改名を先に受けた)。 その名前がこの書き込みより後に
@@ -2559,7 +2561,7 @@ impl Syncer {
                     if let Some(t) = self.engine.name_deleted_at(*himo_id, PkValue::Local(value))
                         && t > rec.hlc
                         && self.engine.is_live_unchecked(local_eid)
-                        && self.engine.remote_delete_apply_at_result(local_eid, row, t) == RemoteApply::RejectedCapacity
+                        && self.engine.named_delete_apply_at_result(local_eid, row, *himo_id, value, t) == RemoteApply::RejectedCapacity
                     {
                         return ApplyResult::RejectedCapacity;
                     }
