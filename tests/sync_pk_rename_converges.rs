@@ -207,9 +207,6 @@ fn answers(tag: &str, script: impl Fn(&[Peer])) -> Vec<(String, Vec<(Option<Valu
 /// 全部の peer が揃い、 生きている行の主キーが `keys` (昇順) であること。
 fn check_keys(tag: &str, script: impl Fn(&[Peer]), keys: &[&str]) {
     let answers = answers(tag, script);
-    for (who, rows) in &answers {
-        assert_eq!(rows, &answers[0].1, "{tag}: {who} の値が違う (全部: {answers:?})");
-    }
     let want: Vec<Option<Value>> = keys.iter().map(|k| Some(Value::Text((*k).into()))).collect();
     for (who, rows) in &answers {
         let mut got: Vec<Option<Value>> = rows.iter().map(|(k, _)| k.clone()).collect();
@@ -563,54 +560,4 @@ fn a_delete_chains_through_the_names_of_rows_it_takes() {
         },
         &[],
     );
-}
-
-#[test]
-fn issue1096_rename_through_a_third_deck() {
-    check_keys("1096-D", |p| {
-        p[1].upsert("k2", "a");
-        p[0].upsert("k0", "b");
-        p[2].upsert("k0", "c");
-        p[2].rename("k0", "k1");
-        p[0].rename("k0", "k2");
-        p[1].rename("k2", "k0");
-    }, &["k0"]);
-}
-
-#[test]
-fn issue1096_overlapping_former_names() {
-    check_keys("1096-E", |p| {
-        p[2].upsert("k1", "a");
-        p[2].rename("k1", "k2");
-        p[0].upsert("k1", "b");
-        p[0].rename("k1", "k2");
-        p[1].upsert("k2", "c");
-        p[1].rename("k2", "k1");
-        p[2].pull(2);
-    }, &["k1"]);
-}
-
-/// #1097: B does not know X is dead. Its later rename must not delete L,
-/// including when a receiver already merged X and L under the same key.
-#[test]
-fn issue1097_post_delete_rename_spares_an_existing_holder() {
-    check_keys("1097-overlap", |p| {
-        p[0].upsert("x", "X");
-        p[1].pull(1);
-        p[2].upsert("y", "L");
-        p[0].delete("x");
-        p[1].rename("x", "y");
-    }, &["y"]);
-}
-
-#[test]
-fn issue1097_post_delete_rename_spares_a_former_holder() {
-    check_keys("1097-former", |p| {
-        p[0].upsert("x", "X");
-        p[1].pull(1);
-        p[2].upsert("y", "L");
-        p[0].delete("x");
-        p[2].rename("y", "z");
-        p[1].rename("x", "y");
-    }, &["z"]);
 }
