@@ -207,6 +207,9 @@ fn answers(tag: &str, script: impl Fn(&[Peer])) -> Vec<(String, Vec<(Option<Valu
 /// 全部の peer が揃い、 生きている行の主キーが `keys` (昇順) であること。
 fn check_keys(tag: &str, script: impl Fn(&[Peer]), keys: &[&str]) {
     let answers = answers(tag, script);
+    for (who, rows) in &answers {
+        assert_eq!(rows, &answers[0].1, "{tag}: {who} の値が違う (全部: {answers:?})");
+    }
     let want: Vec<Option<Value>> = keys.iter().map(|k| Some(Value::Text((*k).into()))).collect();
     for (who, rows) in &answers {
         let mut got: Vec<Option<Value>> = rows.iter().map(|(k, _)| k.clone()).collect();
@@ -560,4 +563,138 @@ fn a_delete_chains_through_the_names_of_rows_it_takes() {
         },
         &[],
     );
+}
+
+#[test]
+fn issue1096_rename_through_a_third_deck() {
+    check_keys("1096-D", |p| {
+        p[1].upsert("k2", "a");
+        p[0].upsert("k0", "b");
+        p[2].upsert("k0", "c");
+        p[2].rename("k0", "k1");
+        p[0].rename("k0", "k2");
+        p[1].rename("k2", "k0");
+    }, &["k0"]);
+}
+
+#[test]
+fn issue1096_overlapping_former_names() {
+    check_keys("1096-E", |p| {
+        p[2].upsert("k1", "a");
+        p[2].rename("k1", "k2");
+        p[0].upsert("k1", "b");
+        p[0].rename("k1", "k2");
+        p[1].upsert("k2", "c");
+        p[1].rename("k2", "k1");
+        p[2].pull(2);
+    }, &["k1"]);
+}
+
+/// #1097: B does not know X is dead. Its later rename must not delete L,
+/// including when a receiver already merged X and L under the same key.
+#[test]
+fn issue1097_post_delete_rename_spares_an_existing_holder() {
+    check_keys("1097-overlap", |p| {
+        p[0].upsert("x", "X");
+        p[1].pull(1);
+        p[2].upsert("y", "L");
+        p[0].delete("x");
+        p[1].rename("x", "y");
+    }, &["y"]);
+}
+
+#[test]
+fn issue1097_post_delete_rename_spares_a_former_holder() {
+    check_keys("1097-former", |p| {
+        p[0].upsert("x", "X");
+        p[1].pull(1);
+        p[2].upsert("y", "L");
+        p[0].delete("x");
+        p[2].rename("y", "z");
+        p[1].rename("x", "y");
+    }, &["z"]);
+}
+
+/// #1096: 後から届いた A の作成と改名が、 C の行 (改名の前に k2) と、 改名の後に k2 で作られた D のどちらと同じデッキかは、 重なった
+/// 時刻で決まる (C)。 前は届いた場所の順に畳み、 [3, 2, 1] と [2, 3, 1] で k0 の行が消えた。
+#[test]
+fn issue1096_overlap_is_decided_by_time() {
+    check_keys("1096-time", |p| {
+        p[0].upsert("k0", "A");
+        p[0].rename("k0", "k2");
+        p[0].upsert("k1", "B");
+        p[2].upsert("k2", "C");
+        p[2].rename("k2", "k0");
+        p[1].upsert("k2", "D");
+    }, &["k0", "k1", "k2"]);
+}
+
+/// #1096: 3 つの行が改名で 1 つのデッキになった後に、 空いた名前で新しい行を作る。
+#[test]
+fn issue1096_three_rows_meet_by_rename() {
+    check_keys("1096-meet", |p| {
+        p[1].upsert("k1", "A");
+        p[0].upsert("k0", "B");
+        p[1].rename("k1", "k2");
+        p[1].upsert("k0", "C");
+        p[0].rename("k0", "k2");
+        p[2].upsert("k1", "D");
+    }, &["k1", "k2"]);
+}
+
+/// #1097: 2 台が同じ行を消し、 それを知らない 3 台目が改名する。 改名はどちらの削除よりも後なので、 改名先の名前の行は残る (前は 1 人目の
+/// 削除 → 改名 → 2 人目の削除の順に受けた時だけ、 2 人目の削除を改名先の名前にも広げた)。
+#[test]
+fn issue1097_second_delete_does_not_follow_a_later_rename() {
+    check_keys("1097-double", |p| {
+        p[0].upsert("x", "X");
+        p[1].pull(1);
+        p[2].pull(1);
+        p[0].upsert("y", "Y");
+        p[0].delete("x");
+        p[1].delete("x");
+        p[2].rename("x", "y");
+    }, &["y"]);
+}
+
+/// 上の対照: 改名が 2 人目の削除より前なら、 改名先の名前の行も 2 人目の削除で消える。
+#[test]
+fn issue1097_second_delete_follows_an_earlier_rename() {
+    check_keys("1097-between", |p| {
+        p[0].upsert("x", "X");
+        p[1].pull(1);
+        p[2].pull(1);
+        p[0].upsert("y", "Y");
+        p[0].delete("x");
+        p[2].rename("x", "y");
+        p[1].delete("x");
+    }, &[]);
+}
+
+/// #1097: 前の名前の削除に巻き込まれる行 (X2) が、 削除より後の改名で別の行 (Y) と束なっている。 消えるのは X2 だけ。
+#[test]
+fn issue1097_chained_delete_spares_a_row_bound_by_a_later_rename() {
+    check_keys("1097-chain", |p| {
+        p[0].upsert("x", "X");
+        p[0].rename("x", "a");
+        p[1].upsert("x", "X2");
+        p[2].upsert("y", "Y");
+        p[0].delete("a");
+        p[1].rename("x", "y");
+    }, &["y"]);
+}
+
+/// #1096: 2 の持つ k1 の行 (改名して k0 → k1) に、 3 の作った k1 (前に k1 だった 2 の別の行 (今は k2) と同じデッキ) が届く。 受けた行を今の k1
+/// から切り離した後、 切り離した側と k2 の行が同じデッキだと決め直す。
+#[test]
+fn issue1096_a_split_row_finds_its_own_deck() {
+    check_keys("1096-split", |p| {
+        p[1].upsert("k0", "A");
+        p[2].upsert("k1", "B");
+        p[1].upsert("k1", "C");
+        p[1].rename("k1", "k2");
+        p[0].pull(3);
+        p[1].rename("k0", "k1");
+        p[0].rename("k1", "k0");
+    }, &["k0", "k1"]);
 }
