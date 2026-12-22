@@ -109,6 +109,11 @@ pub(crate) type BoundCard = ((u32, u32), u16, Card, enchudb_oplog::Hlc);
 /// 名前の年表の 1 行: (宛名の identity, 主キーの himo, 値の鍵, 版数)。
 pub(crate) type NameWrite = ((u32, u32), u16, Box<[u8]>, enchudb_oplog::Hlc);
 
+/// #1102: 名前の年表の中の 「直接の削除」 の印の himo (himo は 0xFFFF まで使わない)。 鍵は空、 版数はその identity 宛ての削除の版数 (`ZERO` = 直接は
+/// 消されていない = 名前の削除の巻き添えで消えた)。 年表の形のまま置くので `pkformer` の版は変わらない (印を知らない binary は、 引けない列の
+/// 名前と読んで何もしない)。
+const DIRECT: u16 = u16::MAX;
+
 /// 名前の書き込みの単位 (#1096): 束ねた行の identity 1 つ、 束ねていない行は行で 1 つ。
 #[derive(Clone, Debug)]
 pub(crate) struct NameUnit {
@@ -225,6 +230,79 @@ impl PkFormer {
         true
     }
 
+    /// #1102: 消えた行 `slot` の identity `id` は、 版数 `t` の削除で直接消された (`ZERO` = 名前の削除の巻き添え)。 大きい方を残す。
+    pub(crate) fn note_direct(&mut self, slot: u32, id: (u32, u32), t: enchudb_oplog::Hlc) {
+        if self.direct_mark(slot, id).is_some_and(|d| d >= t) {
+            return;
+        }
+        let v = self.timeline.entry(slot).or_default();
+        let old: Vec<NameWrite> = v.extract_if(.., |w| w.0 == id && w.1 == DIRECT).collect();
+        v.push((id, DIRECT, Box::default(), t));
+        self.held_drop(slot, &old);
+        self.held_add(slot, DIRECT, &[], t);
+        self.touch(slot);
+    }
+
+    fn direct_mark(&self, slot: u32, id: (u32, u32)) -> Option<enchudb_oplog::Hlc> {
+        self.timeline.get(&slot)?.iter().find(|w| w.0 == id && w.1 == DIRECT).map(|w| w.3)
+    }
+
+    /// #1102: 消えた行 `slot` の identity `id` を直接消した削除の版数。 印の 1 つも無い行は None (行の削除の版数がそれ)、 印のある行の印の
+    /// 無い identity は `ZERO` (巻き添え)。
+    pub(crate) fn direct_of(&self, slot: u32, id: (u32, u32)) -> Option<enchudb_oplog::Hlc> {
+        let marked = self.timeline.get(&slot)?.iter().any(|w| w.1 == DIRECT);
+        marked.then(|| self.direct_mark(slot, id).unwrap_or(enchudb_oplog::Hlc::ZERO))
+    }
+
+    /// #1102: 場所を使い回して identity `id` に移した行の、 直接の削除の版数 (印の無い identity は None)。
+    pub(crate) fn direct_of_identity(&self, id: (u32, u32)) -> Option<enchudb_oplog::Hlc> {
+        let k = &self.by_identity.get(&id)?.iter().find(|n| n.0 == DIRECT)?.1;
+        let part = |r: std::ops::Range<usize>| k.get(r);
+        Some(enchudb_oplog::Hlc {
+            wall: u64::from_le_bytes(part(0..8)?.try_into().ok()?),
+            logical: u32::from_le_bytes(part(8..12)?.try_into().ok()?),
+            peer: u32::from_le_bytes(part(12..16)?.try_into().ok()?),
+        })
+    }
+
+    /// #1102: [`Self::direct_of_identity`] を置く (大きい方を残す)。
+    pub(crate) fn note_direct_of_identity(&mut self, id: (u32, u32), t: enchudb_oplog::Hlc) {
+        if self.direct_of_identity(id).is_some_and(|d| d >= t) {
+            return;
+        }
+        if let Some(v) = self.by_identity.get_mut(&id) {
+            v.retain(|n| n.0 != DIRECT);
+        }
+        let key = [&t.wall.to_le_bytes()[..], &t.logical.to_le_bytes(), &t.peer.to_le_bytes()].concat();
+        self.insert_identity(id.0, id.1, DIRECT, &key);
+    }
+
+    /// #1102: 行 `slot` の年表で、 identity `id` が時刻 `t` までに書いた名前 (重ならない)。
+    pub(crate) fn names_written_by(&self, slot: u32, id: (u32, u32), t: enchudb_oplog::Hlc) -> Vec<Name> {
+        let mut out: Vec<Name> = Vec::new();
+        for w in self.timeline.get(&slot).into_iter().flatten().filter(|w| w.0 == id && w.1 != DIRECT && w.3 <= t) {
+            if !out.iter().any(|(h, k)| *h == w.1 && *k == w.2) {
+                out.push((w.1, w.2.clone()));
+            }
+        }
+        out
+    }
+
+    /// #1102: 場所を使い回す時に、 消えた行 `slot` の identity `id` に移す名前。 名前で束ねた行は、 その identity が書いた名前だけ (後から届く
+    /// 直接の削除が 1 段だけ広がる)。 他は、 消えた時の名前 `died_with`・前の名前・年表の名前の全部。
+    pub(crate) fn names_to_carry(&self, slot: u32, id: (u32, u32), died_with: &[Name]) -> Vec<Name> {
+        let all = |id: Option<(u32, u32)>| {
+            let of = self.timeline.get(&slot).into_iter().flatten().filter(move |w| w.1 != DIRECT && id.is_none_or(|i| w.0 == i));
+            of.map(|w| (w.1, w.2.clone()))
+        };
+        let own: Vec<Name> = if self.bound_of(slot).len() > 1 { all(Some(id)).collect() } else { Vec::new() };
+        if !own.is_empty() {
+            return own;
+        }
+        let former = self.names_of(slot).map(|(h, k)| (h, Box::from(k)));
+        died_with.iter().cloned().chain(former).chain(all(None)).collect()
+    }
+
     /// #1095: 索引に 「slot の年表に名前 `(himo, key)` がある」 を足す。
     fn held_add(&mut self, slot: u32, himo: u16, key: &[u8], hlc: enchudb_oplog::Hlc) {
         let v = self.held.entry((himo, key.into())).or_default();
@@ -294,45 +372,46 @@ impl PkFormer {
         }))
     }
 
-    /// #1097: 束ねた行 `slot` のうち、 時刻 `t` の名前の削除で消える identity と残る identity (残る, 消える)。 `seeds` (削除の宛先、 または
-    /// 削除より前にその名前を持った identity) から、 削除より前に同じ名前を書いた identity をたどれるだけたどった物が消える。 削除より
-    /// 後の改名で初めて同じ行になった identity は残る。 分けられない (全部消える / 年表に名前の無い identity が居る) なら None。
+    /// #1097 / #1102: 束ねた行 `slot` のうち、 時刻 `t` の削除で消える identity と残る identity (残る, 消える)。 `seeds` は、 削除の宛名
+    /// (`spread` = その identity が削除までに持った名前を、 削除より前に書いた identity も消える) か、 消えた名前を削除より前に書いた
+    /// identity (`spread` = false、 それだけが消える)。 巻き添えで消えた identity の別の名前へは広げない。 名前でつながらずに
+    /// 束なった identity も一緒に消える。 分けられない (全部消える / 年表に名前の無い identity が居る) なら None。
     pub(crate) fn before_delete(
         &self,
         slot: u32,
         seeds: &[(u32, u32)],
+        spread: bool,
         himo: u16,
         t: enchudb_oplog::Hlc,
     ) -> Option<(Vec<Bound>, Vec<Bound>)> {
         let writes = self.timeline.get(&slot)?;
         let bound = self.bound_of(slot);
-        if bound.len() < 2 || !bound.iter().any(|b| seeds.contains(&b.0)) || !writes.iter().any(|w| w.1 == himo && w.3 > t) {
+        let named = |id: (u32, u32)| writes.iter().any(|w| w.0 == id && w.1 == himo);
+        if bound.len() < 2 || !bound.iter().any(|b| seeds.contains(&b.0)) || !bound.iter().all(|b| named(b.0)) {
             return None;
         }
-        let mut names = HashMap::<(u32, u32), Vec<&[u8]>>::new();
-        let mut holders = HashMap::<&[u8], Vec<(u32, u32)>>::new();
-        for (id, _, key, at) in writes.iter().filter(|w| w.1 == himo) {
-            let of_id = names.entry(*id).or_default();
-            if *at <= t {
-                of_id.push(key);
-                holders.entry(key).or_default().push(*id);
+        let names: HashSet<&[u8]> = if spread {
+            writes.iter().filter(|w| w.1 == himo && w.3 <= t && seeds.contains(&w.0)).map(|w| &w.2[..]).collect()
+        } else {
+            HashSet::new()
+        };
+        // 削除の宛名と名前が (時刻によらず、 間の identity を通しても) 1 つも重ならない identity は、 アプリが 「同じ entity」 と言って畳んだ物
+        // (`merge_entity_into` / `Alias`)。 名前では分けず、 行ごと消える。 時刻まで見た `decks` では決めない: 間をつないだ行が別の削除で先に
+        // 抜けた途中の行では、 名前で束ねた物まで別に見える
+        let mut linked: HashSet<(u32, u32)> = seeds.iter().copied().collect();
+        loop {
+            let keys: HashSet<&[u8]> = writes.iter().filter(|w| w.1 == himo && linked.contains(&w.0)).map(|w| &w.2[..]).collect();
+            let more = writes.iter().filter(|w| w.1 == himo && keys.contains(&w.2[..])).map(|w| w.0);
+            let before = linked.len();
+            linked.extend(more);
+            if linked.len() == before {
+                break;
             }
         }
-        if bound.iter().any(|b| !names.contains_key(&b.0)) {
-            return None;
-        }
-        let mut dead: HashSet<(u32, u32)> = seeds.iter().copied().collect();
-        let mut todo: Vec<(u32, u32)> = seeds.to_vec();
-        while let Some(id) = todo.pop() {
-            for key in names.get(&id).into_iter().flatten() {
-                for other in holders.remove(key).unwrap_or_default() {
-                    if dead.insert(other) {
-                        todo.push(other);
-                    }
-                }
-            }
-        }
-        let (keep, remove): (Vec<_>, Vec<_>) = bound.iter().copied().partition(|b| !dead.contains(&b.0));
+        let dead = |id: (u32, u32)| {
+            seeds.contains(&id) || !linked.contains(&id) || writes.iter().any(|w| w.0 == id && w.1 == himo && w.3 < t && names.contains(&w.2[..]))
+        };
+        let (remove, keep): (Vec<_>, Vec<_>) = bound.iter().copied().partition(|b| dead(b.0));
         (!keep.is_empty() && !remove.is_empty()).then_some((keep, remove))
     }
 
@@ -344,7 +423,7 @@ impl PkFormer {
 
     /// 行 `slot` の年表で、 時刻 `t` までに書かれた名前 (重なりうる)。
     pub(crate) fn names_written_before(&self, slot: u32, t: enchudb_oplog::Hlc) -> impl Iterator<Item = (u16, Box<[u8]>)> {
-        self.timeline.get(&slot).into_iter().flatten().filter(move |w| w.3 <= t).map(|w| (w.1, w.2.clone()))
+        self.timeline.get(&slot).into_iter().flatten().filter(move |w| w.1 != DIRECT && w.3 <= t).map(|w| (w.1, w.2.clone()))
     }
 
     /// #1096: 行 `slot` (書き込みの単位 `units`) と、 同じ時刻に同じ名前だったかもしれない行 (`live` な物だけ)。 ある時刻にある名前を持つのは、
@@ -459,7 +538,7 @@ impl PkFormer {
 
     /// 行 `slot` の名前の年表で、 identity `id` 宛ての最初の書き込みの版数 (その identity の作成)。
     pub(crate) fn first_name_write(&self, slot: u32, id: (u32, u32)) -> Option<enchudb_oplog::Hlc> {
-        self.timeline.get(&slot)?.iter().filter(|w| w.0 == id).map(|w| w.3).min()
+        self.timeline.get(&slot)?.iter().filter(|w| w.0 == id && w.1 != DIRECT).map(|w| w.3).min()
     }
 
     /// 年表の上で、 行 `slot` は時刻 `t` 以後に名前 `(himo, key)` だったことがあるか (`t` にその名前だったか、 `t` 以後にその名前へ
@@ -552,7 +631,7 @@ impl PkFormer {
     pub(crate) fn names_written_to(&self, slot: u32, ids: &[(u32, u32)]) -> Vec<(u16, Box<[u8]>)> {
         let mut out: Vec<(u16, Box<[u8]>)> = Vec::new();
         for (id, himo, key, _) in self.timeline.get(&slot).into_iter().flatten() {
-            if ids.contains(id) && !out.iter().any(|(h, k)| h == himo && k == key) {
+            if ids.contains(id) && *himo != DIRECT && !out.iter().any(|(h, k)| h == himo && k == key) {
                 out.push((*himo, key.clone()));
             }
         }
@@ -679,14 +758,17 @@ impl PkFormer {
         new
     }
 
-    /// #1097: 消えた行 (削除の版数 `tomb`) の slot `from` から identity `id` に移す前の名前のうち、 削除より後の改名で付いた物の時刻を
-    /// 引き継ぐ (`insert_identity_names` と `forget_slot` の前に呼ぶ)。 `at_death` は消えた時の名前 (削除より前からの物)。
-    pub(crate) fn carry_late_names(&mut self, from: u32, id: (u32, u32), at_death: &[Name], tomb: enchudb_oplog::Hlc) {
-        let known = |f: &Self, k: &Name| f.by_identity.get(&id).is_some_and(|v| v.contains(k));
-        let late: Vec<(Name, enchudb_oplog::Hlc)> = self.by_slot.get(&from).into_iter().flatten()
-            .filter(|k| !at_death.contains(k) && !known(self, k))
-            .filter_map(|k| Some((k.clone(), self.first_held(from, k.0, &k.1).filter(|at| *at > tomb)?)))
-            .collect();
+    /// #1097: 消えた行 (identity `id` を直接消した削除の版数 `tomb`) の slot `from` から identity `id` (名前の年表の上では `slot_id`) に
+    /// 移す名前 `names` ([`Self::names_to_carry`]) のうち、 削除より後に付いた物の時刻を引き継ぐ (`insert_identity_names` と `forget_slot` の
+    /// 前に呼ぶ)。
+    pub(crate) fn carry_late_names(&mut self, from: u32, id: (u32, u32), slot_id: (u32, u32), names: &[Name], tomb: enchudb_oplog::Hlc) {
+        let known = |k: &Name| self.by_identity.get(&id).is_some_and(|v| v.contains(k));
+        let first = |k: &Name| {
+            let own = self.timeline.get(&from)?.iter().filter(|w| w.0 == slot_id && w.1 == k.0 && w.2 == k.1).map(|w| w.3).min();
+            own.or_else(|| self.first_held(from, k.0, &k.1))
+        };
+        let late: Vec<(Name, enchudb_oplog::Hlc)> =
+            names.iter().filter(|k| !known(k)).filter_map(|k| Some((k.clone(), first(k).filter(|at| *at > tomb)?))).collect();
         self.given_late.extend(late.into_iter().map(|(k, at)| ((id, k), at)));
     }
 
@@ -754,7 +836,7 @@ impl PkFormer {
     /// identity `(peer, foreign_local)` に移した名前のうち、 時刻 `t` の削除が広がる物 (`t` より後に付いたと分かる名前は外す、 #1097)。
     pub(crate) fn names_of_identity_before(&self, id: (u32, u32), t: enchudb_oplog::Hlc) -> Vec<Name> {
         let late = |k: &Name| self.given_late.get(&(id, k.clone())).is_some_and(|&at| at > t);
-        self.by_identity.get(&id).into_iter().flatten().filter(|k| !late(k)).cloned().collect()
+        self.by_identity.get(&id).into_iter().flatten().filter(|k| k.0 != DIRECT && !late(k)).cloned().collect()
     }
 
     /// slot `from` の前の名前と名前の年表を slot `to` に移す (行を畳む時)。 変えたら true。

@@ -394,6 +394,28 @@ struct ChangeBatch {
     log_end: u64,
 }
 
+impl DeleteBy {
+    /// identity `id` を直接消す削除か (名前の巻き添えでない)。
+    fn is_direct(self, id: (u32, u32)) -> bool {
+        match self {
+            DeleteBy::Row => true,
+            DeleteBy::Identity(d) => d == id,
+            DeleteBy::Name(..) => false,
+        }
+    }
+}
+
+/// #1102: 何の削除で行を消すか。
+#[derive(Clone, Copy, Debug)]
+enum DeleteBy {
+    /// 行ごと (束ねた identity の全部、 自分の削除と WAL の再生)
+    Row,
+    /// identity 宛ての削除 (届いた Delete)。 その identity の名前へ 1 段だけ広がる
+    Identity((u32, u32)),
+    /// 名前 (主キーの himo, 値) の削除の巻き添え。 広がらない
+    Name(u16, u64),
+}
+
 /// #779: slot の前の宛名。 bridge (`transfer_oplog_to_sync_ops`) は、 自分が書いた record の宛名 (行の世界番号) を **bridge する時の**
 /// 逆写像で決める。 record を書いてから bridge するまでの間 (consumer の周期 = 100 ms、 bridge が ring の満杯で止まっていればもっと) に
 /// その slot の住人か逆写像が変わると、 前の住人宛ての record が別の宛名で出た:
@@ -16273,6 +16295,9 @@ pub struct Engine {
     foreign_tombs_empty: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// #779: slot の前の宛名 ([`FormerAddresses`])。 bridge が、 slot の住人 / 逆写像が変わる前に書いた自分の record の宛名を引く。
     former_addresses: std::sync::Mutex<FormerAddresses>,
+    /// #1102: 自分が消した束ねた行 (番号, 削除の版数) の、 行の宛名でない identity。 場所を使い回した時、 bridge が写すまで。
+    #[allow(clippy::type_complexity)]
+    gone_bound: std::sync::Mutex<std::collections::HashMap<(u32, enchudb_oplog::Hlc), (Vec<(u32, u32)>, u64)>>,
     /// #779: `former_addresses` に何かあるか (常態の bridge が lock を取らないため)。 立てる / 倒すのは lock の下。
     former_addresses_on: std::sync::atomic::AtomicBool,
     /// #513: 消した主キーの記録 (`pk_tombs.rs`)。 主キーのある表の行を消した時に覚え、 後から同じ主キーの行が届いたら
@@ -16888,6 +16913,7 @@ impl Engine {
             foreign_tombs: std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
             foreign_tombs_empty: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             former_addresses: std::sync::Mutex::new(FormerAddresses::default()),
+            gone_bound: Default::default(),
             former_addresses_on: std::sync::atomic::AtomicBool::new(false),
             pk_tombs: std::sync::RwLock::new(crate::pk_tombs::PkTombs::default()),
             pk_tombs_empty: std::sync::atomic::AtomicBool::new(true),
@@ -18669,6 +18695,7 @@ impl Engine {
             foreign_tombs: std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
             foreign_tombs_empty: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             former_addresses: std::sync::Mutex::new(FormerAddresses::default()),
+            gone_bound: Default::default(),
             former_addresses_on: std::sync::atomic::AtomicBool::new(false),
             pk_tombs: std::sync::RwLock::new(crate::pk_tombs::PkTombs::default()),
             pk_tombs_empty: std::sync::atomic::AtomicBool::new(true),
@@ -19181,6 +19208,9 @@ impl Engine {
             None => records,
         };
         let held = held_at.is_some();
+        // #1102: 名前で束ねた行の自分の削除は、 束ねた identity の全部宛てに出す (名前の削除は 1 段しか広がらないので、 行の宛名だけでは、
+        // 別の名前でつながっていた identity が相手で残る)。 同じ版数、 行の宛名の物の前に置き、 終端は前の record の物 (途中で止まったら頭から)
+        let records = self.expand_bound_deletes(records, from);
 
         if trace {
             eprintln!(
@@ -19383,6 +19413,8 @@ impl Engine {
                 // 削除を受ければ削除優先で捨てる物)。 自分の世界番号で書き込みを出すと、 前の住人が他の peer の行だった時に相手に
                 // 幻の行ができた。 Delete は前の住人が自分の行なら正しく、 他の peer の行なら相手で退避表に載るだけ
                 let row_world = match row_local.map(|local| self.bridge_row_address(local, rec.hlc)) {
+                    // #1102: 束ねた identity 宛ての削除 (`expand_bound_deletes`) の宛名は、 はじめから世界番号
+                    _ if row_eid.is_some_and(|e| ![0, self_peer].contains(&enchudb_oplog::eid_peer(e))) => None,
                     Some(None) if !matches!(rec.op, enchudb_oplog::oplog::DecodedOp::Delete { .. }) => {
                         done_end = Some(*rec_end);
                         continue;
@@ -21088,7 +21120,7 @@ impl Engine {
                 let row = self.row_for_wal(row_local);
                 // #978 (読み直し [3]): 削除の門を通らない (`remove_entity_body_of`)。 空きの一覧の lock を握ったまま門で待つと、 bridge の
                 // 行の払い出し (`entity_in("_sync_ops")`) も本体の書き出しの間止まり、 ring が進まず WAL を畳めない
-                let applied = self.apply_delete_gated(row.as_ref(), row_local, hlc, None, false);
+                let applied = self.apply_delete_gated(row.as_ref(), row_local, hlc, None, false, true);
                 drop(row);
                 if !applied {
                     self.warn_local_write_rejected(row_local, u16::MAX, hlc);
@@ -25123,7 +25155,7 @@ impl Engine {
                 && tomb > self.tombstone_version_of(local)
                 && self.version_of(local, pk_himo) < tomb
             {
-                self.apply_delete_in(Some(&guard), local, tomb, None);
+                self.apply_named_delete_in(&guard, local, tomb);
             }
         }
     }
@@ -25229,7 +25261,7 @@ impl Engine {
             && tomb > self.tombstone_version_of(target)
             && self.version_of(target, pk_himo) < tomb
         {
-            self.apply_delete_in(Some(&guard), target, tomb, None);
+            self.apply_named_delete_in(&guard, target, tomb);
         }
         Some(enchudb_oplog::make_eid(self_peer, target))
     }
@@ -25308,8 +25340,15 @@ impl Engine {
                     self.set_tombstone_local(local, tomb);
                     let mut g = self.pk_tombs.write().unwrap();
                     self.drain_pk_pending(&mut g);
+                    // #1102: この entity 宛ての削除 (無ければ `ZERO`) だけが、 名前を消した名前にする。 名前の削除の巻き添えは場所の記録だけ
+                    let direct = early.map_or(enchudb_oplog::Hlc::ZERO, |t| self.direct_delete_of_gone((owner, foreign_local), t));
                     if created <= tomb {
-                        self.with_pk_key(pk_himo, pk_value, |key| self.note_pk_locked(&mut g, pk_himo, key, local, tomb));
+                        let at = if created <= direct { direct } else { enchudb_oplog::Hlc::ZERO };
+                        self.with_pk_key(pk_himo, pk_value, |key| self.note_pk_locked(&mut g, pk_himo, key, local, at));
+                    }
+                    drop(g);
+                    if direct != tomb {
+                        self.note_direct(local, (owner, foreign_local), direct);
                     }
                     self.live_free(local, None);
                 }
@@ -27701,6 +27740,7 @@ impl Engine {
         // 前の住人 (消えた行) の番号。 生かす前の場所の最後の行
         let gone = self.last_local_of_slot(slot);
         let remembered = self.remember_former_address(slot, true);
+        self.remember_gone_bound(slot);
         // 2. 自分の消えた行 (逆写像を外す前に見る)
         let own = self.keep_gone_own_delete(slot, gone);
         // 3. 翻訳した行の写像を外す。 写像の lock の下で場所がもう生きていれば (払い出し位置から取った書き手が先に生かした、 #883)
@@ -28339,12 +28379,17 @@ impl Engine {
             if former_on {
                 let tomb = self.tombstone_version_of(local);
                 for &id in identities {
-                    former.carry_late_names(local, id, &names, tomb);
+                    let direct = former.direct_of(local, self.slot_identity(id));
+                    let of = former.names_to_carry(local, self.slot_identity(id), &names);
+                    former.carry_late_names(local, id, self.slot_identity(id), &of, direct.unwrap_or(tomb));
+                    if let Some(d) = direct {
+                        former.note_direct_of_identity(id, d);
+                    }
                 }
-                names.extend(former.names_of(local).map(|(h, k)| (h, Box::from(k))));
             }
-            for &(peer, foreign_local) in identities {
-                changed |= former.insert_identity_names(peer, foreign_local, names.iter().map(|(h, k)| (*h, &k[..])));
+            for &id in identities {
+                let of = former.names_to_carry(local, self.slot_identity(id), &names);
+                changed |= former.insert_identity_names(id.0, id.1, of.iter().map(|(h, k)| (*h, &k[..])));
             }
         }
         if former_on {
@@ -28374,13 +28419,18 @@ impl Engine {
         if former_on {
             let tomb = self.tombstone_version_of(local);
             for &id in identities {
-                former.carry_late_names(local, id, &names, tomb);
+                let direct = former.direct_of(local, self.slot_identity(id));
+                let of = former.names_to_carry(local, self.slot_identity(id), &names);
+                former.carry_late_names(local, id, self.slot_identity(id), &of, direct.unwrap_or(tomb));
+                if let Some(d) = direct {
+                    former.note_direct_of_identity(id, d);
+                }
             }
-            names.extend(former.names_of(local).map(|(h, k)| (h, Box::from(k))));
         }
         let mut changed = false;
-        for &(peer, foreign_local) in identities {
-            changed |= former.insert_identity_names(peer, foreign_local, names.iter().map(|(h, k)| (*h, &k[..])));
+        for &id in identities {
+            let of = former.names_to_carry(local, self.slot_identity(id), &names);
+            changed |= former.insert_identity_names(id.0, id.1, of.iter().map(|(h, k)| (*h, &k[..])));
         }
         if changed {
             self.pk_former_empty.store(false, Ordering::Release);
@@ -28403,6 +28453,10 @@ impl Engine {
     fn restore_foreign_tombstone(&self, peer: enchudb_oplog::PeerId, foreign_local: u32, local: u32) {
         if let Some(tomb) = self.foreign_tombstone_of(peer, foreign_local) {
             self.set_tombstone_local(local, tomb);
+            let direct = self.direct_delete_of_gone((peer, foreign_local), tomb);
+            if direct != tomb {
+                self.note_direct(local, (peer, foreign_local), direct);
+            }
             self.live_free(local, None);
         }
     }
@@ -28578,6 +28632,20 @@ impl Engine {
 
     /// A post-delete rename releases the former name but does not spread the tombstone.
     pub fn name_given_to_dead_row_at(&self, eid: enchudb_oplog::EntityId, row: u32, himo: u16, value: u64, at: enchudb_oplog::Hlc) -> Option<usize> {
+        self.name_given_to_dead_row_by(eid, row, eid, himo, value, at)
+    }
+
+    /// [`Self::name_given_to_dead_row_at`] の、 書き込みの宛名 `target` (世界番号) を渡す形 (#1102: 束ねた行は宛名の identity ごとに、 直接
+    /// 消された時刻で決める)。
+    pub fn name_given_to_dead_row_by(
+        &self,
+        eid: enchudb_oplog::EntityId,
+        row: u32,
+        target: enchudb_oplog::EntityId,
+        himo: u16,
+        value: u64,
+        at: enchudb_oplog::Hlc,
+    ) -> Option<usize> {
         let local = self.slot_unchecked(eid);
         if !self.is_remembered_pk_himo(himo) {
             return Some(0);
@@ -28594,7 +28662,8 @@ impl Engine {
             if let Some(wal) = self.oplog.as_ref() {
                 dead_name_hook::call(wal);
             }
-            let tomb = self.tombstone_version_of(local);
+            let id = if target == eid { self.native_identity(local) } else { self.identity_of_world(target) };
+            let tomb = self.direct_delete_of(local, id);
             let changed =
                 self.with_pk_key(himo, PkValue::Local(value), |k| self.pk_former.write().unwrap().insert(himo, k, local));
             if changed == Some(true) {
@@ -28606,10 +28675,13 @@ impl Engine {
             if at > tomb {
                 // #1097: 削除より後の改名は、 今の削除を広げない。 時刻を年表に残し、 後から届くより新しい削除が、 この改名より前か後か
                 // で広げるかを決める ([`Self::names_before_delete`])
-                let id = self.native_identity(local);
                 self.with_pk_key(himo, PkValue::Local(value), |k| self.pk_former.write().unwrap().note_name(local, id, himo, k, at));
                 self.pk_former_dirty.store(true, std::sync::atomic::Ordering::Release);
                 return Some(0);
+            }
+            if at != enchudb_oplog::Hlc::ZERO && self.pk_former_bound_len(local) > 1 {
+                self.with_pk_key(himo, PkValue::Local(value), |k| self.pk_former.write().unwrap().note_name(local, id, himo, k, at));
+                self.pk_former_dirty.store(true, std::sync::atomic::Ordering::Release);
             }
             if tomb != enchudb_oplog::Hlc::ZERO {
                 let mut g = self.pk_tombs.write().unwrap();
@@ -28635,35 +28707,88 @@ impl Engine {
         self.remove_rows_named_chain(local, vec![(himo, value)], tomb)
     }
 
-    /// #1097: 名前の削除 (時刻 `tomb`) で行 `l` を消す前に、 束ねた identity のうち削除に巻き込まれない物を切り離す (削除より後の改名で初めて
-    /// 同じ行になった物)。 消す側の行を返す。 切り離す先の場所が無ければ、 切り離さずに `l` ごと消す (削除は当て終えているので、 断って
-    /// 再配送させても届き直した削除はここを通らない)。
-    fn split_for_named_delete(&self, l: u32, himo: u16, value: u64, tomb: enchudb_oplog::Hlc) -> u32 {
-        if !self.is_bound_slot(l) || !self.entities.is_live(l) {
-            return l;
-        }
-        let split = self.with_pk_key(himo, PkValue::Local(value), |k| {
-            let f = self.pk_former.read().unwrap();
-            f.before_delete(l, &f.writers_before(l, himo, k, tomb), himo, tomb)
-        });
-        let Some(Some((keep, remove))) = split else { return l };
-        let target = remove[0].0;
-        match self.split_bound_groups(l, himo, target, keep, remove) {
-            Ok(Some(e)) => self.slot_unchecked(e),
-            _ => l,
+    /// #1097: 名前の削除 (時刻 `tomb`) で行 `l` を消す前に、 束ねた identity のうちその名前を削除より前に書いていない物を切り離す。 消す側の
+    /// 行を返す。 切り離す先の場所が無ければ、 切り離さずに `l` ごと消す (削除は当て終えているので、 断って再配送させても届き直した
+    /// 削除はここを通らない)。
+    fn split_for_named_delete(&self, l: u32, himo: u16, value: u64, tomb: enchudb_oplog::Hlc) -> (u32, Option<(u32, u32)>) {
+        match self.split_for_delete(l, DeleteBy::Name(himo, value), tomb) {
+            Ok(Some((e, kept))) => (self.slot_unchecked(e), Some(kept)),
+            _ => (l, None),
         }
     }
 
-    /// [`Self::remove_rows_named`] の名前の組の版。 連鎖を 1 つの見た名前の集まりで回す。
-    fn remove_rows_named_chain(&self, local: u32, names: Vec<(u16, u64)>, tomb: enchudb_oplog::Hlc) -> usize {
-        let mut work = names;
-        let mut seen: Vec<(u16, u64)> = Vec::new();
-        let mut removed = 0;
-        while let Some((himo, value)) = work.pop() {
-            if seen.contains(&(himo, value)) {
-                continue;
+    /// #1102: 改名した生きた行 `local` を消す前に、 名前でつながる他の行を取る (消した後に [`Self::settle_near`] で決め直す: 消える行の改名を
+    /// 通して別々だった同じ名前の行が、 1 つのデッキになりうる)。 改名していない行は空。
+    fn rows_near_by_name(&self, local: u32) -> Vec<u32> {
+        if self.pk_former_empty.load(std::sync::atomic::Ordering::Acquire) || !self.pk_former.read().unwrap().has_timeline(local) {
+            return Vec::new();
+        }
+        let Some(pk) = self.pk_himo_of_slot(local) else { return Vec::new() };
+        let mut near: Vec<u32> =
+            self.name_units_around(&[local], pk).into_iter().flatten().map(|u| u.slot).filter(|&s| s != local).collect();
+        near.dedup();
+        near
+    }
+
+    /// [`Self::rows_near_by_name`] の行を、 残った書き込みだけで決め直す (空きの不足は、 次の名前の書き込みでまた揃える)。
+    fn settle_near(&self, near: Vec<u32>) {
+        for slot in near {
+            if let Some(pk) = self.pk_himo_of_slot(slot)
+                && self.entities.is_live(slot)
+            {
+                let _ = self.settle_names(enchudb_oplog::make_eid(self.peer_id(), self.last_local_of_slot(slot)), pk);
             }
-            seen.push((himo, value));
+        }
+    }
+
+    /// #1102: 削除で切り離して残した identity `kept` の居る行を、 残った書き込みだけで決め直す (消えた行の改名を通してだけ一緒だった identity を
+    /// 分け、 消えた行が居たので別だった同じ名前の行を 1 つにする)。 空きの不足は、 次の名前の書き込みでまた揃える。
+    fn settle_kept(&self, kept: Option<(u32, u32)>) {
+        let Some(id) = kept else { return };
+        let self_peer = self.peer_id();
+        let slot = match self.eid_translator.get(id.0, id.1) {
+            Some(s) => s,
+            None if id.0 == self_peer => id.1,
+            None => return,
+        };
+        self.settle_near(vec![slot]);
+    }
+
+    /// #1097 / #1102: 時刻 `t` の削除 `by` で束ねた行 `local` を消す前に、 消えない identity を切り離す。 消える側の行と、 残した identity の 1 つ (切り離さなければ None)。
+    fn split_for_delete(
+        &self,
+        local: u32,
+        by: DeleteBy,
+        t: enchudb_oplog::Hlc,
+    ) -> Result<Option<(enchudb_oplog::EntityId, (u32, u32))>, RemoteApply> {
+        if !self.is_bound_slot(local) || !self.entities.is_live(local) {
+            return Ok(None);
+        }
+        let Some(pk) = self.pk_himo_of_slot(local) else { return Ok(None) };
+        let split = {
+            let f = self.pk_former.read().unwrap();
+            match by {
+                DeleteBy::Row => None,
+                DeleteBy::Identity(id) => f.before_delete(local, &[id], true, pk, t),
+                DeleteBy::Name(h, v) => self
+                    .with_pk_key(h, PkValue::Local(v), |k| f.before_delete(local, &f.writers_before(local, h, k, t), false, pk, t))
+                    .flatten(),
+            }
+        };
+        let Some((keep, remove)) = split else { return Ok(None) };
+        let (target, kept) = (remove[0].0, keep[0].0);
+        Ok(self.split_bound_groups(local, pk, target, keep, remove)?.map(|e| (e, kept)))
+    }
+
+    /// [`Self::remove_rows_named`] の名前の組の版。 #1102: 広げるのは直接消した行の名前だけ (1 段)。 巻き添えで消えた行の別の名前へは
+    /// 広げない: 巻き添えの行が 「実はもっと前に消えていた」 と後から分かっても、 その先で消した行は戻せないので、 連鎖させると届いた順で
+    /// 答えが割れた。 1 段なら、 行が消えるかは直接の削除と、 その時刻までに書かれた名前だけで決まる (知る事実が増えても取り消さない)。
+    fn remove_rows_named_chain(&self, local: u32, names: Vec<(u16, u64)>, tomb: enchudb_oplog::Hlc) -> usize {
+        let mut names = names;
+        names.sort_unstable();
+        names.dedup();
+        let mut removed = 0;
+        for (himo, value) in names {
             let mut slots: Vec<u32> =
                 self.query_by_id64(&[(himo, value)]).into_iter().map(|e| self.slot_unchecked(e)).collect();
             if !self.pk_former_empty.load(std::sync::atomic::Ordering::Acquire)
@@ -28683,25 +28808,131 @@ impl Engine {
                 if let Some(wal) = self.oplog.as_ref() {
                     named_rows_hook::call(wal);
                 }
-                let l = self.split_for_named_delete(l, himo, value, tomb);
+                let near = self.rows_near_by_name(l);
+                let (l, kept) = self.split_for_named_delete(l, himo, value, tomb);
                 // 読み直し [B4]: 場所の今の行がまだその名前を削除より前に持っていたかを、 行の lock の下で確かめてから消す
                 // (その場で引き直した時と同じ決め方)。 前は版数を lock の外で見て照合なしで消し、 引いた後に消して場所を使い回した行 (削除の
                 // 後にその名前を持った行・別の名前の行も) を消した。 引いた行が消えただけなら名前の cell が無いので外れる
                 let guard = self.row_locks.write(l);
-                if self.slot_is_dead(l) || !self.held_name_before(l, himo, value, tomb) {
-                    continue;
-                }
-                if self.apply_delete_in(Some(&guard), l, tomb, None) {
+                if !self.slot_is_dead(l)
+                    && self.held_name_before(l, himo, value, tomb)
+                    && self.apply_named_delete_in(&guard, l, tomb)
+                {
                     removed += 1;
-                    for (h, k) in self.names_of_dead_slot(l, tomb) {
-                        if let Some(v) = self.pk_value_of_key(h, &k) {
-                            work.push((h, v));
-                        }
-                    }
                 }
+                drop(guard);
+                self.settle_kept(kept);
+                self.settle_near(near);
             }
         }
         removed
+    }
+
+    /// #1102: 行 `l` を、 名前の削除 (時刻 `tomb`) の巻き添えで消す。 行の名前は消した名前にしない (その名前が消えたのではない)。 行の lock は
+    /// 握っている。
+    fn apply_named_delete_in(&self, guard: &crate::row_lock::RowWrite<'_>, l: u32, tomb: enchudb_oplog::Hlc) -> bool {
+        if !self.apply_delete_gated(Some(guard), l, tomb, None, true, false) {
+            return false;
+        }
+        self.note_direct(l, self.native_identity(l), enchudb_oplog::Hlc::ZERO);
+        true
+    }
+
+    /// #1102: 行 `local` を `t` で消す時、 今の名前が削除より後の書き込みなら、 時刻を年表に残す (消えた行へ後から届いた改名と同じ。 後から
+    /// 届くより新しい直接の削除が、 その名前へ広がる)。 名前の cell を落とす前、 行の lock の下で呼ぶ。
+    fn note_name_later_than_delete(&self, local: u32, t: enchudb_oplog::Hlc) {
+        use std::sync::atomic::Ordering;
+        if t == enchudb_oplog::Hlc::ZERO || !self.pk_tombs_on.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(pk) = self.pk_himo_of_slot(local) else { return };
+        let at = self.version_of(local, pk);
+        if at <= t || (!self.pk_former_empty.load(Ordering::Acquire) && self.pk_former.read().unwrap().has_timeline(local)) {
+            return;
+        }
+        let Some((h, k)) = self.pk_name_of_cell(local) else { return };
+        let id = self.native_identity(local);
+        self.pk_former.write().unwrap().note_name(local, id, h, &k, at);
+        self.pk_former_empty.store(false, Ordering::Release);
+        self.pk_former_dirty.store(true, Ordering::Release);
+    }
+
+    /// #1102: 消えた行 `local` の identity `id` を直接消した削除の版数を覚える (`ZERO` = 巻き添え)。 配らない DB は覚えない。
+    fn note_direct(&self, local: u32, id: (u32, u32), t: enchudb_oplog::Hlc) {
+        use std::sync::atomic::Ordering;
+        if !self.pk_tombs_on.load(Ordering::Relaxed) || self.pk_himo_of_slot(local).is_none() {
+            return;
+        }
+        self.pk_former.write().unwrap().note_direct(local, id, t);
+        self.pk_former_empty.store(false, Ordering::Release);
+        self.pk_former_dirty.store(true, Ordering::Release);
+    }
+
+    /// 世界番号の identity `id` の、 名前の年表の上の identity (自分の行は世代を外す)。
+    fn slot_identity(&self, id: (u32, u32)) -> (u32, u32) {
+        if id.0 == self.peer_id() { (id.0, self.generations().split(id.1).0) } else { id }
+    }
+
+    /// #1102: 場所を使い回した消えた行 `id` に、 版数 `t` の直接の削除が届いた (印のある行だけ覚える)。
+    fn raise_direct_of_gone(&self, id: (u32, u32), t: enchudb_oplog::Hlc) {
+        if self.pk_former_empty.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let mut f = self.pk_former.write().unwrap();
+        if f.direct_of_identity(id).is_some() {
+            f.note_direct_of_identity(id, t);
+            self.pk_former_dirty.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// #1102: 消えた行 `local` の identity `id` を直接消した削除の版数 (`ZERO` = 巻き添えで消えた)。
+    fn direct_delete_of(&self, local: u32, id: (u32, u32)) -> enchudb_oplog::Hlc {
+        let marked = if self.pk_former_empty.load(std::sync::atomic::Ordering::Acquire) {
+            None
+        } else {
+            self.pk_former.read().unwrap().direct_of(local, id)
+        };
+        marked.unwrap_or_else(|| self.tombstone_version_of(local))
+    }
+
+    /// #1102: 場所を使い回した消えた行 (identity `id`、 退避した削除の版数 `tomb`) を直接消した削除の版数。
+    fn direct_delete_of_gone(&self, id: (u32, u32), tomb: enchudb_oplog::Hlc) -> enchudb_oplog::Hlc {
+        if self.pk_former_empty.load(std::sync::atomic::Ordering::Acquire) {
+            return tomb;
+        }
+        self.pk_former.read().unwrap().direct_of_identity(id).unwrap_or(tomb)
+    }
+
+    /// #1102: 直接の削除 (宛名 `by`、 時刻 `t`) が広がる名前。 束ねた行は、 宛名の identity が書いた名前だけ。 `current` は消える時の名前。
+    fn names_to_spread(&self, local: u32, by: DeleteBy, t: enchudb_oplog::Hlc, dead: bool) -> Vec<(u16, Box<[u8]>)> {
+        if let DeleteBy::Identity(id) = by
+            && self.is_bound_slot(local)
+        {
+            let own = self.pk_former.read().unwrap().names_written_by(local, id, t);
+            if !own.is_empty() {
+                return own;
+            }
+        }
+        if dead {
+            return self.names_of_dead_slot(local, t);
+        }
+        let mut names = self.names_before_delete(local, t);
+        names.extend(self.current_pk_name(local).filter(|(h, k)| {
+            self.version_of(local, *h) <= t || self.pk_former.read().unwrap().held_before(local, *h, k, t)
+        }));
+        names
+    }
+
+    /// 名前 `names` を時刻 `t` に消した名前にする。
+    fn note_deleted_names(&self, names: &[(u16, Box<[u8]>)], t: enchudb_oplog::Hlc) {
+        if names.is_empty() || !self.pk_tombs_on.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let mut g = self.pk_tombs.write().unwrap();
+        self.drain_pk_pending(&mut g);
+        for (h, k) in names {
+            self.note_pk_locked(&mut g, *h, k, crate::pk_tombs::NO_SLOT, t);
+        }
     }
 
     /// #1095: 行 `l` は主キー `value` を `tomb` より前に持ったことがあるか (今その名前でその名前になったのが削除より前、 または名前の
@@ -28737,6 +28968,10 @@ impl Engine {
         if self.pk_former_empty.load(std::sync::atomic::Ordering::Acquire) {
             return None;
         }
+        self.pk_name_of_cell(local)
+    }
+
+    fn pk_name_of_cell(&self, local: u32) -> Option<(u16, Box<[u8]>)> {
         let pk = self.pk_himo_of_slot(local)?;
         let v = self.himos.get(pk as usize)?.get_value(local)?;
         self.with_pk_key(pk, PkValue::Local(v), |k| (pk, Box::<[u8]>::from(k)))
@@ -28973,7 +29208,7 @@ impl Engine {
         hlc: enchudb_oplog::Hlc,
         valued: Option<&[u16]>,
     ) -> bool {
-        self.apply_delete_gated(row, local, hlc, valued, true)
+        self.apply_delete_gated(row, local, hlc, valued, true, true)
     }
 
     /// [`Self::apply_delete_in`] の、 削除の門を通るかを選べる形 (`gate` = false は `_sync_ops` の purge だけ、
@@ -28985,6 +29220,7 @@ impl Engine {
         hlc: enchudb_oplog::Hlc,
         valued: Option<&[u16]>,
         gate: bool,
+        note_names: bool,
     ) -> bool {
         let _own = row.is_none().then(|| self.row_locks.write(local));
         debug_assert!(self.row_locks.held_by_me(local), "行 {local} の lock を握っていない");
@@ -29000,7 +29236,16 @@ impl Engine {
         // monotone-max。 同値なら版数側は no-op になるが、 本体除去は必ず走らせる。
         self.set_tombstone_local(local, hlc);
         // #513: 主キーの cell を消す前に、 その主キーを覚える
-        self.remember_pk_tombstone(local, hlc);
+        self.note_name_later_than_delete(local, hlc);
+        // #1102: 名前の削除の巻き添え / identity 宛ての削除 (`note_names` = false) は、 行の名前を場所の記録にだけ置く (消した名前にしない。
+        // 広げる名前は呼び手が `note_deleted_names` で覚える)
+        if note_names {
+            self.remember_pk_tombstone(local, hlc);
+        } else if let Some((h, k)) = self.pk_name_of_cell(local) {
+            let mut g = self.pk_tombs.write().unwrap();
+            self.drain_pk_pending(&mut g);
+            self.note_pk_locked(&mut g, h, &k, local, enchudb_oplog::Hlc::ZERO);
+        }
         // 削除優先 (ユーザの決め、 2026-10-21): 削除より新しい cell も消し、 行を死なせる (消した行の eid 宛ての書き込みは、 削除より
         // 新しくても捨てる。 受け取った書き込みは `slot_is_dead` で弾く)。 前は削除より新しい cell を残し (#514)、 名前の無い塊が
         // 生きた (#547)
@@ -31087,6 +31332,10 @@ impl Engine {
     /// 間は残る。 数は今まで通り [`FORMER_ADDRESS_LIMIT`] まで)。
     fn prune_former_addresses(&self) {
         use std::sync::atomic::Ordering;
+        if let Some(wal) = self.oplog.as_ref() {
+            let cursor = self.sync_ops_offset.load(Ordering::Acquire);
+            self.gone_bound.lock().unwrap().retain(|_, &mut (_, pos)| cursor <= pos && wal.holds(pos));
+        }
         if !self.former_addresses_on.load(Ordering::Acquire) {
             return;
         }
@@ -31999,7 +32248,7 @@ impl Engine {
         eid: enchudb_oplog::EntityId,
         hlc: enchudb_oplog::Hlc,
     ) -> bool {
-        self.remote_delete_apply_in(eid, None, hlc).applied()
+        self.remote_delete_apply_in(eid, None, hlc, DeleteBy::Row).applied()
     }
 
     /// #917: [`Self::remote_delete_apply`] の、 行の lock の下で 「行 `row` がまだその場所の行か」 を確かめる形
@@ -32010,7 +32259,7 @@ impl Engine {
         row: u32,
         hlc: enchudb_oplog::Hlc,
     ) -> bool {
-        self.remote_delete_apply_in(eid, Some(row), hlc).applied()
+        self.remote_delete_apply_in(eid, Some(row), hlc, DeleteBy::Row).applied()
     }
 
     /// [`Self::remote_delete_apply_at`] の結果付きの形 (#970、 PR #977 の読み直し 4 の [1])。 `RejectedCapacity` = 名前で束ねた
@@ -32024,7 +32273,20 @@ impl Engine {
         row: u32,
         hlc: enchudb_oplog::Hlc,
     ) -> RemoteApply {
-        self.remote_delete_apply_in(eid, Some(row), hlc)
+        self.remote_delete_apply_in(eid, Some(row), hlc, DeleteBy::Row)
+    }
+
+    /// #1102: [`Self::remote_delete_apply_at_result`] の、 名前 `(himo, value)` の削除 (時刻 `hlc`) の巻き添えで消す形。 束ねた行はその名前を
+    /// 削除より前に書いた identity だけを消し、 消えた行の別の名前へは広げない。
+    pub fn named_delete_apply_at_result(
+        &self,
+        eid: enchudb_oplog::EntityId,
+        row: u32,
+        himo: u16,
+        value: u64,
+        hlc: enchudb_oplog::Hlc,
+    ) -> RemoteApply {
+        self.remote_delete_apply_in(eid, Some(row), hlc, DeleteBy::Name(himo, value))
     }
 
     fn remote_delete_apply_in(
@@ -32032,15 +32294,43 @@ impl Engine {
         eid: enchudb_oplog::EntityId,
         row: Option<u32>,
         hlc: enchudb_oplog::Hlc,
+        by: DeleteBy,
     ) -> RemoteApply {
-        let local = self.slot_unchecked(eid);
+        let mut kept = None;
+        let near = self.rows_near_by_name(self.slot_unchecked(eid));
+        let r = self.remote_delete_apply_split(eid, row, hlc, by, &mut kept);
+        self.settle_kept(kept);
+        self.settle_near(near);
+        r
+    }
+
+    fn remote_delete_apply_split(
+        &self,
+        eid: enchudb_oplog::EntityId,
+        row: Option<u32>,
+        hlc: enchudb_oplog::Hlc,
+        by: DeleteBy,
+        kept: &mut Option<(u32, u32)>,
+    ) -> RemoteApply {
+        let mut local = self.slot_unchecked(eid);
+        let mut row = row;
         self.observe_remote_hlc(hlc);
         // #917: 束ねた identity を切り離す前にも見る (使い回した新しい行の identity を切り離さない)
         if !self.remote_row_holds_slot(local, row) {
             return RemoteApply::Stale;
         }
+        // #1097 / #1102: 束ねた identity のうち、 この削除で消えない物を切り離す
+        match self.split_for_delete(local, by, hlc) {
+            Ok(Some((e, stay))) => {
+                *kept = Some(stay);
+                local = self.slot_unchecked(e);
+                row = None;
+            }
+            Ok(None) => {}
+            Err(refused) => return refused,
+        }
         // #581: 名前で束ねた identity のうち、 削除より後に作られたものを切り離してから消す
-        match self.split_later_identities(local, hlc) {
+        match self.split_later_identities(local, hlc, by) {
             Split::Done => return RemoteApply::Applied,
             Split::NoRoom => return RemoteApply::RejectedCapacity,
             Split::NotBound => {}
@@ -32069,23 +32359,37 @@ impl Engine {
                 delete_locked_hook::call(wal);
             }
             let was_dead = self.slot_is_dead(local);
-            let raised = was_dead && hlc > self.tombstone_version_of(local);
             // 履歴 (sync する DB): もう消えている行への別の peer の削除も、 その時刻の 「消えた」 を足す (届いた順によらない答え)
             if was_dead && self.hist.any() {
                 self.hist_note_dead_delete(local, hlc);
             }
-            // #1095: 1 人目の削除も、 消える時の名前で探す (その名前を削除より前に持ったことのある、 今は別の名前の行)。 名前の
-            // 記録は積んだまま (載せない)、 行の cell から読む
-            let current = if was_dead { None } else {
-                self.current_pk_name(local).filter(|(h, k)| {
-                    self.version_of(local, *h) <= hlc || self.pk_former.read().unwrap().held_before(local, *h, k, hlc)
-                })
+            if let DeleteBy::Name(..) = by {
+                // #1102: 巻き添え。 もう消えた行には何もしない (版数を上げても、 広がる名前は直接の削除だけで決まる)
+                return if !was_dead && self.apply_named_delete_in(&guard, local, hlc) { RemoteApply::Applied } else { RemoteApply::Stale };
+            }
+            // #1095: 1 人目の削除も、 消える時の名前で探す (その名前を削除より前に持ったことのある、 今は別の名前の行)
+            // #1102: 広がる名前は宛名の identity の物だけ。 巻き添えで先に消えていた行は、 この削除が版数より古くても広げる
+            let multi = matches!(by, DeleteBy::Identity(_)) && self.pk_former_bound_len(local) > 1;
+            let id = match by {
+                DeleteBy::Identity(id) => id,
+                _ => self.native_identity(local),
             };
-            if !self.apply_delete_in(Some(&guard), local, hlc, None) {
+            let tomb = self.tombstone_version_of(local);
+            let direct = if was_dead { self.direct_delete_of(local, id) } else { enchudb_oplog::Hlc::ZERO };
+            let names = if hlc > direct { self.names_to_spread(local, by, hlc, was_dead) } else { Vec::new() };
+            let marked = was_dead && direct != tomb;
+            if !(marked && hlc <= tomb) && !self.apply_delete_gated(Some(&guard), local, hlc, None, true, !multi && !was_dead) {
                 return RemoteApply::Stale;
             }
-            let mut names = if raised { self.names_of_dead_slot(local, hlc) } else { self.names_before_delete(local, hlc) };
-            names.extend(current);
+            if marked && hlc <= direct {
+                return RemoteApply::Stale;
+            }
+            if multi || marked {
+                self.note_direct(local, id, hlc);
+            }
+            if multi || was_dead {
+                self.note_deleted_names(&names, hlc);
+            }
             names
         };
         #[cfg(test)]
@@ -32182,6 +32486,83 @@ impl Engine {
 
     /// 行 `local` は名前で束ねた slot か (束ねた identity ごとのカードを積む行)。 束ねたことの無い DB は atomic 1 回、 目印の
     /// 立っていない slot は 2 回。
+    /// #1102: bridge の record の並びの、 自分の削除のうち名前で束ねた行の物の前に、 束ねた他の identity 宛ての同じ版数の削除を挟む。
+    #[allow(clippy::type_complexity)]
+    fn expand_bound_deletes(
+        &self,
+        records: Vec<(enchudb_oplog::oplog::Record, u64)>,
+        from: u64,
+    ) -> Vec<(enchudb_oplog::oplog::Record, u64)> {
+        use std::sync::atomic::Ordering;
+        if self.pk_former_empty.load(Ordering::Acquire) && self.gone_bound.lock().unwrap().is_empty() {
+            return records;
+        }
+        let self_peer = self.peer_id();
+        let mut out = Vec::with_capacity(records.len());
+        let mut end = from;
+        for (rec, rec_end) in records {
+            if let enchudb_oplog::oplog::DecodedOp::Delete { eid } = &rec.op
+                && rec.author_peer == self_peer
+                && [0, self_peer].contains(&enchudb_oplog::eid_peer(*eid))
+            {
+                for id in self.bound_when_deleted(*eid, rec.hlc) {
+                    let world = if id.0 == self_peer { self.own_world_local(id.1) } else { id.1 };
+                    let world = enchudb_oplog::make_eid(id.0, world);
+                    let kp = self.keypair.read().unwrap();
+                    if let Some(r) = enchudb_oplog::oplog::resign_with_eid(&rec, world, kp.as_deref()) {
+                        let mut extra = rec.clone();
+                        extra.op = enchudb_oplog::oplog::DecodedOp::Delete { eid: world };
+                        (extra.signature, extra.pubkey_fp, extra.signed_bytes) = (r.signature, r.pubkey_fp, r.signed_bytes);
+                        out.push((extra, end));
+                    }
+                }
+            }
+            end = rec_end;
+            out.push((rec, rec_end));
+        }
+        out
+    }
+
+    /// #1102: 自分が時刻 `hlc` に消した行 `eid` に束ねていた、 行の宛名でない identity。 場所を使い回した後は覚え (`gone_bound`) から
+    /// (落ちた後は無い = 行の宛名の削除だけになる)。
+    fn bound_when_deleted(&self, eid: enchudb_oplog::EntityId, hlc: enchudb_oplog::Hlc) -> Vec<(u32, u32)> {
+        let gone = enchudb_oplog::eid_local(eid);
+        if let Some((ids, _)) = self.gone_bound.lock().unwrap().get(&(gone, hlc)) {
+            return ids.clone();
+        }
+        let local = self.slot_unchecked(eid);
+        if !self.is_bound_slot(local) || self.last_local_of_slot(local) != gone {
+            return Vec::new();
+        }
+        let addressed = self.native_identity(local);
+        let f = self.pk_former.read().unwrap();
+        f.bound_of(local).iter().map(|b| b.0).filter(|&id| id != addressed).collect()
+    }
+
+    /// #1102: 場所を使い回す前に、 自分が消した束ねた行の identity を bridge のために覚える。
+    fn remember_gone_bound(&self, local: u32) {
+        let tomb = self.tombstone_version_of(local);
+        if tomb.peer != self.peer_id() || !self.is_bound_slot(local) {
+            return;
+        }
+        let gone = self.last_local_of_slot(local);
+        let ids = self.bound_when_deleted(enchudb_oplog::make_eid(self.peer_id(), gone), tomb);
+        if !ids.is_empty() {
+            let Some(wal) = self.oplog.as_ref() else { return };
+            let mut g = self.gone_bound.lock().unwrap();
+            if g.len() < FORMER_ADDRESS_LIMIT {
+                g.insert((gone, tomb), (ids, wal.head()));
+            }
+        }
+    }
+
+    fn pk_former_bound_len(&self, local: u32) -> usize {
+        if !self.is_bound_slot(local) {
+            return 0;
+        }
+        self.pk_former.read().unwrap().bound_of(local).len()
+    }
+
     fn is_bound_slot(&self, local: u32) -> bool {
         use std::sync::atomic::Ordering;
         if self.pk_former_empty.load(Ordering::Acquire) {
@@ -32457,7 +32838,7 @@ impl Engine {
     /// identity ごとの消えた slot を状態を変える前にまとめて払い出し、 足りなければ払い出した分を全部返してから断る (前は払い出せない
     /// identity を付け替えずに束ねから外し、 写像が残る行を指したまま = 削除を知らない peer の書き込みが残る行に当たった)。 元の行が
     /// 消える枝は、 払い出す前は何も変えていない (前は払い出せないと false を返し、 呼び手が後の identity ごと行を消した)。
-    fn split_later_identities(&self, local: u32, t: enchudb_oplog::Hlc) -> Split {
+    fn split_later_identities(&self, local: u32, t: enchudb_oplog::Hlc, by: DeleteBy) -> Split {
         use std::sync::atomic::Ordering;
         if self.pk_former_empty.load(Ordering::Acquire) || !self.entities.is_live(local) {
             return Split::NotBound;
@@ -32554,6 +32935,9 @@ impl Engine {
                 if let Some(dead) = dead {
                     self.set_tombstone_local(dead, t);
                     self.live_free(dead, None);
+                    if !by.is_direct((peer, fl)) {
+                        self.note_direct(dead, (peer, fl), enchudb_oplog::Hlc::ZERO);
+                    }
                     self.eid_translator.insert(peer, fl, dead, self.alias_row_gen(dead));
                 }
             }
@@ -32640,6 +33024,12 @@ impl Engine {
             }
             self.mark_bound_slot(moved);
             self.apply_delete_local(local, t);
+            let dead: Vec<_> = self.pk_former.read().unwrap().bound_of(local).iter().map(|b| b.0).collect();
+            if dead.iter().any(|&id| !by.is_direct(id)) {
+                for id in dead {
+                    self.note_direct(local, id, if by.is_direct(id) { t } else { enchudb_oplog::Hlc::ZERO });
+                }
+            }
         }
         self.pk_former_dirty.store(true, Ordering::Release);
         Split::Done
@@ -32707,13 +33097,13 @@ impl Engine {
     /// (同じ版数は false: もう記録してある削除)。
     fn raise_gone_own_delete(&self, gone: u32, hlc: enchudb_oplog::Hlc) -> bool {
         let self_peer = self.peer_id();
+        // #1102: 名前の巻き添えで消えた行は、 版数より古い直接の削除でも名前を広げる
         match self.foreign_tombstone_of(self_peer, gone) {
-            Some(t) if hlc > t => {}
+            Some(t) if hlc > self.direct_delete_of_gone((self_peer, gone), t) => {}
             _ => return false,
         }
-        if !self.remember_foreign_tombstone(self_peer, gone, hlc) {
-            return false;
-        }
+        self.remember_foreign_tombstone(self_peer, gone, hlc);
+        self.raise_direct_of_gone((self_peer, gone), hlc);
         self.raise_identity_names(self_peer, gone, hlc);
         true
     }
@@ -32734,6 +33124,7 @@ impl Engine {
             return 0;
         }
         let Some(tomb) = self.foreign_tombstone_of(self_peer, gone) else { return 0 };
+        let tomb = self.direct_delete_of_gone((self_peer, gone), tomb);
         // #921 の読み直し [5]: その名前を前の名前として持っていた別の行から外す (使い回していない peer の `name_given_to_dead_row` は
         // 消えた行の slot に付け替えて外す。 外さないと、 後からその名前で作られた行をこの peer でだけその行に束ねる)
         let changed = self.with_pk_key(himo, PkValue::Local(value), |k| {
@@ -32750,7 +33141,7 @@ impl Engine {
             self.pk_former_empty.store(false, std::sync::atomic::Ordering::Release);
             self.pk_former_dirty.store(true, std::sync::atomic::Ordering::Release);
         }
-        if at > tomb { return 0; }
+        if at > tomb || tomb == enchudb_oplog::Hlc::ZERO { return 0; }
         {
             let mut g = self.pk_tombs.write().unwrap();
             self.drain_pk_pending(&mut g);
@@ -32819,20 +33210,9 @@ impl Engine {
                 // 消えていた時と同じ下の道へ: 自分の行はもう無い自分の行の削除、 他の peer の行は写像の無い行の削除 (#925 の [B3]:
                 // 使い回す道が写像を場所を生かす前に外すので、 使い回された場所の写像はもう無い。 前は何もせずに捨て、 引いた時刻で
                 // #545 の名前の削除の時刻を上げるかが変わった)
-                let local = self.slot_unchecked(local_eid);
-                let target = self.identity_of_world(foreign_eid);
-                let local_eid = if self.is_bound_slot(local) && self.entities.is_live(local)
-                    && let Some(pk) = self.pk_himo_of_slot(local)
-                    && let Some((keep, remove)) = { let f = self.pk_former.read().unwrap(); f.before_delete(local, &[target], pk, hlc) }
-                {
-                    match self.split_bound_groups(local, pk, target, keep, remove) {
-                        Ok(Some(e)) => e,
-                        Ok(None) => local_eid,
-                        Err(e) => return e,
-                    }
-                } else { local_eid };
+                let by = DeleteBy::Identity(self.identity_of_world(foreign_eid));
                 let row = self.remote_row_of(foreign_eid, local_eid);
-                let r = self.remote_delete_apply_at_result(local_eid, row, hlc);
+                let r = self.remote_delete_apply_in(local_eid, Some(row), hlc, by);
                 if r != RemoteApply::Stale || self.remote_row_holds(local_eid, row) {
                     return r;
                 }
@@ -32860,16 +33240,19 @@ impl Engine {
                 Ok(accepted) => {
                     // #545: 消えた行の slot を使い回して写像が外れた entity に、 より新しい削除が届いた。 その行の名前の削除の時刻を上げ、
                     // その名前を今持つ行のうち、 この削除より前にその名前になった行を消す (`remote_delete_apply` の 2 人目の削除と同じ)
-                    if accepted && before.is_some_and(|t| hlc > t) {
+                    // #1102: 名前の巻き添えで消えた行は、 版数より古い直接の削除でも
+                    let raised = before.is_some_and(|t| hlc > self.direct_delete_of_gone((owner, foreign_local), t));
+                    if raised {
+                        self.raise_direct_of_gone((owner, foreign_local), hlc);
                         self.raise_identity_names(owner, foreign_local, hlc);
                     }
-                    return lww(accepted);
+                    return lww(accepted || raised);
                 }
                 Err(local) => {
                     let self_peer = self.peer_id.load(std::sync::atomic::Ordering::Acquire);
                     let local_eid = enchudb_oplog::make_eid(self_peer, local);
                     let row = self.remote_row_of(foreign_eid, local_eid);
-                    let r = self.remote_delete_apply_at_result(local_eid, row, hlc);
+                    let r = self.remote_delete_apply_in(local_eid, Some(row), hlc, DeleteBy::Identity((owner, foreign_local)));
                     if r != RemoteApply::Stale || self.remote_row_holds(local_eid, row) {
                         return r;
                     }
@@ -34098,6 +34481,7 @@ impl Engine {
         // column に版数を記録する。 これが永続することで、 配送バッファから
         // tombstone が消えた後も削除済み entity が復活しない (#140 の根)。
         // 行を握ってから積む (`append_local_op` の doc)
+        let near = self.rows_near_by_name(eid);
         let row = Some(self.lock_app_row(app, eid).ok_or(TieRejected::DeadRow)?);
         let oplog_eid = self.oplog_eid(eid);
         let mut hids = RowHids::new();
@@ -34118,7 +34502,9 @@ impl Engine {
         drop(applying);
         // 前の名前は行の lock の下で取る (review930 [4]、 `remove_rows_holding_names`)
         let names = if applied {
+            // #1102: 名前の年表の分も (`by_key` は 1 つの名前に 1 行だけ覚えるので、 別の行も前に持った名前が抜ける)
             let mut n = self.former_names_of_slot(eid);
+            n.extend(self.names_before_delete(eid, hlc));
             n.extend(current);
             n
         } else {
@@ -34131,6 +34517,7 @@ impl Engine {
                 names_taken_hook::call(wal);
             }
             self.remove_rows_holding_names(eid, names, hlc);
+            self.settle_near(near);
             Ok(())
         } else {
             self.warn_local_write_rejected(eid, u16::MAX, hlc);

@@ -51,8 +51,17 @@ struct Peer {
 }
 
 fn make(dir: &Dir, id: u32, tr: &Arc<InMemoryTransport>) -> Peer {
+    make_sized(dir, id, tr, None)
+}
+
+/// 表の枠 (行の数) を決めて作る (場所の使い回しを起こす)。
+fn make_sized(dir: &Dir, id: u32, tr: &Arc<InMemoryTransport>, rows: Option<u32>) -> Peer {
     let mut b = Database::create_with_capacity(&dir.db(id), 4096).unwrap();
-    b.table(T).tag("key").tag("title").primary_key("key").build().unwrap();
+    let t = b.table(T).tag("key").tag("title").primary_key("key");
+    match rows {
+        Some(n) => t.with_capacity(n).build().unwrap(),
+        None => t.build().unwrap(),
+    };
     b.enable_sync().unwrap();
     let db = b.finish_with_oplog(OPLOG).unwrap();
     db.engine().set_peer_id(id);
@@ -545,13 +554,12 @@ fn a_rename_after_a_delete_of_a_bound_row_is_dropped() {
     );
 }
 
-/// #1095: 名前の削除で巻き込まれて消えた行の名前も、 同じ時刻で消した名前になる (連鎖)。 Q は q で作って x に、 D は d で作って e に
-/// 改名する。 R は d で作り (D はもう e なので束ねない)、 q に改名する (Q はもう x なので束ねない)。 D を消すと、 前に d だった R が
-/// 消え、 前に q だった Q も消える。 前は巻き込んだ行の名前で探さず、 Q は全 peer で残り、 R は受け取った順で残る / 消えるが割れた。
+/// #1102: 名前の削除は 1 段だけ広がる。 Q は q で作って x に、 D は d で作って e に改名する。 R は d で作り (D はもう e なので束ねない)、
+/// q に改名する (Q はもう x なので束ねない)。 D を消すと、 前に d だった R は消えるが、 R の別の名前 q だった Q は残る (0.41.3 は連鎖で消した)。
 #[test]
-fn a_delete_chains_through_the_names_of_rows_it_takes() {
+fn a_delete_spreads_one_step_only() {
     check_keys(
-        "chain",
+        "one-step",
         |p| {
             p[0].upsert("q", "Q");
             p[0].rename("q", "x");
@@ -561,8 +569,284 @@ fn a_delete_chains_through_the_names_of_rows_it_takes() {
             p[2].rename("d", "q");
             p[1].delete("e");
         },
+        &["x"],
+    );
+}
+
+/// #1102: C の削除は同じ名前 k0 だった A を消すが、 A の前の名前 k2 だった B へは広がらない (A の削除が後から届いても答えは同じ)。
+#[test]
+fn issue1102_a_row_taken_by_a_name_does_not_spread() {
+    check_keys(
+        "1102-min",
+        |p| {
+            p[0].upsert("k2", "A");
+            p[0].rename("k2", "k0");
+            p[1].pull(1);
+            p[1].delete("k0");
+            p[2].upsert("k2", "B");
+            p[2].upsert("k0", "C");
+            p[2].delete("k0");
+        },
+        &["k2"],
+    );
+}
+
+/// #1102: 1 つに束ねた行を消したら、 束ねた物は全部消える。 C (k0) の宛名の削除だけでは X (k2) に届かない。
+#[test]
+fn issue1102_deleting_a_bound_row_deletes_every_member() {
+    check_keys(
+        "1102-bound",
+        |p| {
+            p[0].upsert("k2", "A");
+            p[1].upsert("k2", "X");
+            p[0].pull(2);
+            p[0].rename("k2", "k0");
+            p[2].upsert("k0", "C");
+            p[2].pull(1);
+            p[2].pull(2);
+            p[2].delete("k0");
+        },
         &[],
     );
+}
+
+/// #1102: 束ねた行を消した直後 (bridge が削除を写す前) に場所を使い回しても、 束ねた物の全部宛ての削除が配られる。
+#[test]
+fn issue1102_deleting_a_bound_row_then_reusing_its_slot() {
+    let dir = Dir::new("1102-bound-reuse");
+    let tr = Arc::new(InMemoryTransport::new());
+    for id in [1, 2, 3, 10, 11] {
+        tr.register_peer(id);
+    }
+    let (a, x, c) = (make(&dir, 1, &tr), make(&dir, 2, &tr), make_sized(&dir, 3, &tr, Some(4)));
+    a.upsert("k2", "A");
+    x.upsert("k2", "X");
+    a.pull(2);
+    a.rename("k2", "k0");
+    c.upsert("k0", "C");
+    c.pull(1);
+    c.pull(2);
+    let t = c.db.get_table(T).unwrap();
+    let old = c.row_of("k0");
+    t.entity(old).delete().unwrap();
+    let slot = |e: u64| enchudb::eid_local(e) & 0xFF_FFFF;
+    let mut mine = Vec::new();
+    let reused = (0..8).any(|i| {
+        let w = format!("w{i}");
+        mine.push((Some(Value::Text(w.clone())), Some(Value::Text("W".into()))));
+        slot(t.insert().set("key", w.as_str()).set("title", "W").commit().unwrap()) == slot(old)
+    });
+    assert!(reused, "前提: 消した行の場所を使い回す");
+    c.publish();
+    for (id, order) in [(10, [1, 2, 3]), (11, [3, 2, 1])] {
+        let r = make(&dir, id, &tr);
+        for from in order {
+            r.pull(from);
+        }
+        assert_eq!(r.rows(), mine, "受け手 {order:?}");
+    }
+    assert_eq!(c.rows(), mine, "消した本人");
+}
+
+/// #1102: 巻き添えで消えた行 A (2 → 0 に改名) の前の名前 2 は消した名前でない (後から届いた B の 2 は生きる)。 A 自身の削除が後から届けば、
+/// 巻き添えの時刻より古くても 2 へ広がり B が消える。 場所を使い回した後・開き直した後も、 A が C と別の行 (0 からさらに 5 へ改名した後に
+/// C が 0 で作られた) でも同じ。
+#[test]
+fn issue1102_a_late_direct_delete_spreads_after_reuse_and_reopen() {
+    use enchudb_oplog::make_eid;
+    use enchudb_oplog::oplog::DecodedOp;
+    for case in 0..8 {
+        let (reuse, reopen, apart) = (case & 1 != 0, case & 2 != 0, case & 4 != 0);
+        let tag = format!("1102-late-{reuse}-{reopen}-{apart}");
+        let dir = Dir::new(&tag);
+        let path = dir.db(10);
+        let tr = Arc::new(InMemoryTransport::new());
+        tr.register_peer(10);
+        let rec = |author: u32, wall: u64, op: DecodedOp| enchudb::transport::WireRecord {
+            hlc: Hlc { wall, logical: 0, peer: author },
+            author_peer: author,
+            op,
+            signature: [0; 64],
+            pubkey_fp: [0; 8],
+            signed_bytes: Vec::new(),
+        };
+        let (a, b, c) = (make_eid(1, 5), make_eid(2, 7), make_eid(3, 9));
+        let mut bl = Database::create_with_capacity(&path, 4096).unwrap();
+        bl.table(T).number("key").tag("title").primary_key("key").with_capacity(1).build().unwrap();
+        bl.enable_sync().unwrap();
+        let mut db = bl.finish_with_oplog(OPLOG).unwrap();
+        db.engine().set_peer_id(10);
+        let key = db.engine().himo_id("t.key").unwrap() as u16;
+        let tie = |eid, value| DecodedOp::Tie { eid, himo_id: key, value };
+        let apply = |db: &Arc<Database>, batch: &[enchudb::transport::WireRecord]| {
+            Syncer::new(db.arc_engine(), tr.clone() as Arc<dyn Transport>).apply_records(batch);
+        };
+        apply(&db, &[rec(1, 100, tie(a, 2)), rec(1, 150, tie(a, 0))]);
+        if apart {
+            apply(&db, &[rec(1, 155, tie(a, 5))]);
+        }
+        apply(&db, &[rec(3, 160, tie(c, 0))]);
+        assert_eq!(db.get_table(T).unwrap().all().count().unwrap(), 1 + apart as usize, "{tag}: 前提: 別の行か");
+        apply(&db, &[rec(3, 300, DecodedOp::Delete { eid: c })]);
+        let keys = |db: &Arc<Database>| {
+            db.engine().rebuild();
+            let t = db.get_table(T).unwrap();
+            let mut k: Vec<_> = t.all().find().unwrap().into_iter().map(|e| format!("{:?}", t.entity(e).get("key"))).collect();
+            k.sort();
+            k
+        };
+        assert_eq!(keys(&db), Vec::<String>::new(), "{tag}: 前提: C の削除で A も消える");
+        if reuse {
+            db.get_table(T).unwrap().insert().set("key", 8i64).set("title", "w").commit().unwrap();
+        }
+        let base = keys(&db);
+        if reopen {
+            db.engine().oplog_sync().unwrap();
+            drop(db);
+            db = Database::open_with_oplog(&path, OPLOG).unwrap();
+            db.engine().set_peer_id(10);
+        }
+        apply(&db, &[rec(2, 120, tie(b, 2))]);
+        assert_eq!(keys(&db).len(), base.len() + 1, "{tag}: 巻き添えの行の前の名前で B が消えた");
+        apply(&db, &[rec(1, 200, DecodedOp::Delete { eid: a })]);
+        assert_eq!(keys(&db), base, "{tag}: A 自身の削除が B に広がらない");
+        if apart && !reopen {
+            // A2 は A と同じ道 (4 → 6 → 9) をたどって D (6) の巻き添えで消える。 A2 自身の削除 (740) は 9 に改名する (755) より前なので、 前から 9
+            // だった E には広がらず、 4 だった F にだけ広がる
+            let (a2, d, e, f) = (make_eid(1, 15), make_eid(3, 19), make_eid(2, 17), make_eid(2, 18));
+            apply(&db, &[rec(1, 700, tie(a2, 4)), rec(1, 750, tie(a2, 6)), rec(1, 755, tie(a2, 9)), rec(3, 760, tie(d, 6))]);
+            apply(&db, &[rec(3, 900, DecodedOp::Delete { eid: d })]);
+            assert_eq!(keys(&db), base, "{tag}: 前提: D の削除で A2 も消える");
+            if reuse {
+                let t = db.get_table(T).unwrap();
+                for i in 0..4i64 {
+                    t.insert().set("key", 20 + i).set("title", "w").commit().unwrap();
+                }
+            }
+            let n = keys(&db).len();
+            apply(&db, &[rec(2, 720, tie(f, 4)), rec(2, 730, tie(e, 9))]);
+            assert_eq!(keys(&db).len(), n + 2, "{tag}: 前提: E と F は生きる");
+            apply(&db, &[rec(1, 740, DecodedOp::Delete { eid: a2 })]);
+            let left = keys(&db);
+            assert_eq!(left.len(), n + 1, "{tag}: F だけが消える: {left:?}");
+            assert!(left.iter().any(|k| k.contains('9')), "{tag}: 削除より後の名前へ広がって E が消えた: {left:?}");
+        }
+    }
+}
+
+/// #1102: アプリが 「同じ行」 と言って畳んだ行 (名前 7 の X を名前 1 の K に) は、 名前がつながらなくても、 片方宛ての削除で一緒に消える。
+#[test]
+fn issue1102_a_row_folded_by_the_app_goes_as_one() {
+    use enchudb_oplog::make_eid;
+    use enchudb_oplog::oplog::DecodedOp;
+    let dir = Dir::new("1102-folded");
+    let tr = Arc::new(InMemoryTransport::new());
+    tr.register_peer(1);
+    let p = make(&dir, 1, &tr);
+    p.upsert("k1", "K");
+    p.upsert("k7", "X");
+    let (keep, x) = (p.row_of("k1"), p.row_of("k7"));
+    p.db.engine().merge_entity_into(x, keep).unwrap();
+    assert_eq!(p.rows().len(), 1, "前提: 1 行に畳んだ");
+    let hlc = Hlc { wall: u64::MAX / 4, logical: 0, peer: 3 };
+    p.sync.apply_records(&[enchudb::transport::WireRecord {
+        hlc,
+        author_peer: 3,
+        op: DecodedOp::Delete { eid: make_eid(1, enchudb::eid_local(x)) },
+        signature: [0; 64],
+        pubkey_fp: [0; 8],
+        signed_bytes: Vec::new(),
+    }]);
+    assert_eq!(p.rows(), vec![], "畳んだ行の片方が残った");
+}
+
+/// 乱択で割れた手順の 1 手 (`up` / `ren` / `del` / `pull`、 書き手は 1 から)。
+fn play(p: &[Peer], script: &str) {
+    for (i, step) in script.split(" / ").enumerate() {
+        let w: Vec<&str> = step.split(' ').collect();
+        let at = |s: &str| &p[s.parse::<usize>().unwrap() - 1];
+        match w[0] {
+            "up" => at(w[1]).upsert(w[2], &format!("s{i}")),
+            "del" => at(w[1]).delete(w[2]),
+            "ren" => {
+                let (from, to) = w[2].split_once("->").unwrap();
+                at(w[1]).rename(from, to);
+            }
+            "pull" => {
+                let (to, from) = w[1].split_once("<-").unwrap();
+                at(to).pull(from.parse().unwrap());
+            }
+            other => panic!("知らない手: {other}"),
+        }
+    }
+}
+
+#[test]
+fn issue1102_seed_2() {
+    check("1102-s2", |p| {
+        play(p, "up 3 k2 / ren 3 k2->k0 / del 3 k0 / up 3 k2 / up 1 k0 / pull 2<-1 / ren 1 k0->k1 / del 2 k0 / up 1 k1 / del 1 k1")
+    });
+}
+
+#[test]
+fn issue1102_seed_20() {
+    check("1102-s20", |p| {
+        play(p, "up 2 k2 / up 3 k1 / pull 3<-1 / ren 3 k1->k0 / ren 2 k2->k0 / pull 2<-1 / ren 2 k0->k1 / del 2 k1 / up 2 k2 / up 1 k0 / del 3 k0 / ren 1 k0->k2 / up 1 k2 / pull 1<-2")
+    });
+}
+
+#[test]
+fn issue1102_seed_277() {
+    check("1102-s277", |p| {
+        play(p, "pull 1<-2 / up 2 k2 / up 1 k2 / del 1 k2 / up 3 k0 / del 3 k0 / up 1 k2 / pull 1<-2 / up 3 k0 / ren 2 k2->k0 / del 3 k0 / up 1 k2 / up 1 k0")
+    });
+}
+
+/// #1102: 改名 (削除より後) を先に受けた行を消し、 後から届いたより新しい直接の削除が、 その改名先の名前へも広がる。
+#[test]
+fn issue1102_seed_419() {
+    check("1102-s419", |p| {
+        play(p, "pull 2<-1 / up 1 k2 / pull 2<-1 / pull 3<-2 / del 2 k2 / pull 3<-1 / pull 2<-3 / up 1 k1 / up 2 k2 / ren 3 k2->k1 / del 1 k2")
+    });
+}
+
+#[test]
+fn issue1102_seed_478() {
+    check("1102-s478", |p| {
+        play(p, "up 2 k1 / up 3 k0 / del 2 k1 / up 1 k0 / pull 2<-1 / up 1 k2 / ren 3 k0->k1 / del 1 k2 / up 3 k1 / up 2 k1 / up 1 k0 / up 1 k2 / ren 1 k2->k1 / up 3 k0 / del 2 k1")
+    });
+}
+
+/// #1102: 消えた行の改名を通してだけ一緒だった行は、 その行が消えたら別の行に戻る。
+#[test]
+fn issue1102_seed_520() {
+    check("1102-s520", |p| {
+        play(p, "pull 2<-3 / up 3 k0 / pull 3<-1 / pull 2<-3 / del 2 k0 / up 1 k0 / up 2 k1 / up 1 k2 / up 2 k1 / ren 3 k0->k2 / up 3 k2 / up 1 k1 / pull 3<-1 / pull 2<-1")
+    });
+}
+
+/// #1102: 間に居た改名した行が消えたら、 そのせいで別々だった同じ名前の行は 1 つになる。
+#[test]
+fn issue1102_seed_434() {
+    check("1102-s434", |p| {
+        play(p, "pull 3<-1 / up 2 k1 / del 2 k1 / up 2 k1 / up 1 k1 / del 1 k1 / up 3 k2 / ren 2 k1->k2 / ren 2 k2->k1 / up 3 k0 / up 3 k1 / pull 2<-3 / up 2 k2 / pull 1<-2")
+    });
+}
+
+/// #1102: 名前で束ねた行の、 間をつないだ物が先に抜けた途中の状態で削除が届いても、 残る行を巻き込まない。
+#[test]
+fn issue1102_seed_733() {
+    check("1102-s733", |p| {
+        play(p, "up 3 k1 / pull 1<-3 / up 3 k0 / up 2 k1 / up 3 k1 / ren 2 k1->k2 / pull 3<-2 / del 3 k2 / up 2 k1 / ren 1 k1->k0 / pull 2<-3 / up 1 k0 / del 2 k0")
+    });
+}
+
+/// #1102: 別の行も前に持った名前 (k0) を、 自分の削除が落とさずに広げる。
+#[test]
+fn issue1102_seed_1852() {
+    check("1102-s1852", |p| {
+        play(p, "up 1 k1 / ren 1 k1->k0 / pull 1<-2 / ren 1 k0->k2 / up 1 k2 / ren 1 k2->k1 / pull 2<-1 / up 3 k0 / ren 3 k0->k2 / pull 2<-3 / up 2 k0 / up 1 k2 / del 2 k1 / ren 1 k1->k0 / up 3 k0")
+    });
 }
 
 #[test]
