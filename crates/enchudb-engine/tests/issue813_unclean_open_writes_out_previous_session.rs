@@ -23,7 +23,8 @@ use enchudb_oplog::crashsim::{self, Mode};
 use enchudb_oplog::oplog::{DecodedOp, OpLog};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 
 /// crashsim の控えは process に 1 つなので、 試験は 1 本ずつ。
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -81,6 +82,30 @@ fn read_all_ids(db: &str) -> Vec<u64> {
     std::fs::read_to_string(ids_file(db)).unwrap().split_whitespace().map(|x| x.parse::<u64>().unwrap()).collect()
 }
 
+/// 書き手の子の consumer を、 周期の書き出しの手前 (oplog の fsync の前 = 本体の msync の前) で止めたままにする (開く前に呼ぶ)。
+///
+/// 止めないと、 子が consumer の周期 (100 ms) より長く生きた時に書き出しが 1 回済み、 checkpoint も進む。 その書き出しは本物の
+/// ディスクには届いているが、 親の控え (crashsim は process ごと) には入らず、 親は 「書き出していない page」 として像から落とした
+/// (計算機が混んでいる時だけ落ちた)。
+fn park_consumer_before_write_out() -> mpsc::Receiver<()> {
+    let (tx, rx) = mpsc::channel();
+    crashsim::start();
+    crashsim::set_after_copy_hook(Some(Arc::new(move |_| {
+        if std::thread::current().name() == Some("enchudb-consumer") {
+            let _ = tx.send(());
+            loop {
+                std::thread::park();
+            }
+        }
+    })));
+    rx
+}
+
+/// consumer が書き出しの手前で止まるのを待つ。 この後に落ちれば、 子が書いた値はどれも書き出されていない。
+fn wait_parked(parked: &mpsc::Receiver<()>) {
+    parked.recv_timeout(Duration::from_secs(60)).expect("前提: consumer が書き出しの手前で止まる");
+}
+
 /// 子 process の入口 (親が環境変数を付けて呼ぶ。 普通に回した時は何もしない)。
 #[test]
 fn child_entry() {
@@ -117,8 +142,10 @@ fn child_entry() {
         // 開いて e0 を NEW に書き換え、 書き出さずに落ちる (page cache に残る)
         "write" => {
             let (e0, _, k) = read_ids(&db);
+            let parked = park_consumer_before_write_out();
             let eng = Engine::open_concurrent_with_oplog(&db, OPLOG_CAP).unwrap();
             eng.try_tie_text_to_by_id(e0, k, NEW).unwrap();
+            wait_parked(&parked);
             unsafe { libc::_exit(0) }
         }
         // #841: 中身を指さない列 (数の列) と、 その版数の列。 大きい表 t の列 `NUM_COLS` 本 (離れた行) と、 表 s の列 1 本
@@ -155,11 +182,13 @@ fn child_entry() {
         }
         "write-num" => {
             let ids = read_all_ids(&db);
+            let parked = park_consumer_before_write_out();
             let eng = Engine::open_concurrent_with_oplog(&db, OPLOG_CAP).unwrap();
             for &n in &ids[4..] {
                 eng.try_tie_to_by_id(ids[0], n as u16, NUM_NEW).unwrap();
             }
             eng.try_tie_to_by_id(ids[2], ids[3] as u16, NUM_NEW).unwrap();
+            wait_parked(&parked);
             unsafe { libc::_exit(0) }
         }
         other => panic!("知らない役: {other}"),
