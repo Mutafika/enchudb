@@ -28785,16 +28785,21 @@ impl Engine {
             return Ok(None);
         }
         let Some(pk) = self.pk_himo_of_slot(local) else { return Ok(None) };
-        // #1096: 消す identity の、 削除より後の名前しか知らない (作成がまだ届いていない) なら、 改名の記録の無い行でも名前の時刻で分ける
-        // (その名前は消した名前ではないので、 同じ名前で束ねた相手は残る)
-        if let DeleteBy::Identity(id) = by {
-            let unborn = {
-                let f = self.pk_former.read().unwrap();
-                !f.has_timeline(local) && f.bound_of(local).iter().any(|b| b.0 == id && b.1 > t)
+        // #1096: 改名の記録の無い行でも、 名前の時刻で分ける時 (名前の記録を作る):
+        // - 消す identity の、 削除より後の名前しか知らない (作成がまだ届いていない)。 その名前は消した名前ではないので、 束ねた相手は残る
+        // - 名前の削除で、 削除より後に作られた行が 1 つになっている。 分けないと、 今の名前の版数だけを見て行ごと残し、 消えた行への
+        //   書き込みが、 作り直した行の値を上書きする (identity 宛ての削除は `split_later_identities` が分ける)
+        let mixed = {
+            let f = self.pk_former.read().unwrap();
+            let later = |b: &crate::pk_former::Bound| match by {
+                DeleteBy::Row => false,
+                DeleteBy::Identity(id) => b.0 == id && b.1 > t,
+                DeleteBy::Name(..) => b.1 > t,
             };
-            if unborn {
-                self.seed_current_name(local);
-            }
+            !f.has_timeline(local) && f.bound_of(local).iter().any(later)
+        };
+        if mixed {
+            self.seed_current_name(local);
         }
         let split = {
             let f = self.pk_former.read().unwrap();
