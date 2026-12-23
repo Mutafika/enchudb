@@ -29294,6 +29294,11 @@ impl Engine {
         self.set_tombstone_local(local, hlc);
         // #513: 主キーの cell を消す前に、 その主キーを覚える
         self.note_name_later_than_delete(local, hlc);
+        // 束ねた行の identity ごとの名前を、 cell とカードを落とす前に年表に残す: 消えた後に届いた改名だけが年表に載ると、 その identity への
+        // 後の直接の削除が、 改名の前の名前 (束ねた名前) へ広がらなかった (改名を先に受けた peer とだけ答えが割れた)
+        if self.is_bound_slot(local) {
+            self.seed_current_name(local);
+        }
         // #1102: 名前の削除の巻き添え / identity 宛ての削除 (`note_names` = false) は、 行の名前を場所の記録にだけ置く (消した名前にしない。
         // 広げる名前は呼び手が `note_deleted_names` で覚える)
         if note_names {

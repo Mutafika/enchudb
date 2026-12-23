@@ -2586,9 +2586,10 @@ impl Syncer {
                     }
                 }
                 // #1096: 名前の書き込みが 1 つ増えたので、 名前でつながる行を時刻の順の答えに揃える (この batch で消える行は、 後の削除が
-                // 時刻で切り離す)
+                // 時刻で切り離す。 ただし改名で切り離した時は揃える: 切り離しは改名の前の名前だけで分けるので、 別の名前で束なった
+                // identity が消える側に付いて行き、 削除の道連れになった)
                 if self.engine.is_pk_himo(*himo_id)
-                    && !dying.contains_key(eid)
+                    && (split.is_some() || !dying.contains_key(eid))
                     && let Some(e) = self.engine.resolve_remote_eid_existing(*eid)
                     && let Err(refused) = self.engine.settle_names(e, *himo_id)
                 {
