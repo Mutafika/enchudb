@@ -2034,8 +2034,9 @@ impl Syncer {
     /// 束ね損なう。 1 row の insert は 1 commit = 同 batch に載るのが通常なので実運用の主経路は塞がるが、 完全ではない
     /// (既に二重化した store の修復も別途必要 — #141 参照)。
     ///
-    /// 戻り値: 束ねた / 払い出した local eid (#513: 呼び手はそのまま当て、 写像を引き直さない)。 束ねなかった時と、 PK Tie の
-    /// 書き手が entity の産みの親でない時 (写像の鍵が束ねと引きで違う) は `Ok(None)` (呼び手が今までどおり引く)。
+    /// 戻り値: 束ねた / 払い出した local eid (#513: 呼び手はそのまま当て、 写像を引き直さない)。 束ねなかった時は `Ok(None)`
+    /// (呼び手が今までどおり引く)。 写像の鍵は entity の産みの親の番号 (#1096: PK Tie の書き手とは限らない。 前は書き手の番号で張り、
+    /// 作成より先に届いた別の peer の改名で、 entity が別の場所にもう一度払い出され、 書き手の同じ番号の無関係な行がこの行に当たった)。
     /// #970 (PR #977 の読み直し 4 の [1]): 払い出し / 一緒に消す行の切り離しが空きの不足で断られた時は `Err(RejectedCapacity)`
     /// (呼び手は record を当てずに再配送させる)。
     fn bind_by_primary_key(
@@ -2065,7 +2066,6 @@ impl Syncer {
         if enchudb_oplog::eid_peer(*eid) == self.engine.peer_id() || self.engine.resolve_remote_eid_existing(*eid).is_some() {
             return Ok(None);
         }
-        let own = rec.author_peer == enchudb_oplog::eid_peer(*eid);
         // PK は Tag / Number 想定 (Ref を PK にはしない)。 remote vocab vid を
         // local vid に翻訳してから引く。 **未翻訳の生 vid で引いてはいけない** —
         // vid は author ローカル番号で、 fresh store 同士は intern 順が対称なので
@@ -2093,8 +2093,7 @@ impl Syncer {
                         // #513: その主キーの行を前に消していれば (辞書の回収で文字列が辞書から消えていても)、 削除を当てる
                         return Ok(self
                             .engine
-                            .try_reserve_remote_eid_for_pk(*eid, *himo_id, PkValue::Text(bytes), rec.hlc)?
-                            .filter(|_| own));
+                            .try_reserve_remote_eid_for_pk(*eid, *himo_id, PkValue::Text(bytes), rec.hlc)?);
                     }
                 }
             }
@@ -2105,7 +2104,7 @@ impl Syncer {
         // 作られた行が先に届いていても、 改名より前に作られた行はそちらに束ねない
         let created = rec.hlc;
         let reserve = || -> Result<Option<enchudb_oplog::EntityId>, RemoteApply> {
-            Ok(self.engine.try_reserve_remote_eid_for_pk(*eid, *himo_id, PkValue::Local(local_value), created)?.filter(|_| own))
+            self.engine.try_reserve_remote_eid_for_pk(*eid, *himo_id, PkValue::Local(local_value), created)
         };
         // #939: 引いた行が束ねる前に消えた (場所を使い回された) 時は、 名前で引き直す (引いた後の削除で答えが変わる: 削除より前に
         // 作られた entity は消えたデッキ、 使い回した行が同じ名前なら足し直した行)。 回るのは、 引いてから行の lock までの間に
@@ -2161,10 +2160,9 @@ impl Syncer {
             // 束ね、 引いた後に消して場所を使い回した新しい行に、 この entity の写像と束ねた identity を載せた)
             #[cfg(test)]
             apply_hook::call();
-            if let Some(bound) =
-                self.engine.bind_remote_eid_by_pk_at(rec.author_peer, *eid, existing, *himo_id, local_value, created)
-            {
-                return Ok(own.then_some(bound));
+            let owner = enchudb_oplog::eid_peer(*eid);
+            if let Some(bound) = self.engine.bind_remote_eid_by_pk_at(owner, *eid, existing, *himo_id, local_value, created) {
+                return Ok(Some(bound));
             }
         }
     }
@@ -2295,6 +2293,8 @@ impl Syncer {
             .collect();
         // #754 (中継だけ): 書き手ごとの、 容量で断った record の HLC の最小。 その後ろは当てずに飛ばす
         let hold_behind_refused = relay_accepted.is_some();
+        // 中継だけ: この batch で名前の行に束ねた / 払い出した entity
+        let mut named_here: std::collections::HashSet<enchudb_oplog::EntityId> = std::collections::HashSet::new();
         let mut refused_from: std::collections::HashMap<PeerId, Hlc> = std::collections::HashMap::new();
         for (idx, rec) in records.iter().enumerate() {
             out.received += 1;
@@ -2314,11 +2314,22 @@ impl Syncer {
             // 束ねに使う名前のカードは、 この batch で当たる物だけ (断った物と、 その後ろで飛ばす物は使わない)
             // #970 (PR #977 の読み直し 4 の [1]): 束ねが空きの不足で断られた (払い出せない / 一緒に消す行の切り離しが払い出せない) なら
             // 当てずに再配送させる
-            let result = match self.bind_by_primary_key(rec, records, &pk_ties, &dying, |r| rejects(r).is_none() && !behind_refused(r)) {
+            let bound = self.bind_by_primary_key(rec, records, &pk_ties, &dying, |r| rejects(r).is_none() && !behind_refused(r));
+            if relay_accepted.is_some()
+                && matches!(bound, Ok(Some(_)))
+                && let Some(row) = Self::row_of(&rec.op)
+            {
+                named_here.insert(row);
+            }
+            let result = match bound {
                 Ok(bound) => self.apply_one(&store, rec, bound, &dying),
                 Err(r) => ApplyResult::from(r),
             };
             if let Some(list) = relay_accepted.as_deref_mut() {
+                // #1096: 別の peer の作った行を、 作成より先に届いた改名で束ねた時、 その名前の Tie は LWW で負けても 「この世界番号は
+                // この名前のデッキ」 を運ぶ (#698)。 行の作成がこの先へ運ばれるとは限らないので、 ホストでない中継も当たった物として載せる
+                let names_a_foreign_row = matches!(&rec.op, DecodedOp::Tie { eid, himo_id, .. }
+                    if self.engine.is_pk_himo(*himo_id) && enchudb_oplog::eid_peer(*eid) != rec.author_peer && named_here.contains(eid));
                 let relayable = !matches!(rec.op, DecodedOp::Commit) && rec.author_peer != self_peer;
                 let applied = matches!(result, ApplyResult::Applied | ApplyResult::AppliedRedeliver);
                 let passed_over = match result {
@@ -2326,7 +2337,7 @@ impl Syncer {
                     ApplyResult::Applied | ApplyResult::RejectedCapacity | ApplyResult::AppliedRedeliver => false,
                 };
                 if relayable && (applied || passed_over) {
-                    list.push((idx, applied));
+                    list.push((idx, applied || names_a_foreign_row));
                 }
             }
             match result {

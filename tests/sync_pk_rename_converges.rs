@@ -982,3 +982,77 @@ fn issue1096_a_split_row_finds_its_own_deck() {
         p[0].rename("k1", "k0");
     }, &["k0", "k1"]);
 }
+
+/// #1096 の残り: 束ねた行を切り離した後、 切り離した先の行も続けて見る (前は残った行だけを見て、 同じデッキの別の行と 1 つにしなかった)。
+#[test]
+fn issue1096_seed_511_a_split_goes_on_from_both_rows() {
+    check_keys("1096-s511", |p| {
+        play(p, "pull 2<-1 / up 3 k1 / up 2 k2 / up 1 k1 / ren 2 k2->k1 / up 1 k2 / ren 1 k2->k0 / ren 2 k1->k2 / pull 1<-3 / pull 3<-2")
+    }, &["k0", "k2"]);
+}
+
+#[test]
+fn issue1096_seed_1784_a_split_goes_on_from_both_rows() {
+    check_keys("1096-s1784", |p| {
+        play(p, "up 1 k0 / pull 1<-3 / pull 1<-3 / up 2 k2 / pull 2<-3 / ren 2 k2->k1 / pull 2<-3 / pull 1<-2 / up 3 k0 / ren 2 k1->k2 / up 2 k2 / ren 3 k0->k1 / pull 2<-1 / up 1 k0")
+    }, &["k1", "k2"]);
+}
+
+/// #1096 の残り: 束ねた行に LWW で負ける改名が届いた時、 その identity が改名の前に別の名前だったことを年表に残す。
+#[test]
+fn issue1096_seed_553_a_losing_rename_keeps_the_name_before_it() {
+    check_keys("1096-s553", |p| {
+        play(p, "up 2 k1 / pull 1<-2 / up 1 k1 / up 3 k2 / ren 2 k1->k0 / ren 2 k0->k1 / up 3 k2 / ren 3 k2->k0 / ren 1 k1->k2 / pull 3<-1 / up 2 k1")
+    }, &["k0", "k2"]);
+}
+
+/// #1096 の残り: 作成より先に改名が届いた行の、 改名より前の別の列の時刻を、 その名前になった時刻と読まない。
+#[test]
+fn issue1096_seed_490_another_column_does_not_date_the_name() {
+    check_keys("1096-s490", |p| {
+        play(p, "up 1 k2 / pull 1<-2 / up 2 k0 / pull 1<-3 / pull 3<-1 / up 3 k2 / up 2 k2 / pull 1<-3 / pull 1<-2 / ren 3 k2->k0 / up 3 k1 / ren 1 k2->k1 / up 3 k1 / pull 1<-2")
+    }, &["k1"]);
+}
+
+#[test]
+fn issue1096_seed_1088_a_rename_by_another_peer_before_the_create() {
+    check_keys("1096-s1088", |p| {
+        play(p, "pull 3<-2 / pull 3<-2 / pull 1<-3 / up 2 k2 / up 1 k1 / up 2 k0 / pull 3<-2 / ren 3 k0->k1 / ren 3 k1->k0 / ren 1 k1->k2 / up 1 k1 / up 2 k1 / up 2 k1 / up 3 k1")
+    }, &["k1", "k2"]);
+}
+
+#[test]
+fn issue1096_seed_2227_a_delete_spares_a_later_row_bound_through_a_rename() {
+    check_keys("1096-s2227", |p| {
+        play(p, "up 3 k1 / up 1 k1 / pull 2<-1 / up 2 k1 / up 3 k1 / ren 1 k1->k0 / up 1 k0 / del 1 k0 / up 2 k1 / ren 3 k1->k0 / pull 3<-1 / up 2 k0 / ren 2 k1->k2 / up 1 k1 / up 3 k2")
+    }, &["k0", "k1", "k2"]);
+}
+
+/// #1096: 1 の作った行を 2 が改名し、 作成より先に届いて名前で束なる。 張るのは 1 の番号の写像だけ (前は 2 の同じ番号に張り、 2 の無関係な
+/// 行宛ての書き込みが束ねた行に入りえた)。
+#[test]
+fn issue1096_a_rename_by_another_peer_maps_the_owner_of_the_row() {
+    let dir = Dir::new("1096-owner");
+    let tr = Arc::new(InMemoryTransport::new());
+    for id in [1, 2, 3, RECEIVER_BASE] {
+        tr.register_peer(id);
+    }
+    let p: Vec<Peer> = (1..=AUTHORS).map(|id| make(&dir, id, &tr)).collect();
+    play(&p, "up 3 k0 / up 1 k1 / pull 2<-1 / ren 2 k1->k0");
+    let row = enchudb::eid_local(p[0].row_of_any());
+    let r = make(&dir, RECEIVER_BASE, &tr);
+    r.pull(3);
+    r.pull(2);
+    let at = |peer| r.db.engine().resolve_remote_eid_existing(enchudb::make_eid(peer, row));
+    assert_eq!(at(1), Some(r.row_of("k0")), "1 の行が束ねた行を指さない");
+    assert_eq!(at(2), None, "2 の、 まだ無い行の番号が束ねた行を指す");
+}
+
+/// #1096: 作成を受けていない行を、 削除より後の改名だけで束ねていても、 その行への直接の削除で消す (前は、 削除の後に作られた行と読んで
+/// 残し、 束ねた相手の行を消しえた)。
+#[test]
+fn issue1096_a_delete_takes_a_row_known_only_by_a_later_rename() {
+    check_keys("1096-direct", |p| {
+        play(p, "up 1 k1 / pull 2<-1 / pull 3<-1 / up 3 k0 / del 3 k1 / ren 2 k1->k0")
+    }, &["k0"]);
+}
