@@ -600,20 +600,33 @@ fn run(kind: Kind) {
 
     let mut images = Vec::new();
     let mut n = 0u64;
-    // 書き手が止まった / 落ちた時に撮り続けない: 進捗が STALL の間動かなければ打ち切る
+    // 書き手が止まった / 落ちた時に撮り続けない: 進捗が STALL の間動かなければ打ち切る。 進捗は batch の数と、 控えた書き出しの回数:
+    // 像を撮っている間は書き出しの控えが待つので、 計算機が混んで撮影が遅いと、 書き出しは進んでいても 1 batch / 閉じる処理が
+    // STALL を越える (撮影を 1 枚 3 秒に遅らせると 1 batch 98 秒、 書き出しの間は最長 7 秒)。 書き出しは書き手と別の
+    // thread も回すので、 batch だけが動かない時も長めの STALL_BATCH で打ち切る
     const STALL: std::time::Duration = std::time::Duration::from_secs(60);
-    let (mut last_acked, mut last_move) = (0u32, std::time::Instant::now());
+    const STALL_BATCH: std::time::Duration = std::time::Duration::from_secs(600);
+    let (mut last, mut last_move) = ((0u32, 0u64), std::time::Instant::now());
+    let mut last_batch = last_move;
     while !done.load(Ordering::Acquire) && !writer.is_finished() {
-        let now_acked = acked.load(Ordering::Acquire);
-        if now_acked != last_acked {
-            (last_acked, last_move) = (now_acked, std::time::Instant::now());
-        } else if last_move.elapsed() > STALL {
+        let now = (acked.load(Ordering::Acquire), crashsim::events());
+        if now != last {
+            last_move = std::time::Instant::now();
+            if now.0 != last.0 {
+                last_batch = last_move;
+            }
+            last = now;
+        }
+        if last_move.elapsed() > STALL || last_batch.elapsed() > STALL_BATCH {
             crashsim::stop();
             let _ = std::fs::remove_dir_all(&root);
             panic!(
-                "[{}] 書き手が {} 秒進まない (acked batch {now_acked}) — 書き出しが止まった",
+                "[{}] 書き手が {} 秒進まない (acked batch {} / {BATCHES}、 書き出し {} 回、 像 {} 枚) — 書き出しが止まった",
                 kind.name(),
-                STALL.as_secs()
+                last_batch.elapsed().as_secs(),
+                now.0,
+                now.1,
+                images.len()
             );
         }
         if images.len() >= MAX_IMAGES {
@@ -1270,11 +1283,15 @@ fn writes_after_a_torn_closing_commit_are_read_from_the_wal() {
     assert_ne!(img_wal[closing..closing + 120], live_wal[closing..closing + 120], "前提: 閉じの Commit の中身が届いていない");
     let eng = Engine::open_concurrent_with_oplog(img.join("db").to_str().unwrap(), 64 * 1024).unwrap();
     let e = eng.entity_in("notes").unwrap();
-    eng.tie_to(e, "notes.note", 777_777u32);
-    eng.oplog_commit();
-    eng.oplog_sync().unwrap();
     let is_new = |op: &DecodedOp| matches!(op, DecodedOp::Tie { value: 777_777, .. });
-    let audited = eng.audit(&enchudb_engine::AuditFilter::default()).iter().any(|r| is_new(&r.op));
+    let audited = {
+        // WAL を見る間は畳ませない (書き出しと配りの済んだ record は、 consumer が畳むと audit に出なくなる)
+        let _no_fold = eng.transfer_lock_for_fold();
+        eng.tie_to(e, "notes.note", 777_777u32);
+        eng.oplog_commit();
+        eng.audit(&enchudb_engine::AuditFilter::default()).iter().any(|r| is_new(&r.op))
+    };
+    eng.oplog_sync().unwrap();
     let distributed = distributed(&eng).iter().any(|r| is_new(&r.op));
     drop(eng);
     let _ = std::fs::remove_dir_all(&root);
