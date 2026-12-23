@@ -1056,3 +1056,27 @@ fn issue1096_a_delete_takes_a_row_known_only_by_a_later_rename() {
         play(p, "up 1 k1 / pull 2<-1 / pull 3<-1 / up 3 k0 / del 3 k1 / ren 2 k1->k0")
     }, &["k0"]);
 }
+
+/// 削除より前からある行 (名前の削除で一緒に消える) と、 削除の後に作り直した行が 1 つになっている時に、 遅れて削除を受ける。 削除を知らない peer が
+/// 消えた行に書いた値は、 作り直した行に残さない。 答えの (名前, 値) も固定する。
+fn check_remade(tag: &str, script: &str, want: (&str, &str)) {
+    let want = vec![(Some(Value::Text(want.0.into())), Some(Value::Text(want.1.into())))];
+    for (who, rows) in answers(tag, |p| play(p, script)) {
+        assert_eq!(rows, want, "{tag}: {who}");
+    }
+}
+
+#[test]
+fn a_write_to_a_row_gone_by_name_does_not_reach_the_remade_row() {
+    check_remade("remade-331", "up 1 k0 / up 3 k0 / del 3 k0 / up 2 k0 / up 1 k0", ("k0", "s3"));
+}
+
+#[test]
+fn a_write_to_a_row_gone_by_a_renamed_name_does_not_reach_the_remade_row() {
+    check_remade("remade-314", "up 2 k2 / ren 2 k2->k0 / up 3 k0 / del 2 k0 / up 1 k0 / up 3 k0", ("k0", "s4"));
+}
+
+#[test]
+fn a_write_to_a_row_gone_by_a_former_name_does_not_reach_the_remade_row() {
+    check_remade("remade-2270", "up 3 k0 / ren 3 k0->k1 / up 1 k0 / del 3 k1 / up 2 k0 / up 1 k0", ("k0", "s4"));
+}
