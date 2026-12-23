@@ -1103,3 +1103,24 @@ fn a_late_creation_under_a_deleted_name_does_not_stay_in_the_remade_row() {
     let script = "up 3 k0 / up 1 k0 / del 3 k0 / up 3 k0 / ren 1 k0->k2 / ren 3 k0->k1 / pull 2<-1 / ren 2 k2->k0";
     check_remade("late-3917", script, ("k1", "s3"));
 }
+
+/// 束ねた行が消えた後に、 その一員への改名が届いても、 その一員への直接の削除は、 束ねた名前 (改名の前の名前) へも広がる。 名前を受けて消した peer
+/// (4630) と、 自分の行に束ねて消した peer (4861) の 2 つの形。
+#[test]
+fn a_delete_of_a_dead_bound_row_spreads_its_name_from_before_a_late_rename() {
+    for (tag, script) in [
+        ("dead-4630", "up 3 k1 / up 2 k1 / del 2 k1 / pull 1<-3 / ren 1 k1->k0 / up 2 k1 / del 1 k0"),
+        ("dead-4861", "up 3 k0 / up 2 k0 / pull 1<-3 / pull 3<-2 / del 1 k0 / ren 2 k0->k1 / up 2 k0 / del 2 k1"),
+    ] {
+        for (who, rows) in answers(tag, |p| play(p, script)) {
+            assert_eq!(rows, vec![], "{tag}: {who}");
+        }
+    }
+}
+
+/// 改名と、 その行の削除が 1 回の受信で届く時も、 改名で切り離した行に、 別の名前で束なっていた行を付けて行かない (削除の道連れにしない)。
+#[test]
+fn a_rename_and_delete_in_one_batch_leave_a_row_bound_by_another_name() {
+    let script = "up 3 k0 / up 3 k2 / up 2 k1 / del 3 k0 / ren 3 k2->k0 / up 1 k2 / del 3 k0 / ren 1 k2->k1";
+    check_remade("batch-4501", script, ("k1", "s2"));
+}

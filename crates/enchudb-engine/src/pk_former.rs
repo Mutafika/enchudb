@@ -235,6 +235,11 @@ impl PkFormer {
         self.timeline.contains_key(&slot)
     }
 
+    /// 行 `slot` の年表に、 主キー `himo` の名前の書き込みがあるか (直接の削除の印だけの年表は false)。
+    pub(crate) fn has_names(&self, slot: u32, himo: u16) -> bool {
+        self.timeline.get(&slot).is_some_and(|v| v.iter().any(|w| w.1 == himo))
+    }
+
     /// 行 `slot` の名前の年表に、 identity `id` 宛ての名前 `(himo, key)` への版数 `hlc` の書き込みを載せる (LWW で負けた書き込みも)。
     /// 変えたら true。
     pub(crate) fn note_name(&mut self, slot: u32, id: (u32, u32), himo: u16, key: &[u8], hlc: enchudb_oplog::Hlc) -> bool {

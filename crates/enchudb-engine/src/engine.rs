@@ -27119,6 +27119,24 @@ impl Engine {
         }
     }
 
+    /// #1110: 改名を受けずに消えた束ねた行 `local` の年表に、 束ねた identity の名前 (作成から消えるまで同じ = 消えた時の名前) を載せる。 消えた後に
+    /// 届いた名前を載せる前に呼ぶ: 後の名前だけが載ると、 その identity への後の直接の削除が、 元の名前へ広がらなかった。 消す時に載せないのは、
+    /// 後から名前の届かない行 (ほとんど) の記録を増やさないため (#720)。 載せたら true。
+    fn seed_dead_bound_names(&self, local: u32, himo: u16) -> bool {
+        if self.entities.is_live(local) || !self.is_bound_slot(local) || self.pk_former.read().unwrap().has_names(local, himo) {
+            return false;
+        }
+        self.flush_pk_pending();
+        let died_with = self.pk_tombs.read().unwrap().key_of_slot(local).filter(|n| n.0 == himo).map(|(_, k)| Box::<[u8]>::from(k));
+        let Some(k) = died_with else { return false };
+        let mut f = self.pk_former.write().unwrap();
+        let bound = f.bound_of(local).to_vec();
+        for (id, created) in bound {
+            f.note_name(local, id, himo, &k, created);
+        }
+        true
+    }
+
     /// 行 `local` に名前の年表が無ければ作る: 束ねた identity の名前のカードを載せる (束ねていない行は、 書き込みの宛名の identity
     /// の名前 `value` (版数 `hlc`))。 作ったら true。
     fn seed_timeline(&self, local: u32, himo: u16, value: u64, hlc: enchudb_oplog::Hlc) -> bool {
@@ -27215,7 +27233,7 @@ impl Engine {
         if !has && !differs && !held_earlier && !rewritten {
             return;
         }
-        let mut changed = false;
+        let mut changed = self.seed_dead_bound_names(local, himo);
         if !has && let Some(c) = current {
             changed |= self.seed_timeline(local, himo, c, self.version_of(local, himo));
         }
@@ -28684,6 +28702,9 @@ impl Engine {
             }
             let id = if target == eid { self.native_identity(local) } else { self.identity_of_world(target) };
             let tomb = self.direct_delete_of(local, id);
+            if self.seed_dead_bound_names(local, himo) {
+                self.pk_former_dirty.store(true, std::sync::atomic::Ordering::Release);
+            }
             let changed =
                 self.with_pk_key(himo, PkValue::Local(value), |k| self.pk_former.write().unwrap().insert(himo, k, local));
             if changed == Some(true) {
