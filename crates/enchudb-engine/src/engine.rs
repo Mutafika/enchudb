@@ -28699,7 +28699,9 @@ impl Engine {
                 self.pk_former_dirty.store(true, std::sync::atomic::Ordering::Release);
                 return Some(0);
             }
-            if at != enchudb_oplog::Hlc::ZERO && self.pk_former_bound_len(local) > 1 {
+            // #1107: 時刻も年表に残す。 前の名前の表 (`by_key`) は名前ごとに行 1 つなので、 同じ名前で消えた別の行に付け替わると、 この行への
+            // より新しい直接の削除が、 その名前へ広がらなかった
+            if at != enchudb_oplog::Hlc::ZERO {
                 self.with_pk_key(himo, PkValue::Local(value), |k| self.pk_former.write().unwrap().note_name(local, id, himo, k, at));
                 self.pk_former_dirty.store(true, std::sync::atomic::Ordering::Release);
             }
@@ -28957,6 +28959,25 @@ impl Engine {
             self.version_of(local, *h) <= t || self.pk_former.read().unwrap().held_before(local, *h, k, t)
         }));
         names
+    }
+
+    /// #1107: 束ねた行 `local` の identity 宛ての直接の削除 (時刻 `t`) が、 その identity を切り離して消す時に広がる名前。 名前の年表の無い行は
+    /// 全部の identity が作成から今の名前なので、 削除より前に作られた identity なら今の名前。
+    fn names_of_direct_identity(&self, local: u32, by: DeleteBy, t: enchudb_oplog::Hlc) -> Vec<(u16, Box<[u8]>)> {
+        let DeleteBy::Identity(id) = by else { return Vec::new() };
+        if !self.is_bound_slot(local) || !self.entities.is_live(local) {
+            return Vec::new();
+        }
+        {
+            let f = self.pk_former.read().unwrap();
+            if f.has_timeline(local) {
+                return f.names_written_by(local, id, t);
+            }
+            if !f.bound_of(local).iter().any(|b| b.0 == id && b.1 <= t) {
+                return Vec::new();
+            }
+        }
+        self.current_pk_name(local).into_iter().collect()
     }
 
     /// 名前 `names` を時刻 `t` に消した名前にする。
@@ -32366,8 +32387,13 @@ impl Engine {
             Err(refused) => return refused,
         }
         // #581: 名前で束ねた identity のうち、 削除より後に作られたものを切り離してから消す
+        // #1107: 切り離して消す時も、 直接の削除は消した identity の名前を持ったことのある別の行へ広がる (切り離すと名前の記録が動くので先に取る)
+        let names = self.names_of_direct_identity(local, by, hlc);
         match self.split_later_identities(local, hlc, by) {
-            Split::Done => return RemoteApply::Applied,
+            Split::Done => {
+                self.remove_rows_holding_names(local, names, hlc);
+                return RemoteApply::Applied;
+            }
             Split::NoRoom => return RemoteApply::RejectedCapacity,
             Split::NotBound => {}
         }

@@ -2536,6 +2536,14 @@ impl Syncer {
                 // 年表を作る)
                 self.engine.note_bound_write(local_eid, *eid, *himo_id, Some(value), rec.hlc);
                 self.engine.note_name_write(local_eid, *eid, *himo_id, value, rec.hlc);
+                // #1107: 名前を年表に載せた時に、 同じ時刻に同じ名前だった別の行へ畳まれることがある。 下の名前の削除の確かめは畳んだ先の行で見る
+                // (前は畳んで無くなった行を見て何もせず、 消されたデッキの一員が、 作り直した行に混ざったまま残った)
+                let (local_eid, row) = match self.engine.resolve_remote_eid_existing(*eid) {
+                    Some(e) if self.engine.is_pk_himo(*himo_id) && !self.engine.is_live_unchecked(local_eid) && self.engine.is_live_unchecked(e) => {
+                        (e, self.engine.remote_row_of(*eid, e))
+                    }
+                    _ => (local_eid, row),
+                };
                 // 主キーが変わって (改名)、 同じ主キーの別の行があれば 1 つに畳む (主キーが同じなら同じ行、 PK_IDENTITY_PLAN 11-1)
                 if r == ApplyResult::Applied && self.engine.is_pk_himo(*himo_id) {
                     // 削除優先 (総当たりで見つけた形): その名前がこの書き込みより後に消されていれば、 この行もその削除で消える

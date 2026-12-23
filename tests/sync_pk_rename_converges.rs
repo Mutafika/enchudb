@@ -1080,3 +1080,26 @@ fn a_write_to_a_row_gone_by_a_renamed_name_does_not_reach_the_remade_row() {
 fn a_write_to_a_row_gone_by_a_former_name_does_not_reach_the_remade_row() {
     check_remade("remade-2270", "up 3 k0 / ren 3 k0->k1 / up 1 k0 / del 3 k1 / up 2 k0 / up 1 k0", ("k0", "s4"));
 }
+
+/// #1107: 名前で 1 つになった行のうち、 削除より前に作られた方だけを切り離して消す時も、 その名前は、 前にその名前だった別の行 (今は別の名前)
+/// へ広がる。
+#[test]
+fn a_delete_that_splits_a_bound_row_still_spreads_its_name() {
+    check_remade("spread-2735", "up 1 k2 / ren 1 k2->k1 / ren 1 k1->k2 / up 1 k1 / pull 2<-1 / del 2 k1 / up 3 k1", ("k1", "s6"));
+}
+
+/// #1107: 消えた行へ後から届いた名前は、 同じ名前で消えた別の行があっても、 その行へのより新しい削除で広がる。
+#[test]
+fn a_newer_delete_spreads_a_name_shared_by_two_dead_rows() {
+    let script = "up 3 k1 / up 1 k0 / del 1 k0 / ren 3 k1->k0 / pull 1<-3 / pull 2<-3 / del 2 k0 / up 2 k0 / del 1 k0";
+    for (who, rows) in answers("spread-2568", |p| play(p, script)) {
+        assert_eq!(rows, vec![], "{who}");
+    }
+}
+
+/// #1107: 消された名前で作られた行の作成が、 その行の後の改名より遅れて届く。 作り直した行に畳んだままにせず、 その行だけを消す。
+#[test]
+fn a_late_creation_under_a_deleted_name_does_not_stay_in_the_remade_row() {
+    let script = "up 3 k0 / up 1 k0 / del 3 k0 / up 3 k0 / ren 1 k0->k2 / ren 3 k0->k1 / pull 2<-1 / ren 2 k2->k0";
+    check_remade("late-3917", script, ("k1", "s3"));
+}
