@@ -4,14 +4,17 @@ use enchudb_schema::{ColumnDelta, SchemaError, TransactionalDatabase as Store, V
 struct Scratch(std::path::PathBuf);
 impl Scratch {
     fn new() -> Self {
+        // 時計が 1 us 刻みの OS (macOS) では、 続けて作ると同じ時刻になる。 process の中は連番で分ける
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         Self(std::env::temp_dir().join(format!(
-                "enchu-tx-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            )))
+            "enchu-tx-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        )))
     }
     fn start(&self) -> Store {
         let store = Store::create(&self.0, 1 << 20).unwrap();
