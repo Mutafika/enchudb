@@ -205,6 +205,37 @@ pub fn data_synced(file: &File, copy: SyncCopy) {
     EVENTS.fetch_add(1, Ordering::Relaxed);
 }
 
+/// A sealed copy of a segment has been synced in full. A sparse clone
+/// inherits pages without writing them through the normal msync hooks.
+/// Caller guarantees no concurrent writes until this snapshot is taken.
+pub fn sealed_file_synced(file: &File) -> io::Result<()> {
+    if !active() {
+        return Ok(());
+    }
+    let id = identity(file)?;
+    let len = file.metadata()?.len();
+    let mut guard = STATE.lock().unwrap();
+    let Some(st) = guard.as_mut() else { return Ok(()) };
+    let ps = st.page as u64;
+    let data = data_pages(file, len, ps);
+    let mut pages = Pages::new();
+    let mut buf = vec![0; st.page];
+    for p in 0..len.div_ceil(ps) {
+        if data.as_ref().is_some_and(|set| !set.contains(p)) {
+            continue;
+        }
+        let take = (len - p * ps).min(ps) as usize;
+        file.read_exact_at(&mut buf[..take], p * ps)?;
+        if buf[..take].iter().any(|&b| b != 0) {
+            buf[take..].fill(0);
+            pages.insert(p, Page { order: 0, bytes: buf.clone().into_boxed_slice() });
+        }
+    }
+    st.files.insert(id, pages);
+    EVENTS.fetch_add(1, Ordering::Relaxed);
+    Ok(())
+}
+
 /// file 全体の書き出しが済んだ (`sync_all` 成功)。 今の中身を全部控える (write で書く小さな
 /// file 用 — mmap した file はその書き出しを [`data_synced`] で控えること)。 書き手の fd は
 /// 書き込み専用のことがあるので、 中身は `path` を開き直して読む。

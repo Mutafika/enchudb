@@ -8,6 +8,9 @@ license-file = "LICENSE.md"
 authors = ["mutafika"]
 repository = "https://github.com/mutafika/enchudb"
 
+[features]
+crashsim = ["enchudb-engine/crashsim"]
+
 [dependencies]
 enchudb-oplog = { path = "../enchudb-oplog" }
 enchudb-engine = { path = "../enchudb-engine" }

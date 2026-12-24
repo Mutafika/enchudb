@@ -61,6 +61,13 @@
 //! 時に自動で復元、 himo_id も再 resolve される。 `Drop` で flush が呼ばれるので
 //! 手動 flush は不要 (明示的に呼びたい場合は `db.engine_mut().flush()`)。
 
+mod column_subscription;
+pub use column_subscription::{ColumnDelta, ColumnSubscription};
+#[cfg(unix)]
+mod transaction;
+#[cfg(unix)]
+pub use transaction::TransactionalDatabase;
+
 use enchudb_engine::{AnswerHandle, AnswerSpec, Engine, ValueType};
 /// #118: growable layout の全 knob を露出する options 型を re-export
 /// (`enchudb_schema::GrowableOptions` / `LeafScale` で使えるように)。
@@ -1737,9 +1744,9 @@ impl<'a> TableBuilder<'a> {
     ///   列の時計 + 1 の大きい方 (同じ ms に 2 回書くと、 時計が壁時計より少し先に出る)
     /// - 消した行を過去の答え (`where_eq`) から主キーで引き直すなら、 主キーの列にも `.history()` を付ける (消した行の今の値は無い)
     /// - 足すだけ (書かない build は宣言を外さない。 外すのは engine の `drop_history` = 履歴を捨てる)
-    /// - 付けられない列 (`build()` が `SchemaError::BadValue` を返す): Leaf の列、 sync する DB (`enable_sync`)、 語を回収する DB の
+    /// - 付けられない列 (`build()` が `SchemaError::BadValue` を返す): 語を回収する DB の
     ///   Tag の列、 packed / memory の DB、 readonly で開いた DB、 wasm
-    /// - 宣言のある DB は format v16 になり、 0.38 以前の binary は開かない (書き込みを履歴に足さないため)。 宣言を全部外して
+    /// - Leaf は本文を列ごとに別保存する (format v18)。通常の履歴は format v16、同期時は v17 になり、 0.38 以前の binary は開かない (書き込みを履歴に足さないため)。 宣言を全部外して
     ///   (engine の `drop_history`) 閉じると元の format に戻る
     pub fn history(mut self, col: &str) -> Self {
         self.history.push(col.to_string());
@@ -2051,16 +2058,13 @@ fn sync_marks(eng: &Engine, t: &TableInner, marks: &[String]) -> Result<(), Sche
     Ok(())
 }
 
-/// `history` (列の名前) を検査する: 列があること、 Leaf でないこと、 同じ列を 2 度書かないこと。
+/// `history` (列の名前) を検査する: 列があること、 同じ列を 2 度書かないこと。
 fn check_history(cols: &[(String, ColumnType)], history: &[String]) -> Result<Vec<String>, SchemaError> {
     let mut out: Vec<String> = Vec::with_capacity(history.len());
     for m in history {
-        let Some((name, ty)) = cols.iter().find(|(n, _)| n.eq_ignore_ascii_case(m)) else {
+        let Some((name, _)) = cols.iter().find(|(n, _)| n.eq_ignore_ascii_case(m)) else {
             return Err(SchemaError::BadValue(format!("history on {m:?}: no such column")));
         };
-        if *ty == ColumnType::Leaf {
-            return Err(SchemaError::BadValue(format!("history on {m:?}: a Leaf column does not take history")));
-        }
         if out.iter().any(|o| o == name) {
             return Err(SchemaError::BadValue(format!("history: column {m:?} written twice")));
         }
@@ -2444,13 +2448,15 @@ impl<'a> RowBuilder<'a> {
             (None, Some(row)) => row,
             (None, None) => eng.write_row(eid),
         };
-        for (cd, v) in resolved {
-            if let Err(e) = tie_value(eng, eid, cd, v) {
-                // #316: 新しい row を書きかけで残さない (既存 row の upsert は書けた列までが残る)
-                if target_eid.is_none() {
+        if target_eid.is_some() {
+            write_existing(eng, eid, resolved)?;
+        } else {
+            for (cd, v) in resolved {
+                if let Err(e) = tie_value(eng, eid, cd, v) {
+                    // #316: 新しい row を書きかけで残さない
                     eng.delete(eid);
+                    return Err(e);
                 }
-                return Err(e);
             }
         }
         Ok(eid)
@@ -7527,13 +7533,15 @@ fn hist_err(col: &str, e: enchudb_engine::history::HistError) -> TemporalError {
 }
 
 /// 履歴の値 (列の型の生の数) → `Value`。
-fn hist_value(eng: &Engine, cd: &ColumnInner, raw: u64) -> Value {
-    match cd.ty {
+fn hist_value(eng: &Engine, cd: &ColumnInner, raw: u64) -> Result<Value, SchemaError> {
+    Ok(match cd.ty {
         ColumnType::Number => Value::Number(raw as i64),
         ColumnType::BigInt => Value::Number(big_val(raw)),
         ColumnType::Ref => Value::Ref(eng.ref_eid(raw)),
-        ColumnType::Tag | ColumnType::Leaf => Value::Text(String::from_utf8_lossy(eng.vocab_text(raw as u32)).into_owned()),
-    }
+        ColumnType::Tag => Value::Text(String::from_utf8_lossy(eng.vocab_text(raw as u32)).into_owned()),
+        ColumnType::Leaf => Value::Text(String::from_utf8(eng.history_leaf_bytes(cd.himo_id, raw)
+            .map_err(|e| SchemaError::Io(e.to_string()))?).map_err(|e| SchemaError::Parse(e.to_string()))?),
+    })
 }
 
 /// [`Table::for_system_time_as_of`] の時点。
@@ -7549,7 +7557,7 @@ impl<'a> AsOf<'a> {
         let cd = hist_col(self.table, col)?;
         let eng = self.db.engine();
         let at = eng.value_at(eid, &cd.himo_name, self.t).map_err(|e| hist_err(col, e))?;
-        Ok(at.value.map(|v| hist_value(eng, cd, v)))
+        Ok(at.value.map(|v| hist_value(eng, cd, v)).transpose()?)
     }
 
     /// いくつもの列 (どれも履歴を宣言した列)。
@@ -7562,7 +7570,12 @@ impl<'a> AsOf<'a> {
     pub fn where_eq<V: Into<Value>>(&self, col: &str, val: V) -> Result<Vec<EntityId>, TemporalError> {
         let cd = hist_col(self.table, col)?;
         let eng = self.db.engine();
-        let raw = value_to_raw_for_query(eng, cd, &val.into())?;
+        let val = val.into();
+        let raw = match (cd.ty, &val) {
+            (ColumnType::Leaf, Value::Text(s)) => eng.history_leaf_key(cd.himo_id, s.as_bytes())
+                .map_err(|e| SchemaError::Io(e.to_string()))?.unwrap_or(u64::MAX),
+            _ => value_to_raw_for_query(eng, cd, &val)?,
+        };
         if raw == u64::MAX {
             // 辞書に無い語 (どの時点にも無い)。 時点が始まりより前かは見る
             let h = eng.history_starts_at(&cd.himo_name).map_err(|e| hist_err(col, e))?;
@@ -7614,7 +7627,7 @@ impl<'a> SystemTimeRange<'a> {
             };
             if after_from && before_to {
                 out.push(RowVersion {
-                    value: c.value.map(|v| hist_value(eng, cd, v)),
+                    value: c.value.map(|v| hist_value(eng, cd, v)).transpose()?,
                     sys_start_ms: start,
                     sys_end_ms: end,
                     deleted: c.deleted,
@@ -7708,16 +7721,33 @@ impl<'a> EntityUpdate<'a> {
         self
     }
     pub fn commit(self) -> Result<(), SchemaError> {
+        self.commit_checked(None).map(|_| ())
+    }
+
+    /// 同じ writer 内で、行を握ったまま期待値と比較して更新する。値がない・違う時は
+    /// Ok(false)、更新できたら Ok(true)。未知の列、型違い、削除済みの行、書き込みの失敗は Err。
+    /// 期待値に Null は使えない。別の peer との排他や複数列のクラッシュ時の原子性は保証しない。
+    pub fn commit_if_eq(self, col: &str, expected: impl Into<Value>) -> Result<bool, SchemaError> {
+        let cd = self.table.col_ref(col).get()?;
+        let expected = expected.into();
+        self.commit_checked(Some((cd, expected)))
+    }
+
+    fn commit_checked(self, condition: Option<(&ColumnInner, Value)>) -> Result<bool, SchemaError> {
         let eng = self.db.engine();
+        for (col, _) in &self.values {
+            col.get()?;
+        }
         // #601: 名前を書き換えるなら、 別の生きた行が既にその名前なら断る (名前が同じなら同じデッキ)。 確かめと書き込みは名前の
         // lock で並べる (insert / upsert と同じ lock)
         let pk = self.table.pk.map(|i| &self.table.cols[i]).and_then(|pc| {
-            self.values.iter().rev().find(|(c, _)| matches!(c, ColRef::Known(k) if k.name == pc.name)).map(|(_, v)| (pc, v))
+            self.values.iter().enumerate().rev().find_map(|(i, (c, v))| {
+                matches!(c, ColRef::Known(k) if k.himo_id == pc.himo_id).then_some((i, pc, v))
+            })
         });
-        let _name_guard = pk.map(|(_, v)| self.table.name_locks.lock(v));
-        if let Some((pc, v)) = pk
-            && !matches!(v, Value::Null)
-        {
+        let _name_guard = pk.map(|(_, _, v)| self.table.name_locks.lock(v));
+        let mut new_name = None;
+        if let Some((i, pc, v)) = pk {
             let raw = value_to_raw_for_query(eng, pc, v)?;
             if raw != u64::MAX {
                 eng.rebuild();
@@ -7727,6 +7757,7 @@ impl<'a> EntityUpdate<'a> {
                     return Err(SchemaError::DuplicatePk);
                 }
             }
+            new_name = Some((i, pc.himo_id, raw));
         }
         // #206: 行の列を 1 回の書き込みとして書く (read_consistent に途中の組を見せない)
         let _row = eng.write_row(self.eid);
@@ -7739,23 +7770,67 @@ impl<'a> EntityUpdate<'a> {
                 self.table.name, self.eid
             )));
         }
-        let name = self.table.pk.map(|i| &self.table.cols[i]);
-        for (col, v) in &self.values {
-            let cd = col.get()?;
-            // #581: 名前を今と同じ値で書くのは書かない (名前の版数 = その名前になった時刻を保つ)
-            if let Some(nc) = name
-                && cd.name == nc.name
-                && !matches!(v, Value::Null)
-                && let Ok(raw) = value_to_raw_for_query(eng, cd, v)
-                && raw != u64::MAX
-                && eng.get_by_id(self.eid, cd.himo_id) == Some(raw)
-            {
-                continue;
+        if let Some((cd, expected)) = condition {
+            // Tag の辞書番号と Ref の行き先も、行を握ってから解決する。Leaf は値の bytes で比べる。
+            let raw = value_to_raw_for_query(eng, cd, &expected)?;
+            let matches = match (cd.ty, &expected) {
+                (ColumnType::Leaf, Value::Text(s)) => eng.get_text_owned(self.eid, &cd.himo_name).as_deref() == Some(s.as_bytes()),
+                _ => raw != u64::MAX && eng.get_by_id(self.eid, cd.himo_id) == Some(raw),
+            };
+            if !matches {
+                return Ok(false);
             }
-            tie_value(eng, self.eid, cd, v)?;
         }
-        Ok(())
+        // #715: 検査し、lock した最後の名前だけを書く。途中の名前は WAL にも載せない。
+        // #581: 名前が同じなら、名前になった時刻を保つ。
+        let write_name = new_name.and_then(|(i, hid, raw)| {
+            (raw == u64::MAX || eng.get_by_id(self.eid, hid) != Some(raw)).then_some(i)
+        });
+        let resolved = self.values.iter().enumerate().filter_map(|(i, (col, v))| {
+            let cd = col.get().ok()?;
+            if new_name.is_some_and(|(_, hid, _)| cd.himo_id == hid) && Some(i) != write_name {
+                return None;
+            }
+            Some((cd, v))
+        });
+        write_existing(eng, self.eid, resolved)?;
+        Ok(true)
     }
+}
+
+/// 呼び手は行の lock を保持する。列の準備が全部通るまで cell・WAL・購読を変えない。
+/// WAL の書き出し自体が途中で失敗した場合は、既に書いた列を巻き戻せない。
+fn write_existing<'a>(
+    eng: &Engine, eid: EntityId, values: impl Iterator<Item = (&'a ColumnInner, &'a Value)> + Clone,
+) -> Result<(), SchemaError> {
+    let mut probe = values.clone();
+    let Some((first, value)) = probe.next() else { return Ok(()) };
+    if probe.next().is_none() {
+        return tie_value(eng, eid, first, value);
+    }
+
+    // 不正な値なら辞書にも文字列を足さない。
+    for (cd, v) in values.clone() {
+        if !matches!((cd.ty, v), (ColumnType::Tag | ColumnType::Leaf, Value::Text(_))) {
+            let raw = value_to_raw_for_query(eng, cd, v)?;
+            eng.prepare_update_cell(eid, cd.himo_id, raw)?;
+        }
+    }
+    let mut text = Vec::new();
+    for (cd, v) in values.clone() {
+        if let Value::Text(s) = v {
+            text.push(eng.prepare_update_text(eid, cd.himo_id, s)?);
+        }
+    }
+    let mut text = text.into_iter();
+    for (cd, v) in values {
+        if matches!(v, Value::Text(_)) {
+            text.next().expect("one reservation per text column").publish()?;
+        } else {
+            tie_value(eng, eid, cd, v)?;
+        }
+    }
+    Ok(())
 }
 
 // ─────────────────────────── helpers ───────────────────────────

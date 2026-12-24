@@ -268,3 +268,63 @@ fn a_sync_db_takes_history_and_its_now_waits_for_the_peers() {
     drop(db);
     let _ = std::fs::remove_dir_all(&path);
 }
+
+#[test]
+fn leaf_history_after_slot_reuse_and_delete() {
+    let path = tmp("leaf");
+    let mut db = Database::create(&path).unwrap();
+    db.table("task").number("id").leaf("memo").primary_key("id").build().unwrap();
+    let a = db.get_table("task").unwrap().insert().set("id", 1).set("memo", "最初").commit().unwrap();
+    db.table("task").number("id").leaf("memo").primary_key("id").history("memo").build().unwrap();
+    let t = db.get_table("task").unwrap();
+    let first = tick();
+    t.entity(a).set("memo", "").commit().unwrap();
+    let second = tick();
+    for n in 0..8 {
+        t.entity(a).set("memo", format!("memo {n}")).commit().unwrap();
+    }
+    t.entity(a).delete().unwrap();
+    drop(db);
+    let db = Database::open(&path).unwrap();
+    let t = db.get_table("task").unwrap();
+    assert_eq!(t.for_system_time_as_of(first).get(a, "memo").unwrap(), text("最初"));
+    assert_eq!(t.for_system_time_as_of(second).get(a, "memo").unwrap(), text(""));
+    assert_eq!(t.for_system_time_as_of(first).where_eq("memo", "最初").unwrap(), vec![a]);
+    assert_eq!(t.for_system_time_as_of(first).count_eq("memo", "memo 4").unwrap(), 0);
+    let versions = t.for_system_time_all().versions(a, "memo").unwrap();
+    assert_eq!(versions[6].value, text("memo 4"));
+    assert!(versions.last().unwrap().deleted);
+    drop(db);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[test]
+fn leaf_history_replay_after_exit() {
+    if let Ok(path) = std::env::var("ENCHU_LEAF_CHILD") {
+        let db = Database::open_with_oplog(&path, 16 << 20).unwrap();
+        let t = db.get_table("task").unwrap();
+        let a = t.insert().set("id", 42).set("memo", "one").commit().unwrap();
+        t.entity(a).set("memo", "two").commit().unwrap();
+        t.entity(a).set("memo", "three").commit().unwrap();
+        db.engine().oplog_sync().unwrap();
+        std::process::exit(42);
+    }
+    let path = tmp("leaf_wal");
+    let mut db = Database::create_with_capacity(&path, 65536).unwrap();
+    db.table("task").number("id").leaf("memo").history("memo").build().unwrap();
+    drop(db);
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "leaf_history_replay_after_exit"])
+        .env("ENCHU_LEAF_CHILD", &path)
+        .status().unwrap();
+    assert_eq!(status.code(), Some(42));
+    for _ in 0..2 {
+        let db = Database::open_with_oplog(&path, 16 << 20).unwrap();
+        let t = db.get_table("task").unwrap();
+        let a = t.where_eq("id", 42).find().unwrap()[0];
+        let versions = t.for_system_time_all().versions(a, "memo").unwrap();
+        let values: Vec<_> = versions.into_iter().map(|v| v.value).collect();
+        assert_eq!(values, [text("one"), text("two"), text("three")]);
+    }
+    let _ = std::fs::remove_dir_all(path);
+}

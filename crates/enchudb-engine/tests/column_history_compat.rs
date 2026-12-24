@@ -261,3 +261,27 @@ fn snapshot_beside_a_writer() {
         assert_eq!(top, cell, "行 {e:#x}: 写し先の履歴の最新 = cell");
     }
 }
+
+#[test]
+fn leaf_history_blocks_older_writers_and_cleans_up() {
+    let s = Scratch::new("leaf_version");
+    let p = s.db();
+    let mut eng = Engine::create_with_capacity(p.to_str().unwrap(), 65536).unwrap();
+    eng.define_table("t", 64).unwrap();
+    let hid = eng.define_himo_in("t", "body", ValueType::Leaf, 0).unwrap();
+    eng.flush().unwrap();
+    eng.persist_tables().unwrap();
+    let (before, _) = header_version(&p);
+    eng.declare_history("t.body").unwrap();
+    assert_eq!(header_version(&p), (18, before));
+    let id = eng.entity_in("t").unwrap();
+    eng.tie_text_to(id, "t.body", "first");
+    let archive = p.join("hist").join(format!("{hid:04}.leaf"));
+    assert!(archive.is_dir());
+    drop(eng);
+    let eng = reopen(&p);
+    assert_eq!(header_version(&p), (18, before));
+    assert_eq!(eng.drop_history("t.body"), Ok(true));
+    assert_eq!(header_version(&p), (before, 0));
+    assert!(!archive.exists());
+}
