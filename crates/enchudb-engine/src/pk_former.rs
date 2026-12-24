@@ -146,7 +146,7 @@ fn put_late(names: &mut Vec<Name>, himo: u16, key: &[u8], at: enchudb_oplog::Hlc
 }
 
 /// 名前の書き込みの単位 (#1096): 束ねた行の identity 1 つ、 束ねていない行は行で 1 つ。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct NameUnit {
     pub(crate) slot: u32,
     /// 束ねた identity (束ねていない行は None)

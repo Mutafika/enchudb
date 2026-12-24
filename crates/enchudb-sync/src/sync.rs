@@ -2041,12 +2041,14 @@ impl Syncer {
     /// (呼び手は record を当てずに再配送させる)。
     fn bind_by_primary_key(
         &self,
-        rec: &WireRecord,
+        idx: usize,
         batch: &[WireRecord],
         pk_ties: &std::collections::HashMap<enchudb_oplog::EntityId, usize>,
+        deletes: &[usize],
         dying: &std::collections::HashMap<enchudb_oplog::EntityId, Hlc>,
         admits: impl Fn(&WireRecord) -> bool,
     ) -> Result<Option<enchudb_oplog::EntityId>, RemoteApply> {
+        let rec = &batch[idx];
         let rec = match &rec.op {
             DecodedOp::Tie { himo_id, .. } if self.engine.is_pk_himo(*himo_id) => rec,
             op => {
@@ -2055,6 +2057,11 @@ impl Syncer {
                 let pk = &batch[at];
                 // 写像を先に見る (行の 2 件目からは写像があるので、 PK Tie の署名を確かめ直さない)
                 if self.engine.resolve_remote_eid_existing(row).is_some() || !admits(pk) {
+                    return Ok(None);
+                }
+                // #1113: 名前までの間に削除があれば、 先回りして束ねない (名前が当たった時に畳む)。 前は、 削除で消える行に、 削除より後の名前で
+                // 束ねた。 名前をまだ書いていない identity が居ると、 削除で消える identity を名前の時刻で分けられず、 残るはずの物まで消した
+                if deletes.get(deletes.partition_point(|&d| d < idx)).is_some_and(|&d| d < at) {
                     return Ok(None);
                 }
                 pk
@@ -2291,6 +2298,8 @@ impl Syncer {
                 _ => None,
             })
             .collect();
+        let deletes: Vec<usize> =
+            records.iter().enumerate().filter(|(_, r)| matches!(r.op, DecodedOp::Delete { .. })).map(|(i, _)| i).collect();
         // #754 (中継だけ): 書き手ごとの、 容量で断った record の HLC の最小。 その後ろは当てずに飛ばす
         let hold_behind_refused = relay_accepted.is_some();
         // 中継だけ: この batch で名前の行に束ねた / 払い出した entity
@@ -2314,7 +2323,7 @@ impl Syncer {
             // 束ねに使う名前のカードは、 この batch で当たる物だけ (断った物と、 その後ろで飛ばす物は使わない)
             // #970 (PR #977 の読み直し 4 の [1]): 束ねが空きの不足で断られた (払い出せない / 一緒に消す行の切り離しが払い出せない) なら
             // 当てずに再配送させる
-            let bound = self.bind_by_primary_key(rec, records, &pk_ties, &dying, |r| rejects(r).is_none() && !behind_refused(r));
+            let bound = self.bind_by_primary_key(idx, records, &pk_ties, &deletes, &dying, |r| rejects(r).is_none() && !behind_refused(r));
             if relay_accepted.is_some()
                 && matches!(bound, Ok(Some(_)))
                 && let Some(row) = Self::row_of(&rec.op)
@@ -2526,12 +2535,17 @@ impl Syncer {
                 // request17 step 5: LWW / tombstone の判定は engine (`set_cell`) の
                 // 内側だけ。 ここで判定して別関数で適用する形は、 呼び忘れれば黙って
                 // 壊れる (実際 ローカル write 経路がそうなっていた = #154/#160 の根)。
+                // #1113: 当ててからカードを積むまで行を握る
+                let Some(held) = self.engine.hold_remote_row(*eid, local_eid) else {
+                    return self.apply_one(store, rec, None, dying); // 引いた後に付け替わった: 引き直す
+                };
                 let r = ApplyResult::from(self.engine.remote_tie_apply_at(local_eid, row, *himo_id, value, rec.hlc));
                 // #917: その行がもう場所に居ない (引いた後に消えて使い回された) なら、 消えた行宛ての record。 入口からもう一度通す
                 // (引く前に消えていた時と同じ扱い): 自分の行は入口の照合で必ず返る。 他の peer の行は、 使い回す道が写像を場所を生かす
                 // 前に外す (#925 の C2) ので、 写像の無い行として引き直す (#166 の退避で死んだ場所 → 消えた行への改名の名前の扱い、
                 // #925 の [B3]。 前は何もせずに捨て、 名前がその行の削除の時刻に消した名前にならなかった)
                 if r == ApplyResult::SkippedOlder && !self.engine.remote_row_holds(local_eid, row) {
+                    drop(held);
                     return self.apply_one(store, rec, None, dying);
                 }
                 // 列の履歴 (sync する DB): 当たらなかった書き込みが消えた行宛てで削除より前なら、 その行の鎖へ
@@ -2541,11 +2555,24 @@ impl Syncer {
                 // 当てた後に (LWW で負けても) 束ねた identity のカードと名前の年表に積む (最初の改名は、 当てる前のカードから
                 // 年表を作る)
                 self.engine.note_bound_write(local_eid, *eid, *himo_id, Some(value), rec.hlc);
+                drop(held);
                 self.engine.note_name_write(local_eid, *eid, *himo_id, value, rec.hlc);
                 // #1107: 名前を年表に載せた時に、 同じ時刻に同じ名前だった別の行へ畳まれることがある。 下の名前の削除の確かめは畳んだ先の行で見る
                 // (前は畳んで無くなった行を見て何もせず、 消されたデッキの一員が、 作り直した行に混ざったまま残った)
+                // #1113: 改名で切り離した時は、 名前の削除を確かめる前に名前の時刻で揃える。 切り離しは改名の前の名前だけで分けるので、 別の名前で
+                // 束なっていた identity も仮に付いて来る。 前は揃える前に名前の削除を当て、 付いて来ただけの identity まで消した
+                let split = split.is_some();
+                if split
+                    && let Some(e) = self.engine.resolve_remote_eid_existing(*eid)
+                    && let Err(refused) = self.engine.settle_names(e, *himo_id)
+                {
+                    return if r == ApplyResult::Applied { ApplyResult::AppliedRedeliver } else { ApplyResult::from(refused) };
+                }
                 let (local_eid, row) = match self.engine.resolve_remote_eid_existing(*eid) {
-                    Some(e) if self.engine.is_pk_himo(*himo_id) && !self.engine.is_live_unchecked(local_eid) && self.engine.is_live_unchecked(e) => {
+                    Some(e)
+                        if self.engine.is_pk_himo(*himo_id)
+                            && (split || !self.engine.is_live_unchecked(local_eid) && self.engine.is_live_unchecked(e)) =>
+                    {
                         (e, self.engine.remote_row_of(*eid, e))
                     }
                     _ => (local_eid, row),
@@ -2595,7 +2622,7 @@ impl Syncer {
                 // 時刻で切り離す。 ただし改名で切り離した時は揃える: 切り離しは改名の前の名前だけで分けるので、 別の名前で束なった
                 // identity が消える側に付いて行き、 削除の道連れになった)
                 if self.engine.is_pk_himo(*himo_id)
-                    && (split.is_some() || !dying.contains_key(eid))
+                    && (split || !dying.contains_key(eid))
                     && let Some(e) = self.engine.resolve_remote_eid_existing(*eid)
                     && let Err(refused) = self.engine.settle_names(e, *himo_id)
                 {
@@ -2635,10 +2662,15 @@ impl Syncer {
                 // lock の下で確かめる。 引いた直後の lock の外の確かめは、 lock の下と同じ事を見るので置かない = 読み直し [P]
                 #[cfg(test)]
                 apply_hook::call();
+                // #1113: 当ててからカードを積むまで行を握る
+                let Some(held) = self.engine.hold_remote_row(*eid, local_eid) else {
+                    return self.apply_one(store, rec, None, dying); // 引いた後に付け替わった: 引き直す
+                };
                 let r = ApplyResult::from(self.engine.remote_tie_apply_at(local_eid, row, *himo_id, value, rec.hlc));
                 // #1034 の読み直し [F1]: その行がもう場所に居ない (引いた後に消えて使い回された / 写像が別の場所へ付け替わった) なら、
                 // 入口からもう一度 (Tie と同じ)
                 if self.gone_after_resolve(r, local_eid, row) {
+                    drop(held);
                     return self.apply_one(store, rec, None, dying);
                 }
                 if r == ApplyResult::SkippedOlder && self.engine.hist_wants(*himo_id) && !self.engine.is_live_unchecked(local_eid) {
@@ -2646,6 +2678,7 @@ impl Syncer {
                 }
                 // #928 の読み直し [5]: 束ねた identity のカードは当てた後に積む (Tie と同じ)
                 self.engine.note_bound_write(local_eid, *eid, *himo_id, Some(value as u64), rec.hlc);
+                drop(held);
                 r
             }
             DecodedOp::Untie { eid, himo_id } => {
@@ -2664,9 +2697,14 @@ impl Syncer {
                 let row = self.engine.remote_row_of(*eid, local_eid);
                 #[cfg(test)]
                 apply_hook::call();
+                // #1113: 当ててからカードを積むまで行を握る
+                let Some(held) = self.engine.hold_remote_row(*eid, local_eid) else {
+                    return self.apply_one(store, rec, None, dying); // 引いた後に付け替わった: 引き直す
+                };
                 let r = ApplyResult::from_lww(self.engine.remote_untie_apply_at(local_eid, row, *himo_id, rec.hlc));
                 // #1034 の読み直し [F1]: TieRef と同じ
                 if self.gone_after_resolve(r, local_eid, row) {
+                    drop(held);
                     return self.apply_one(store, rec, None, dying);
                 }
                 if r == ApplyResult::SkippedOlder && self.engine.hist_wants(*himo_id) && !self.engine.is_live_unchecked(local_eid) {
@@ -2674,6 +2712,7 @@ impl Syncer {
                 }
                 // #928 の読み直し [5]: カードは当てた後に (TieRef と同じ)
                 self.engine.note_bound_write(local_eid, *eid, *himo_id, None, rec.hlc);
+                drop(held);
                 r
             }
             DecodedOp::Delete { eid } => {
@@ -2718,9 +2757,14 @@ impl Syncer {
                 // #917: 当てる行は上で引いた直後に取った物。 lock の下で確かめる (読み直し [P])
                 #[cfg(test)]
                 apply_hook::call();
+                // #1113: 当ててからカードを積むまで行を握る
+                let Some(held) = self.engine.hold_remote_row(*eid, local_eid) else {
+                    return self.apply_one(store, rec, None, dying); // 引いた後に付け替わった: 引き直す
+                };
                 let r = ApplyResult::from(self.engine.remote_tie_apply_at(local_eid, row, local_hid, value, rec.hlc));
                 // #1034 の読み直し [F1]: TieRef と同じ
                 if self.gone_after_resolve(r, local_eid, row) {
+                    drop(held);
                     return self.apply_one(store, rec, None, dying);
                 }
                 if r == ApplyResult::SkippedOlder && self.engine.hist_wants(local_hid) && !self.engine.is_live_unchecked(local_eid) {
@@ -2728,6 +2772,7 @@ impl Syncer {
                 }
                 // #928 の読み直し [5]: カードは当てた後に (TieRef と同じ)
                 self.engine.note_bound_write(local_eid, *eid, local_hid, Some(value), rec.hlc);
+                drop(held);
                 r
             }
             DecodedOp::TieLeaf { eid, himo_name, himo_kind, bytes } => {
@@ -2748,9 +2793,14 @@ impl Syncer {
                 let row = self.engine.remote_row_of(*eid, local_eid);
                 #[cfg(test)]
                 apply_hook::call();
+                // #1113: 当ててからカードを積むまで行を握る
+                let Some(held) = self.engine.hold_remote_row(*eid, local_eid) else {
+                    return self.apply_one(store, rec, None, dying); // 引いた後に付け替わった: 引き直す
+                };
                 let r = ApplyResult::from(self.engine.remote_tieleaf_apply_at(local_eid, row, local_hid, bytes, rec.hlc));
                 // #1034 の読み直し [F1]: TieRef と同じ
                 if self.gone_after_resolve(r, local_eid, row) {
+                    drop(held);
                     return self.apply_one(store, rec, None, dying);
                 }
                 // #928 の読み直し [5]: カードは当てた後に (TieRef と同じ)
@@ -2758,6 +2808,7 @@ impl Syncer {
                     self.engine.hist_note_unapplied_leaf(*eid, local_hid, bytes, rec.hlc);
                 }
                 self.engine.note_bound_leaf(local_eid, *eid, local_hid, bytes, rec.hlc);
+                drop(held);
                 r
             }
             DecodedOp::Content { eid, key, data } => {
@@ -3576,6 +3627,31 @@ mod tests {
         assert_ne!(eng.deleted_primary_key_count(), 0, "前提: 名前 7 の削除を覚えている");
         assert!(eng.is_live(m), "束ねた行への名前の削除 (#513) が、 L を引いた後に場所を使い回した M を消した");
         assert_eq!(eng.get(m, "t.v"), Some(1));
+    }
+
+    /// #1113: 1 行に束ねた peer 2 の行 F1・F2 のうち、 F2 宛ての書き込みの行を引いた後・行の lock の前に、 別の書き手が F1 と F2 を切り離す。
+    /// 書き込みは F2 の新しい行に当たる (F1 の行には書かない)。
+    ///
+    /// falsify: `hold_remote_row` の付け替わったかの確かめを外すと、 F1 の行の列が変わる。
+    #[test]
+    fn a_write_follows_its_row_when_split_off_after_resolving() {
+        let (_rm, eng, syncer) = reuse_engine("i1113mv", true);
+        let (k, v) = (eng.himo_id("t.k").unwrap() as u16, eng.himo_id("t.v").unwrap() as u16);
+        let at = |wall| Hlc { wall, logical: 0, peer: 2 };
+        let (f1, f2) = (enchudb_oplog::make_eid(2, 5), enchudb_oplog::make_eid(2, 6));
+        let tie = |t, eid, himo_id, value| WireRecord::unsigned(at(t), 2, DecodedOp::Tie { eid, himo_id, value });
+        syncer.apply_records(&[tie(1_000, f1, k, 7), tie(3_000, f2, k, 7)]);
+        let row = eng.resolve_remote_eid_existing(f1).unwrap();
+        assert_eq!(eng.resolve_remote_eid_existing(f2), Some(row), "前提: 同じ名前の 2 行を 1 行に束ねた");
+        let e = eng.clone();
+        apply_hook::set(move || {
+            // F1 は F2 が作られる前に改名していた
+            assert!(e.split_for_rename(row, f1, k, 8, at(2_000)).unwrap().is_some(), "前提: 切り離した");
+        });
+        syncer.apply_records(&[tie(4_000, f2, v, 42)]);
+        let (r1, r2) = (eng.resolve_remote_eid_existing(f1).unwrap(), eng.resolve_remote_eid_existing(f2).unwrap());
+        assert_ne!(r1, r2, "前提: 割り込み点を通った");
+        assert_eq!((eng.get(r1, "t.v"), eng.get(r2, "t.v")), (None, Some(42)), "切り離した後の書き込みが、 別の identity の行に当たった");
     }
 
     /// 読み直し [B5] (#921 と #922 の組): peer 2 の、 自分の行 X 宛ての名前の書き込み (改名 8) を引いた後・行の lock の前に、 アプリが X を
