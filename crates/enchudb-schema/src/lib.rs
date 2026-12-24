@@ -2367,6 +2367,8 @@ impl<'a> RowBuilder<'a> {
         let name_set = pk_col.and_then(|pc| resolved.clone().rfind(|(c, _)| c.himo_id == pc.himo_id));
         let pk_value = name_set.map(|(_, v)| v).filter(|v| !matches!(v, Value::Null));
         let _name_guard = pk_value.map(|v| self.table.name_locks.lock(v));
+        // #1113: 名前を確かめる前に読む (受信は名前の lock を取らない。 書いた後に `fold_after_local_name` で比べる)
+        let received = eng.received_names();
         // #701: 当たった行は、 行の lock を握ってから 「まだ生きていて、 まだその名前か」 を確かめ直す。 delete は名前の lock を
         // 取らない (行の lock だけ) ので、 名前で引いてから行を握るまでの間に行が消えうる。 確かめずに書くと、 当たった行には名前の
         // カードを書かない (#581) ので、 消えた行に名前以外の列だけが乗って名前の無い行が残った。 消えた eid が別の insert に
@@ -2457,6 +2459,10 @@ impl<'a> RowBuilder<'a> {
                     eng.delete(eid);
                     return Err(e);
                 }
+            }
+            drop(_row);
+            if let Some(hid) = name_hid {
+                eng.fold_after_local_name(eid, hid, received);
             }
         }
         Ok(eid)
@@ -7746,6 +7752,8 @@ impl<'a> EntityUpdate<'a> {
             })
         });
         let _name_guard = pk.map(|(_, _, v)| self.table.name_locks.lock(v));
+        // #1113: 名前を確かめる前に読む (insert と同じ)
+        let received = eng.received_names();
         let mut new_name = None;
         if let Some((i, pc, v)) = pk {
             let raw = value_to_raw_for_query(eng, pc, v)?;
@@ -7794,6 +7802,10 @@ impl<'a> EntityUpdate<'a> {
             Some((cd, v))
         });
         write_existing(eng, self.eid, resolved)?;
+        drop(_row);
+        if let (Some(_), Some((_, hid, _))) = (write_name, new_name) {
+            eng.fold_after_local_name(self.eid, hid, received);
+        }
         Ok(true)
     }
 }
