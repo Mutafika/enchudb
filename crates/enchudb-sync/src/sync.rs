@@ -2129,10 +2129,9 @@ impl Syncer {
             // 削除優先 (2026-10-21): この entity が消えた時刻 (作成より先に届いた削除 / 作成より後のその主キーの削除) と、 この batch の
             // 後ろで消える時刻。 消える entity を、 その削除より後に作られた行 (消したのを見て足し直した行) に束ねると、 足し直した行まで
             // 消える (届く順で答えが割れる)
-            let dead_at = self
-                .engine
-                .deleted_before_create(*eid)
-                .or_else(|| self.engine.name_deleted_at(*himo_id, PkValue::Local(local_value)).filter(|&t| t > created));
+            let direct = self.engine.deleted_before_create(*eid);
+            let dead_at =
+                direct.or_else(|| self.engine.name_death_of_write(*himo_id, PkValue::Local(local_value), created, None));
             if let (Some(l), Some(t)) = (existing, dead_at.or_else(|| dying.get(eid).copied())) {
                 // #614: 改名した行は、 その名前を持ち始めた時刻で見る (名前の cell の版数は、 後の改名の版数)
                 if created > t || self.engine.name_held_from(l, *himo_id, local_value) > t {
@@ -2147,9 +2146,12 @@ impl Syncer {
                     apply_hook::call();
                     // #970 (読み直し 4 の [1]): 一緒に消す行の切り離しが場所を払い出せなければ、 この record ごと再配送させる (消さずに
                     // 払い出すと、 消えるはずの行が残る)
-                    if self.engine.named_delete_apply_at_result(l, enchudb_oplog::eid_local(l), *himo_id, local_value, t)
-                        == RemoteApply::RejectedCapacity
-                    {
+                    let row = enchudb_oplog::eid_local(l);
+                    let r = match direct {
+                        Some(_) => self.engine.named_delete_apply_of_unborn(l, row, *himo_id, local_value, created, t),
+                        None => self.engine.named_delete_apply_at_result(l, row, *himo_id, local_value),
+                    };
+                    if r == RemoteApply::RejectedCapacity {
                         return Err(RemoteApply::RejectedCapacity);
                     }
                     return reserve();
@@ -2583,12 +2585,12 @@ impl Syncer {
                     // (その名前で作られた / 改名した時点で、 消されたデッキの一員)。 名前の書き込みより先に他の列が別の配りで
                     // 届いて slot を払い出していると、 束ねの時の確かめ (`bind_by_primary_key`) を通らないので、 ここで見る。
                     // 消える行は畳まない (畳むと、 削除の後に作られた同じ名前の行まで巻き込む)
-                    match self.engine.name_deleted_at(*himo_id, PkValue::Local(value)) {
-                        Some(t) if t > rec.hlc => {
+                    match self.engine.name_death_of_write(*himo_id, PkValue::Local(value), rec.hlc, Some((local_eid, *eid))) {
+                        Some(_) => {
                             // #970 (読み直し 4 の [1]): 切り離しが場所を払い出せなければ、 この record を再配送させる (届き直すと同じ名前の
                             // 書き込みとして下の #614 の確かめが消し直す)。 読み直し 5 の [B]: 名前の書き込みは当たっている = `AppliedRedeliver`
                             // (中継は載せる。 前は `RejectedCapacity` で、 ホストでない中継が配らなかった)
-                            if self.engine.named_delete_apply_at_result(local_eid, row, *himo_id, value, t) == RemoteApply::RejectedCapacity {
+                            if self.engine.named_delete_apply_at_result(local_eid, row, *himo_id, value) == RemoteApply::RejectedCapacity {
                                 return ApplyResult::AppliedRedeliver;
                             }
                         }
@@ -2610,10 +2612,9 @@ impl Syncer {
                     // #614: 生きた行への、 今の名前より古い名前の書き込み (後の改名を先に受けた)。 その名前がこの書き込みより後に
                     // 消されていれば、 この行はその時刻にその名前だった = 消されたデッキの一員 (当たった名前の書き込みと同じ確かめ。
                     // 書き込みを順に受けた peer では、 作成を当てた時か束ねた時に消している)
-                    if let Some(t) = self.engine.name_deleted_at(*himo_id, PkValue::Local(value))
-                        && t > rec.hlc
-                        && self.engine.is_live_unchecked(local_eid)
-                        && self.engine.named_delete_apply_at_result(local_eid, row, *himo_id, value, t) == RemoteApply::RejectedCapacity
+                    if self.engine.is_live_unchecked(local_eid)
+                        && self.engine.name_death_of_write(*himo_id, PkValue::Local(value), rec.hlc, Some((local_eid, *eid))).is_some()
+                        && self.engine.named_delete_apply_at_result(local_eid, row, *himo_id, value) == RemoteApply::RejectedCapacity
                     {
                         return ApplyResult::RejectedCapacity;
                     }

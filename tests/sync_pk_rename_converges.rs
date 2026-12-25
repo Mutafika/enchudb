@@ -1085,7 +1085,7 @@ fn a_write_to_a_row_gone_by_a_former_name_does_not_reach_the_remade_row() {
 /// へ広がる。
 #[test]
 fn a_delete_that_splits_a_bound_row_still_spreads_its_name() {
-    check_remade("spread-2735", "up 1 k2 / ren 1 k2->k1 / ren 1 k1->k2 / up 1 k1 / pull 2<-1 / del 2 k1 / up 3 k1", ("k1", "s6"));
+    check_remade("spread-2735", "up 1 k2 / ren 1 k2->k1 / ren 1 k1->k2 / up 2 k1 / del 2 k1 / up 3 k1", ("k1", "s5"));
 }
 
 /// #1107: 消えた行へ後から届いた名前は、 同じ名前で消えた別の行があっても、 その行へのより新しい削除で広がる。
@@ -1110,7 +1110,7 @@ fn a_late_creation_under_a_deleted_name_does_not_stay_in_the_remade_row() {
 fn a_delete_of_a_dead_bound_row_spreads_its_name_from_before_a_late_rename() {
     for (tag, script) in [
         ("dead-4630", "up 3 k1 / up 2 k1 / del 2 k1 / pull 1<-3 / ren 1 k1->k0 / up 2 k1 / del 1 k0"),
-        ("dead-4861", "up 3 k0 / up 2 k0 / pull 1<-3 / pull 3<-2 / del 1 k0 / ren 2 k0->k1 / up 2 k0 / del 2 k1"),
+        ("dead-4861", "up 3 k0 / up 2 k0 / pull 1<-3 / pull 3<-2 / del 1 k0 / ren 2 k0->k1 / up 1 k0 / del 2 k1"),
     ] {
         for (who, rows) in answers(tag, |p| play(p, script)) {
             assert_eq!(rows, vec![], "{tag}: {who}");
@@ -1123,4 +1123,84 @@ fn a_delete_of_a_dead_bound_row_spreads_its_name_from_before_a_late_rename() {
 fn a_rename_and_delete_in_one_batch_leave_a_row_bound_by_another_name() {
     let script = "up 3 k0 / up 3 k2 / up 2 k1 / del 3 k0 / ren 3 k2->k0 / up 1 k2 / del 3 k0 / ren 1 k2->k1";
     check_remade("batch-4501", script, ("k1", "s2"));
+}
+
+/// 改名した端末が、 空いた前の名前で作った行は別の行: 片方の削除で、 もう片方は消えない (届いた順によらず)。
+fn check_freed(cases: &[(&str, &str, &[&str])]) {
+    for (tag, script, keys) in cases {
+        check_keys(tag, |p| play(p, script), keys);
+    }
+}
+
+/// 仮の名前で作って改名、 を 2 行。 どちらを消しても、 もう片方は残る。
+#[test]
+fn rows_made_under_the_same_temporary_name_are_separate() {
+    check_freed(&[
+        ("temp-first", "up 1 tmp / ren 1 tmp->a / up 1 tmp / ren 1 tmp->b / del 1 a", &["b"]),
+        ("temp-last", "up 1 tmp / ren 1 tmp->a / up 1 tmp / ren 1 tmp->b / del 1 b", &["a"]),
+        ("temp-by-other", "up 1 tmp / ren 1 tmp->a / up 1 tmp / ren 1 tmp->b / pull 2<-1 / del 2 a", &["b"]),
+    ]);
+}
+
+/// 仮の名前で作り、 古い行を消してから、 その名前に改名する (置き換え)。
+#[test]
+fn a_row_replaced_through_a_temporary_name_stays() {
+    check_freed(&[
+        ("replace", "up 1 tmp / ren 1 tmp->doc / up 1 tmp / del 1 doc / ren 1 tmp->doc", &["doc"]),
+        ("replace-2", "up 1 t / ren 1 t->d / up 1 t / del 1 d / ren 1 t->d / up 1 t / del 1 d / ren 1 t->d", &["d"]),
+    ]);
+}
+
+/// 改名して、 空いた名前で新しい行を作る。
+#[test]
+fn a_row_made_under_the_former_name_is_separate() {
+    check_freed(&[
+        ("reuse-old", "up 1 a / ren 1 a->b / up 1 a / del 1 b", &["a"]),
+        ("reuse-new", "up 1 a / ren 1 a->b / up 1 a / del 1 a", &["b"]),
+        ("reuse-by-other", "up 1 a / ren 1 a->b / up 1 a / pull 2<-1 / del 2 b / up 3 c", &["a", "c"]),
+    ]);
+}
+
+/// 他の端末の作った行を改名して、 空いた名前を使う。
+#[test]
+fn a_name_freed_on_a_row_of_another_peer_can_be_reused() {
+    check_freed(&[
+        ("reuse-of-other", "up 2 x / pull 1<-2 / ren 1 x->y / up 1 x / pull 2<-1 / del 2 y", &["x"]),
+        // 2 台が同じ名前で作って 1 行になった後に、 改名して空いた名前を使う
+        ("reuse-of-bound", "up 1 x / up 2 x / pull 1<-2 / ren 1 x->y / up 1 x / del 1 y", &["x"]),
+        // 束ねた相手が消えた後の改名と使い回し (乱択 4861 の元の形)
+        ("reuse-4861", "up 3 k0 / up 2 k0 / pull 1<-3 / pull 3<-2 / del 1 k0 / ren 2 k0->k1 / up 2 k0 / del 2 k1", &["k0"]),
+    ]);
+}
+
+/// 1 つになっていた行が削除で分かれた後に、 名前を手放した改名が遅れて届いても、 空いた名前で作った行は残る (乱択で見つけた 2 つの形)。
+#[test]
+fn a_reused_name_survives_a_split_seen_before_the_rename() {
+    // 消した行と作り直した行を 1 つにしてから削除を受けると、 消えた側がいつその名前になったかを忘れ、 分からない削除として消していた
+    let script = "up 2 k1 / pull 3<-2 / ren 3 k1->k2 / up 3 k1 / pull 1<-2 / del 1 k1 / pull 2<-1 / up 2 k1 / pull 1<-3 / ren 1 k1->k0";
+    check_remade("freed-split", script, ("k0", "s7"));
+    // 作成より先に削除の届いた行の作成が、 後の行と 1 つになった 「空いた名前で作った行」 を、 名前でつながらないのに消していた
+    let script = "up 1 k2 / up 3 k2 / pull 1<-3 / ren 1 k2->k0 / up 1 k2 / del 1 k0 / ren 1 k2->k0 / up 2 k0 / up 1 k0";
+    check_remade("freed-unborn", script, ("k0", "s8"));
+}
+
+/// 1 つになって消えた 2 行の片方だけに、 別の端末のより新しい削除が届いても、 もう片方が直接消された時刻は変わらない (後から届いた行や名前へ、
+/// 同じ答えで広がる)。
+#[test]
+fn a_newer_delete_of_one_bound_row_keeps_the_time_of_the_other() {
+    check_freed(&[
+        ("both-new-row", "up 1 k1 / up 3 k2 / pull 2<-3 / pull 3<-1 / ren 1 k1->k2 / up 1 k0 / pull 1<-3 / del 3 k1 / ren 1 k0->k1 / up 3 k1 / del 1 k2 / del 2 k2", &["k1"]),
+        ("both-late-name", "up 2 k1 / up 3 k1 / up 2 k0 / pull 1<-3 / pull 3<-2 / ren 1 k1->k0 / del 3 k1 / pull 2<-1 / del 2 k1 / pull 3<-2", &[]),
+    ]);
+}
+
+/// 対照: 改名を知らない端末が前の名前で書いた行は、 改名した行の削除で一緒に消える (改名した端末が、 その後に同じ名前で作った行は残る)。
+#[test]
+fn a_row_named_without_knowing_the_rename_still_goes_with_the_delete() {
+    check_freed(&[
+        ("unaware", "up 1 a / ren 1 a->b / up 2 a / del 1 b", &[]),
+        ("unaware-reverse", "up 1 a / ren 1 a->b / up 2 a / del 2 a", &[]),
+        ("unaware-third", "up 1 a / ren 1 a->b / up 2 a / pull 3<-1 / del 3 b", &[]),
+        ("aware-but-did-not-free", "up 1 a / ren 1 a->b / pull 2<-1 / up 2 a / del 1 b", &[]),
+    ]);
 }
