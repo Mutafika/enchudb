@@ -35,7 +35,7 @@
 //! 読む時は、 切れた / 壊れた record から後を捨てる (追記の途中で落ちた跡)。 その時は次の書き出しでまとめ直す (切れた跡の
 //! 後ろに追記すると、 次に読む時にそこで止まって失う)。
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -66,6 +66,8 @@ struct Key {
     peer: u32,
     len: u32,
     himo: u16,
+    /// 版数を上げた消えた行の、 この名前への書き込みを覚えているか (engine の `named_death_of`)。 None なら要る時に確かめる
+    known: Option<bool>,
 }
 
 impl Key {
@@ -100,6 +102,9 @@ pub(crate) struct PkTombs {
     table: Vec<u32>,
     /// 主キーの行だった slot → 主キーの番号。
     by_slot: HashMap<u32, u32>,
+    /// `by_slot` の逆 (主キーの番号, slot)。 使い回された名前の消えた行を引く時 ([`Self::slots_of`]) に初めて作り、 後は合わせて直す (引かない
+    /// DB は持たない)。
+    by_key: Option<BTreeSet<(u32, u32)>>,
     /// まだ file に書いていない record。
     pending: Vec<u8>,
     pending_records: u64,
@@ -222,7 +227,7 @@ impl PkTombs {
             data = (self.arena.len() as u64).to_le_bytes();
             self.arena.extend_from_slice(key);
         }
-        self.keys.push(Key { wall: hlc.wall, data, logical: hlc.logical, peer: hlc.peer, len: key.len() as u32, himo });
+        self.keys.push(Key { wall: hlc.wall, data, logical: hlc.logical, peer: hlc.peer, len: key.len() as u32, himo, known: None });
         self.place(id, key_hash(himo, key));
         id
     }
@@ -230,6 +235,34 @@ impl PkTombs {
     /// 主キー `(himo, key)` の行を消した削除の版数。
     pub(crate) fn tomb_of(&self, himo: u16, key: &[u8]) -> Option<Hlc> {
         self.id_of(himo, key).map(|id| self.keys[id as usize].hlc())
+    }
+
+    /// 主キー `(himo, key)` の版数を上げた消えた行の、 この名前への書き込みを覚えているか ([`Key::known`])。
+    pub(crate) fn is_known(&self, himo: u16, key: &[u8]) -> Option<bool> {
+        self.id_of(himo, key).and_then(|id| self.keys[id as usize].known)
+    }
+
+    /// 主キー `(himo, key)` の版数 `hlc` は、 この名前への書き込みを覚えている消えた行の物か (`known`) を確かめた。
+    pub(crate) fn mark_known(&mut self, himo: u16, key: &[u8], hlc: Hlc, known: bool) {
+        if let Some(id) = self.id_of(himo, key)
+            && self.keys[id as usize].hlc() == hlc
+        {
+            self.keys[id as usize].known = Some(known);
+        }
+    }
+
+    /// 主キー `(himo, key)` の行だった slot (消えた時の名前)。 逆の表をまだ作っていなければ None ([`Self::index_slots`] を呼んで引き直す)。
+    pub(crate) fn slots_of(&self, himo: u16, key: &[u8]) -> Option<Vec<u32>> {
+        let Some(id) = self.id_of(himo, key) else { return Some(Vec::new()) };
+        let by_key = self.by_key.as_ref()?;
+        Some(by_key.range((id, 0)..=(id, u32::MAX)).map(|k| k.1).collect())
+    }
+
+    /// 逆の表を作る (もうあれば何もしない)。
+    pub(crate) fn index_slots(&mut self) {
+        if self.by_key.is_none() {
+            self.by_key = Some(self.by_slot.iter().map(|(&slot, &id)| (id, slot)).collect());
+        }
     }
 
     /// slot が最後に主キーの行だった時の主キー。
@@ -267,6 +300,7 @@ impl PkTombs {
                 let k = &mut self.keys[id as usize];
                 if k.hlc() < hlc {
                     (k.wall, k.logical, k.peer) = (hlc.wall, hlc.logical, hlc.peer);
+                    k.known = None;
                     changed = true;
                 }
                 id
@@ -276,8 +310,15 @@ impl PkTombs {
                 self.push_key(himo, key, hlc)
             }
         };
-        if slot != NO_SLOT && self.by_slot.insert(slot, id) != Some(id) {
-            changed = true;
+        if slot != NO_SLOT {
+            let old = self.by_slot.insert(slot, id);
+            if old != Some(id) {
+                changed = true;
+                if let Some(by_key) = &mut self.by_key {
+                    old.map(|old| by_key.remove(&(old, slot)));
+                    by_key.insert((id, slot));
+                }
+            }
         }
         changed
     }
@@ -285,8 +326,9 @@ impl PkTombs {
     /// slot の記録を外す。 表の中身が確保の 1/4 を切ったら縮める (slot は使い回されると外れるので、 消した後に使い回す DB で
     /// 確保だけが山のまま残らないように)。
     fn remove_slot(&mut self, slot: u32) -> bool {
-        if self.by_slot.remove(&slot).is_none() {
-            return false;
+        let Some(id) = self.by_slot.remove(&slot) else { return false };
+        if let Some(by_key) = &mut self.by_key {
+            by_key.remove(&(id, slot));
         }
         let cap = self.by_slot.capacity();
         if cap > SLOT_SHRINK_MIN && self.by_slot.len() * 4 < cap {
