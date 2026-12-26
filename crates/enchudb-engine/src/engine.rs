@@ -10498,6 +10498,126 @@ mod reuse_order_tests {
         }
     }
 
+    /// 名前 `TMP` で作る → 改名 → 前の行を消す を `rounds` 周。 `docs` 個の行を残す (1 = 前の行をすぐ消す)。 `received` は、 C の書き込みとして
+    /// 受ける。 周ごとに、 名前の近い行を探して見た書き込みの数を返す。
+    fn reuse_a_temporary_name(
+        eng: &Engine,
+        k: u16,
+        rounds: std::ops::Range<u32>,
+        rows: &mut std::collections::VecDeque<u64>,
+        docs: usize,
+        received: bool,
+    ) -> Vec<usize> {
+        const TMP: u32 = 5;
+        let now = now_ms();
+        let mut read = Vec::new();
+        for i in rounds {
+            crate::pk_former::NAME_WRITES_READ.with(|n| n.set(0));
+            let new = 1_000 + i;
+            let gone = if rows.len() == docs { rows.pop_front() } else { None };
+            if received {
+                let world = enchudb_oplog::make_eid(C, i);
+                let t = |n: u64| at(now + 10 * u64::from(i) + n, C);
+                for (name, t) in [(TMP, t(1)), (new, t(2))] {
+                    let e = eng.resolve_remote_eid(world, k).expect("前提: C の行に場所を払い出した");
+                    assert!(eng.remote_tie_apply(e, k, name, t), "前提: C の行の名前を当てた");
+                    eng.note_name_write(e, world, k, u64::from(name), t);
+                    assert!(eng.settle_names(e, k).is_ok());
+                }
+                if let Some(w) = gone {
+                    assert!(eng.remote_delete_apply_foreign(w, t(3)), "前提: C の削除を当てた");
+                }
+                rows.push_back(world);
+            } else {
+                let e = eng.entity_in("t").unwrap();
+                eng.tie_to(e, "t.k", TMP);
+                eng.tie_to(e, "t.k", new);
+                if let Some(e) = gone {
+                    eng.delete(e);
+                }
+                rows.push_back(e);
+                if i % 50 == 0 {
+                    eng.oplog_commit();
+                }
+            }
+            read.push(crate::pk_former::NAME_WRITES_READ.with(|n| n.get()));
+            // 残るのは最後の `docs` 行だけ
+            let name = |i: u32| eng.query_by_id64(&[(k, u64::from(1_000 + i))]).len();
+            assert_eq!(name(i), 1, "{i} 周目の行が無い");
+            assert_eq!((i as usize).checked_sub(docs).map_or(0, |j| name(j as u32)), 0, "{i} 周目: 消した行が残った");
+            assert_eq!(eng.query_by_id64(&[(k, u64::from(TMP))]).len(), 0);
+        }
+        read
+    }
+
+    /// 同じ仮の名前を何百回使い回しても、 名前の近い行を探して見る書き込みの数は、 周の数によらない (自分の書き込みでも受信でも、 場所を
+    /// 使い回しても、 閉じて開き直した後に続けても)。 前は、 その名前だった消えた行の全部を毎回飛ばした。
+    #[test]
+    fn a_reused_temporary_name_looks_at_a_few_writes_however_often() {
+        const ROUNDS: u32 = 400;
+        for received in [false, true] {
+            // 枠: 使い回しなし / 30 周で枯れる / 使い回しばかり
+            for (cap, docs) in [(2 * ROUNDS, 1), (2 * ROUNDS, 10), (30, 1), (30, 10), (4, 1)] {
+                let tag = format!("nearlaps{received}{cap}x{docs}");
+                let (path, eng, k) = engine(&tag, cap);
+                let mut rows = Default::default();
+                let read = reuse_a_temporary_name(&eng, k, 0..ROUNDS, &mut rows, docs, received);
+                let sum = |r: &[usize]| r.iter().sum::<usize>();
+                let few = |read: &[usize], when: &str| {
+                    let (n, max) = (sum(read), read.iter().max().unwrap());
+                    assert!(n <= 60 * read.len() && *max <= 200, "{tag} {when}: {} 周で {n} 件、 1 周で最大 {max} 件を見た", read.len());
+                };
+                few(&read[ROUNDS as usize - 100..], "最後の 100 周");
+                assert!(sum(&read[ROUNDS as usize - 100..]) > 0, "前提: {tag} は名前の近い行を探す");
+                assert_eq!(eng.entity_count_in_t(), docs, "{tag}");
+                drop(eng);
+                let eng = Engine::open_concurrent_with_oplog(&path, 1 << 20).unwrap();
+                eng.set_peer_id(1);
+                assert_eq!(eng.entity_count_in_t(), docs, "{tag}: 開き直した後");
+                assert!(eng.pk_former.read().unwrap().hides_no_live_row(|s| eng.entities.is_live(s)), "{tag}: 開く時に生きた行を抜いた");
+                let read = reuse_a_temporary_name(&eng, k, ROUNDS..ROUNDS + 100, &mut rows, docs, received);
+                few(&read, "開き直した後");
+                assert_eq!(eng.entity_count_in_t(), docs, "{tag}: 続けた後");
+                cleanup(&path, eng);
+            }
+        }
+    }
+
+    impl Engine {
+        /// 表 `t` の生きた行の数。
+        fn entity_count_in_t(&self) -> usize {
+            let t = self.tables.iter().find(|t| t.name == "t").unwrap();
+            (0..t.capacity()).filter_map(|l| t.global_of(l)).filter(|&s| self.entities.is_live(s)).count()
+        }
+    }
+
+    /// 消えた行として抜いた名前の書き込みは、 その場所が年表を持ったまま生き返ると戻る (WAL の再生・受信が消えた場所を生かし直す道)。
+    #[test]
+    fn a_revived_slot_is_found_by_its_names_again() {
+        const ROUNDS: u32 = 60;
+        let (path, eng, k) = engine("nearrevive", 2 * ROUNDS);
+        let mut rows = Default::default();
+        reuse_a_temporary_name(&eng, k, 0..ROUNDS, &mut rows, 1, false);
+        assert!(eng.pk_former_thinned.load(std::sync::atomic::Ordering::Acquire), "前提: 消えた行を抜いた");
+        let last = eng.slot_unchecked(rows[0]);
+        let near = |eng: &Engine| {
+            let units = eng.name_units_of(last, k).unwrap();
+            let f = eng.pk_former.read().unwrap();
+            let live = |s| eng.entities.is_live(s);
+            (f.near_in_time(last, k, &units, live).0, f.near_in_time_by_scan(last, k, &units, live))
+        };
+        let gone: Vec<u32> = eng.pk_former.read().unwrap().slots_with_name(k, &5u64.to_le_bytes()).into_iter().filter(|&s| s != last).collect();
+        assert!(gone.len() > 40, "前提: 消えた行が年表に残っている: {}", gone.len());
+        for s in gone {
+            eng.ensure_live_slot(s);
+            let (got, want) = near(&eng);
+            assert_eq!(got, want, "生き返った場所 {s}");
+            let f = eng.pk_former.read().unwrap();
+            assert!(f.held_matches_timeline() && f.hides_no_live_row(|s| eng.entities.is_live(s)), "生き返った場所 {s} の名前が抜けたまま");
+        }
+        cleanup(&path, eng);
+    }
+
     /// review930 [4] (アプリの削除): 前の名前 5 を持つ自分の行 L (今は名前 6) をアプリが消し、 行の lock を放した後・前の名前を持つ行を
     /// 消す前 (割り込み点 `names_taken_hook`) に、 別の insert が L の場所を使い回す。 それでも、 L の削除より前から名前 5 だった W
     /// (L の改名の前に同じ名前で作った行) は消える (使い回しの前に消した時と同じ)。
@@ -16432,6 +16552,8 @@ pub struct Engine {
     pk_former: std::sync::RwLock<crate::pk_former::PkFormer>,
     /// `pk_former` が空か (常態で lock を取らない)。 空でなくなったら戻さない。
     pk_former_empty: std::sync::atomic::AtomicBool,
+    /// `pk_former` の名前の並びから、 消えた行の書き込みを抜いたことがあるか ([`Engine::thin_dead_names`])。 立てたら下ろさない。
+    pk_former_thinned: std::sync::atomic::AtomicBool,
     /// #612: 畳んだ自分の行の別名 (自分の peer の世界番号 → 残す行、 翻訳の別名の表に置く) があるか。 無ければ eid を受け取る入口は
     /// 別名を引かない (atomic 1 回)。 立てたら開き直すまで下ろさない
     own_alias_on: std::sync::atomic::AtomicBool,
@@ -17077,6 +17199,7 @@ impl Engine {
                 crate::pk_former::PkFormer::default()
             }),
             pk_former_empty: std::sync::atomic::AtomicBool::new(true),
+            pk_former_thinned: std::sync::atomic::AtomicBool::new(false),
             own_alias_on: std::sync::atomic::AtomicBool::new(false),
             pk_former_dirty: std::sync::atomic::AtomicBool::new(false),
             received_names: std::sync::atomic::AtomicU64::new(0),
@@ -17913,7 +18036,11 @@ impl Engine {
         }
         // 主キーの前の名前。 壊れていたら警告して無しで続ける (今の名前でだけ束ねる = 前の版の動き)
         match load_pkformer_from_sidecar(path) {
-            Ok(Some((former, _))) => {
+            Ok(Some((mut former, _))) => {
+                // この後 (WAL の再生など) に生き返る場所は `names_of_revived` が戻す
+                if former.thin_all(|s| eng.entities.is_live(s)) {
+                    eng.pk_former_thinned.store(true, std::sync::atomic::Ordering::Release);
+                }
                 if !former.is_empty() {
                     eng.pk_former_empty.store(false, std::sync::atomic::Ordering::Release);
                 }
@@ -18856,6 +18983,7 @@ impl Engine {
             pk_tombs_dirty: std::sync::atomic::AtomicBool::new(false),
             pk_former: std::sync::RwLock::new(crate::pk_former::PkFormer::default()),
             pk_former_empty: std::sync::atomic::AtomicBool::new(true),
+            pk_former_thinned: std::sync::atomic::AtomicBool::new(false),
             own_alias_on: std::sync::atomic::AtomicBool::new(false),
             pk_former_dirty: std::sync::atomic::AtomicBool::new(false),
             received_names: std::sync::atomic::AtomicU64::new(0),
@@ -27579,10 +27707,23 @@ impl Engine {
             }
             let of_slot = self.name_units_of(slot, himo)?;
             renamed |= self.pk_former.read().unwrap().has_timeline(slot);
-            let mut near = {
+            let (mut near, dead) = {
                 let f = self.pk_former.read().unwrap();
-                f.near_in_time(slot, himo, &of_slot, |s| self.entities.is_live(s))
+                // 新旧の答えを比べる間に行の生死が変わっても、 同じ生死で比べる
+                #[cfg(debug_assertions)]
+                let seen_live = std::cell::RefCell::new(std::collections::HashMap::<u32, bool>::new());
+                #[cfg(debug_assertions)]
+                let live = |s| *seen_live.borrow_mut().entry(s).or_insert_with(|| self.entities.is_live(s));
+                #[cfg(not(debug_assertions))]
+                let live = |s| self.entities.is_live(s);
+                let found = f.near_in_time(slot, himo, &of_slot, live);
+                #[cfg(debug_assertions)]
+                f.check_near(slot, himo, &of_slot, live, &found.0);
+                found
             };
+            if !dead.is_empty() {
+                self.thin_dead_names(himo, dead);
+            }
             // 年表の無い (改名していない) 行は、 今の名前で引く
             for key in of_slot.iter().flat_map(|u| &u.writes).map(|w| &w.1) {
                 if names.insert(key.clone())
@@ -27602,6 +27743,34 @@ impl Engine {
             units.extend(of_slot);
         }
         (renamed && units.len() > 1).then_some(units)
+    }
+
+    /// 名前の近い行を探して続けて飛ばした消えた行の書き込みを、 次からは見ないように抜く ([`crate::pk_former::PkFormer::thin`])。
+    ///
+    /// 抜いた場所が生き返る時は戻す ([`Self::names_of_revived`])。 並んだ時: こちらは 印 (`pk_former_thinned`) → fence → 生きているかの読み、
+    /// 生かす側は 生きている印 → fence → `pk_former_thinned` の読み、 なので、 どちらかは必ず気づく (両方が気づけば、 `pk_former` の lock の順
+    /// で、 こちらが後なら抜かず、 先なら戻される)。
+    #[cold]
+    fn thin_dead_names(&self, himo: u16, dead: Vec<crate::pk_former::DeadRun>) {
+        use std::sync::atomic::{Ordering, fence};
+        let mut f = self.pk_former.write().unwrap();
+        self.pk_former_thinned.store(true, Ordering::Relaxed);
+        fence(Ordering::SeqCst);
+        f.thin(himo, dead, |s| self.entities.is_live_acquire(s));
+    }
+
+    /// 場所 `slot` に生きている印を立てた後: 前に消えた行として抜いた名前の書き込みがあれば戻す ([`Self::thin_dead_names`])。 使い回しは年表を
+    /// 外してから生かすので何も無い。 残りうるのは、 WAL の再生・受信が消えた場所を生かし直した時と、 落ちた後に払い出し位置が戻った時。
+    #[inline]
+    fn names_of_revived(&self, slot: u32) {
+        use std::sync::atomic::{Ordering, fence};
+        if self.pk_former_empty.load(Ordering::Acquire) {
+            return; // 年表を持つ行が無い (sync しない DB はいつも)
+        }
+        fence(Ordering::SeqCst);
+        if self.pk_former_thinned.load(Ordering::Relaxed) && self.pk_former.read().unwrap().has_timeline(slot) {
+            self.pk_former.write().unwrap().slot_revived(slot);
+        }
     }
 
     /// sync の当て: 行 `local_eid` の主キーの列 `himo` に、 foreign entity `foreign_eid` 宛ての名前 `value` の書き込み (版数 `hlc`)
@@ -31572,6 +31741,7 @@ impl Engine {
             self.mark_gen_session_dirty();
             gens.revive(slot);
         }
+        self.names_of_revived(slot);
     }
 
     /// #731 (PR #885 の読み直し 2): gen.seg の header の 「きれいに閉じた後に kill / revive した」 印を、 最初の kill / revive の前に

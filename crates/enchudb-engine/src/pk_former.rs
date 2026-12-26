@@ -213,6 +213,10 @@ pub(crate) type Writes = Vec<(enchudb_oplog::Hlc, Box<[u8]>)>;
 struct Held {
     /// 年表にあるその名前への書き込みの (版数, slot) (昇順)
     writes: Vec<(enchudb_oplog::Hlc, u32)>,
+    /// `writes` から、 消えたと確かめた行の書き込みを抜いた物 (昇順)。 None は 1 つも抜いていない (= `writes`、 ほとんどの名前)。
+    /// [`PkFormer::near_in_time`] が生きた行を探すのに使う。 消えた行が残っていても遅いだけだが、 **生きた行が抜けると答えが変わる**:
+    /// 抜くのは消えたと確かめた時だけ ([`PkFormer::thin`] / [`PkFormer::thin_all`])、 場所がまた生きたら戻す ([`PkFormer::slot_revived`])
+    alive: Option<Vec<(enchudb_oplog::Hlc, u32)>>,
     /// `writes` を書いた端末と、 その数
     authors: Vec<(u32, u32)>,
     /// 端末がその名前を手放した時刻 (端末, 版数) (昇順、 重なりうる): 自分でその名前を書いた identity に、 次に別の名前を書いた時
@@ -236,6 +240,54 @@ impl Held {
     fn released_after(&self, peer: u32, t: enchudb_oplog::Hlc) -> Option<enchudb_oplog::Hlc> {
         self.released.get(self.released.partition_point(|r| *r <= (peer, t))).filter(|r| r.0 == peer).map(|r| r.1)
     }
+}
+
+/// debug build の確かめで全部を組み直す / たどるのは、 記録がこの数までの時だけ。
+#[cfg(debug_assertions)]
+const SMALL: usize = 64;
+
+/// 生きた行を探す時に、 続けて飛ばしてもよい消えた行の数。 越えたら、 その並びを [`Held::alive`] から抜く (1 行ずつ抜くと、 消えた行に当たる
+/// たびに書き込みの lock を取る)。
+const DEAD_RUN: usize = 16;
+
+/// [`PkFormer::near_in_time`] が続けて飛ばした、 名前 `key` の消えた行の書き込み (`first` から `last` まで、 両端を含む)。
+#[derive(Debug)]
+pub(crate) struct DeadRun {
+    key: Box<[u8]>,
+    first: (enchudb_oplog::Hlc, u32),
+    last: (enchudb_oplog::Hlc, u32),
+}
+
+#[cfg(test)]
+thread_local! {
+    /// この thread の [`PkFormer::near_in_time`] が見た名前の書き込みの数。
+    pub(crate) static NAME_WRITES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// 名前 `key` の書き込みの並び `writes` で、 最初の、 行 `slot` か生きた行の物。 [`DEAD_RUN`] より多く飛ばしたら `dead` に足す。
+fn first_live<'a>(
+    writes: impl Iterator<Item = &'a (enchudb_oplog::Hlc, u32)>,
+    slot: u32,
+    key: &[u8],
+    live: impl Fn(u32) -> bool,
+    dead: &mut Vec<DeadRun>,
+) -> Option<(enchudb_oplog::Hlc, u32)> {
+    let (mut skipped, mut ends) = (0, None);
+    let mut found = None;
+    for &w in writes {
+        #[cfg(test)]
+        NAME_WRITES_READ.with(|n| n.set(n.get() + 1));
+        if w.1 == slot || live(w.1) {
+            found = Some(w);
+            break;
+        }
+        skipped += 1;
+        ends = Some((ends.map_or(w, |e: (_, _)| e.0), w));
+    }
+    if let Some((a, b)) = ends.filter(|_| skipped > DEAD_RUN) {
+        dead.push(DeadRun { key: key.into(), first: a.min(b), last: a.max(b) });
+    }
+    found
 }
 
 /// 名前の書き込み `writes` の中で、 端末が名前を手放した (名前, (端末, 時刻)): 同じ identity に、 同じ端末が続けて書いた 2 つの名前が違う所。
@@ -422,6 +474,11 @@ impl PkFormer {
         let h = self.held.entry((himo, key.into())).or_default();
         if let Err(i) = h.writes.binary_search(&(hlc, slot)) {
             h.writes.insert(i, (hlc, slot));
+            if let Some(v) = &mut h.alive
+                && let Err(i) = v.binary_search(&(hlc, slot))
+            {
+                v.insert(i, (hlc, slot));
+            }
             match h.authors.iter_mut().find(|a| a.0 == hlc.peer) {
                 Some(a) => a.1 += 1,
                 None => h.authors.push((hlc.peer, 1)),
@@ -439,6 +496,11 @@ impl PkFormer {
             if let Some(h) = self.held.get_mut(&k) {
                 if let Ok(i) = h.writes.binary_search(&(w.3, slot)) {
                     h.writes.remove(i);
+                    if let Some(v) = &mut h.alive
+                        && let Ok(i) = v.binary_search(&(w.3, slot))
+                    {
+                        v.remove(i);
+                    }
                     if let Some(a) = h.authors.iter().position(|a| a.0 == w.3.peer) {
                         h.authors[a].1 -= 1;
                         if h.authors[a].1 == 0 {
@@ -449,6 +511,44 @@ impl PkFormer {
                 if h.is_empty() {
                     self.held.remove(&k);
                 }
+            }
+        }
+    }
+
+    /// 名前 `himo` の、 続けて飛ばした消えた行の書き込み `runs` を、 生きた行を探す並び ([`Held::alive`]) から抜く。 `live` は今 (書き込みの
+    /// lock の下で) 生きているか: 飛ばした後に生き返った行は抜かない。 1 つの書き込みを抜くのは 1 回だけ。
+    pub(crate) fn thin(&mut self, himo: u16, runs: Vec<DeadRun>, live: impl Fn(u32) -> bool) {
+        for run in runs {
+            let Some(h) = self.held.get_mut(&(himo, run.key)) else { continue };
+            match &mut h.alive {
+                None => h.alive = Some(h.writes.iter().filter(|w| live(w.1)).copied().collect()),
+                Some(v) => {
+                    let of = v.partition_point(|w| *w < run.first)..v.partition_point(|w| *w <= run.last);
+                    v.extract_if(of, |w| !live(w.1)).for_each(drop);
+                }
+            }
+        }
+    }
+
+    /// 開いた時: 消えた行の書き込みの多い名前の全部で、 [`Self::thin`] を済ませておく。 1 つでも抜いたら true。
+    pub(crate) fn thin_all(&mut self, live: impl Fn(u32) -> bool) -> bool {
+        let mut thinned = false;
+        for h in self.held.values_mut().filter(|h| h.writes.len() > DEAD_RUN) {
+            if h.writes.iter().filter(|w| !live(w.1)).nth(DEAD_RUN).is_some() {
+                h.alive = Some(h.writes.iter().filter(|w| live(w.1)).copied().collect());
+                thinned = true;
+            }
+        }
+        thinned
+    }
+
+    /// 場所 `slot` が、 年表を持ったまま生き返った (生きている印を立てた後に呼ぶ): 抜いた書き込みを戻す。
+    pub(crate) fn slot_revived(&mut self, slot: u32) {
+        for w in self.timeline.get(&slot).into_iter().flatten() {
+            if let Some(v) = self.held.get_mut(&(w.1, w.2.clone())).and_then(|h| h.alive.as_mut())
+                && let Err(i) = v.binary_search(&(w.3, slot))
+            {
+                v.insert(i, (w.3, slot));
             }
         }
     }
@@ -523,7 +623,6 @@ impl PkFormer {
     /// 頼る試験の前提が崩れる)。
     #[cfg(debug_assertions)]
     pub(crate) fn check_held(&self) {
-        const SMALL: usize = 64;
         if self.timeline.len() + self.by_identity.len() <= SMALL {
             assert!(self.held_matches_timeline(), "名前の索引が年表とずれた");
         }
@@ -561,13 +660,21 @@ impl PkFormer {
                     let (mut authors, mut gone) = (h.authors.clone(), h.gone.clone());
                     authors.sort_unstable();
                     gone.sort_unstable();
-                    (n.clone(), Held { writes: h.writes.clone(), authors, released: h.released.clone(), gone })
+                    (n.clone(), Held { writes: h.writes.clone(), alive: None, authors, released: h.released.clone(), gone })
                 })
                 .collect();
             v.sort_unstable_by(|a, b| a.0.cmp(&b.0));
             v
         };
-        sorted(&want.held) == sorted(&self.held)
+        // 抜いた並びは `writes` の一部 (順もそのまま)
+        let part = |h: &Held| h.alive.iter().all(|v| v.is_sorted_by(|a, b| a < b) && v.iter().all(|w| h.writes.binary_search(w).is_ok()));
+        sorted(&want.held) == sorted(&self.held) && self.held.values().all(part)
+    }
+
+    /// 試験の確かめ: 生きた行の書き込みが、 [`Held::alive`] から 1 つも抜けていない。
+    #[cfg(test)]
+    pub(crate) fn hides_no_live_row(&self, live: impl Fn(u32) -> bool) -> bool {
+        self.held.values().all(|h| h.alive.as_ref().is_none_or(|v| h.writes.iter().all(|w| v.binary_search(w).is_ok() || !live(w.1))))
     }
 
     /// 名前 `(himo, key)` への 2 つの書き込み (先に `early`、 後に `late`) はつながるか = 名前の削除が、 片方の行からもう片方の行へ広がるか。
@@ -769,7 +876,43 @@ impl PkFormer {
     /// #1096: 行 `slot` (書き込みの単位 `units`) と、 同じ時刻に同じ名前だったかもしれない行 (`live` な物だけ)。 ある時刻にある名前を持つのは、
     /// その名前を最後に書いた行のデッキだけなので、 書き込みごとに時刻の直前と直後の 1 件を見れば足りる (同じ名前を持ったことのある行の
     /// 全部はたどらない: 仮の名前から改名した行が n 行あると、 受信 1 件が n に比例した)。
-    pub(crate) fn near_in_time(&self, slot: u32, himo: u16, units: &[NameUnit], live: impl Fn(u32) -> bool) -> Vec<u32> {
+    ///
+    /// 消えた行は [`Held::alive`] で飛ばす (同じ仮の名前を使い回すと、 その名前だった消えた行が使い回しの数だけ並ぶ)。 2 つ目の戻り値は、 まだ
+    /// 抜けていなくて 1 つずつ飛ばした所: 呼び手は読みの lock を放してから [`Self::thin`] に渡す。
+    pub(crate) fn near_in_time(&self, slot: u32, himo: u16, units: &[NameUnit], live: impl Fn(u32) -> bool) -> (Vec<u32>, Vec<DeadRun>) {
+        let (mut near, mut dead) = (Vec::new(), Vec::new());
+        // `slot` 自身は消えていても探す終わりになる (間に別の書き手が消した時だけ。 抜いた並びには居ないかもしれない)
+        let whole = !live(slot);
+        for (u, (t, key)) in units.iter().flat_map(|u| u.writes.iter().map(move |w| (u, w))) {
+            let Some(h) = self.held.get(&(himo, key.clone())) else { continue };
+            let v = h.alive.as_ref().filter(|_| !whole).unwrap_or(&h.writes);
+            let (before, after) = (&v[..v.partition_point(|w| w.0 < *t)], &v[v.partition_point(|w| w.0 <= *t)..]);
+            // 直前に書いた行が、 この時刻までに別の名前にしていない
+            if let Some((at, s)) = first_live(before.iter().rev(), slot, key, &live, &mut dead)
+                && s != slot
+                && let Some(writes) = self.timeline.get(&s)
+                && writes.iter().any(|w| {
+                    let left = |x: &NameWrite| x.0 == w.0 && x.1 == himo && x.2 != w.2 && x.3 > at && x.3 <= *t;
+                    w.1 == himo && w.3 == at && w.2 == *key && !writes.iter().any(left)
+                })
+            {
+                near.push(s);
+            }
+            // この単位が、 直後に書かれるまで別の名前にしていない
+            if let Some((at, s)) = first_live(after.iter(), slot, key, &live, &mut dead)
+                && s != slot
+                && !u.writes.iter().any(|w| w.1 != *key && w.0 > *t && w.0 <= at)
+            {
+                near.push(s);
+            }
+        }
+        (near, dead)
+    }
+
+    /// 試験 / debug の確かめ用: [`Self::near_in_time`] の、 名前の書き込みの全部 ([`Held::writes`]) を前後にたどる形 (手間は消えた行の数に
+    /// 比例する)。 答えはこれと同じ。
+    #[cfg(any(test, debug_assertions))]
+    pub(crate) fn near_in_time_by_scan(&self, slot: u32, himo: u16, units: &[NameUnit], live: impl Fn(u32) -> bool) -> Vec<u32> {
         let mut near = Vec::new();
         for (u, (t, key)) in units.iter().flat_map(|u| u.writes.iter().map(move |w| (u, w))) {
             let Some(v) = self.held.get(&(himo, key.clone())).map(|h| &h.writes) else { continue };
@@ -794,6 +937,14 @@ impl PkFormer {
             }
         }
         near
+    }
+
+    /// debug build の確かめ: [`Self::near_in_time`] の答え `near` が、 全部をたどった答えと同じ。 [`Self::check_held`] と同じく、 記録の少ない時だけ。
+    #[cfg(debug_assertions)]
+    pub(crate) fn check_near(&self, slot: u32, himo: u16, units: &[NameUnit], live: impl Fn(u32) -> bool, near: &[u32]) {
+        if self.timeline.len() + self.by_identity.len() <= SMALL {
+            assert_eq!(near, self.near_in_time_by_scan(slot, himo, units, live), "名前の近い行が、 全部をたどった答えと違う");
+        }
     }
 
     /// #1096: 行 `slot` を、 名前の書き込みの単位 ([`NameUnit`]) に分ける。 束ねた行は identity ごと、 他は行で 1 つ。 `pinned` は束ねた
@@ -2202,6 +2353,135 @@ mod tests {
             let unit: Writes = f.timeline[&i].iter().map(|w| (w.3, w.2.clone())).collect();
             let near = f.slots_near_write(3, b"tmp", &unit, unit[0].0, by(9, u64::MAX));
             assert!(near.contains(&i) && near.len() <= 4, "{i}: {near:?}");
+        }
+    }
+
+    /// 消えた行を抜いた並びで探した近い行は、 書き込みの全部を前後にたどった答えと同じ: 書き込みが時刻の順と違う順で届き、 行が消え、 場所が
+    /// 使い回され、 消えた場所が年表を持ったまま生き返り、 束ねた行が分かれ、 畳まれ、 読み直しても。
+    #[test]
+    fn near_rows_match_a_full_scan_whatever_was_thinned() {
+        use std::cell::RefCell;
+        const SLOTS: u64 = 24;
+        let mut x = 0xD1B5_4A32_D192_ED03u64;
+        let mut next = |m: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 11) % m
+        };
+        let keys: [&[u8]; 3] = [b"a", b"b", b"c"];
+        let (mut compared, mut found, mut hidden) = (0, 0, 0);
+        for round in 0..60 {
+            let mut f = PkFormer::default();
+            let alive = RefCell::new(vec![false; SLOTS as usize]);
+            let live = |s: u32| alive.borrow()[s as usize];
+            for _ in 0..300 {
+                let slot = next(SLOTS) as u32;
+                // 束ねた行: 番号の違う 2 つの identity
+                let id = (1 + next(3) as u32, slot + 100 * next(2) as u32);
+                match next(20) {
+                    0..=8 => {
+                        let (key, at) = (keys[next(3) as usize], by(1 + next(3) as u32, 1 + next(200)));
+                        f.note_name(slot, id, 3, key, at);
+                        // 年表が先に載って、 生きている印が後から立つ
+                        if next(3) == 0 {
+                            alive.borrow_mut()[slot as usize] = true;
+                            f.slot_revived(slot);
+                        }
+                    }
+                    9 => {
+                        // 同じ名前の書き直し
+                        if let Some((id, himo, key, _)) = f.timeline.get(&slot).and_then(|v| v.first().cloned()) {
+                            f.note_name(slot, id, himo, &key, by(1 + next(3) as u32, 1 + next(200)));
+                        }
+                    }
+                    10..=12 => alive.borrow_mut()[slot as usize] = false,
+                    13 => {
+                        // 場所の使い回し
+                        if !live(slot) {
+                            let own = f.timeline.get(&slot).into_iter().flatten().map(|w| (w.3, w.2.clone())).collect::<Writes>();
+                            f.insert_identity_writes(id, 3, &own);
+                            f.forget_slot(slot);
+                            alive.borrow_mut()[slot as usize] = true;
+                            f.slot_revived(slot);
+                        }
+                    }
+                    14 => {
+                        alive.borrow_mut()[slot as usize] = true;
+                        f.slot_revived(slot);
+                    }
+                    15 => _ = f.add_bound(slot, id, by(1 + next(3) as u32, 1 + next(200))),
+                    16 => {
+                        // 切り離し
+                        let to = next(SLOTS) as u32;
+                        let names = f.take_names(slot, &[id]);
+                        f.put_names(to, names);
+                        f.move_names_by_timeline(slot, to);
+                    }
+                    17 => {
+                        // 畳み
+                        let to = next(SLOTS) as u32;
+                        if to != slot {
+                            f.move_names(slot, to);
+                            alive.borrow_mut()[slot as usize] = false;
+                        }
+                    }
+                    18 => {
+                        if next(10) == 0 {
+                            f = PkFormer::deserialize(&f.serialize()).unwrap();
+                            f.thin_all(live);
+                        }
+                    }
+                    _ => {
+                        // 好きな範囲の消えた行を抜く (`near_in_time` が返す範囲より広い / 狭い / 生きた行の混ざった範囲も)
+                        let (a, b) = (1 + next(200), 1 + next(200));
+                        let run = DeadRun { key: keys[next(3) as usize].into(), first: (by(0, a.min(b)), 0), last: (by(9, a.max(b)), u32::MAX) };
+                        f.thin(3, vec![run], live);
+                    }
+                }
+                for _ in 0..3 {
+                    let slot = next(SLOTS) as u32;
+                    let units = f.units(slot, 3, (1, slot), None);
+                    let (near, dead) = f.near_in_time(slot, 3, &units, live);
+                    assert_eq!(near, f.near_in_time_by_scan(slot, 3, &units, live), "{round}: 行 {slot} {units:?}");
+                    compared += 1;
+                    found += near.len();
+                    f.thin(3, dead, live);
+                }
+                assert!(f.hides_no_live_row(live), "{round}: 生きた行を抜いた");
+                hidden += f.held.values().map(|h| h.alive.as_ref().map_or(0, |v| h.writes.len() - v.len())).sum::<usize>();
+            }
+            assert!(f.held_matches_timeline(), "索引が年表とずれた");
+        }
+        assert!(found > compared / 10 && hidden > compared, "前提: 近い行も、 抜いた書き込みもある: {compared} {found} {hidden}");
+    }
+
+    /// 同じ仮の名前の消えた行が何行並んでも、 生きた行を前後に探して見る書き込みは、 1 度飛ばした後は数件 (前の行からも後の行からも)。
+    #[test]
+    fn near_rows_step_over_dead_rows_once() {
+        for rows in [200u32, 2_000] {
+            let mut f = PkFormer::default();
+            let live = |s: u32| s == 0 || s > rows;
+            for i in 0..=rows + 1 {
+                f.note_name(i, (1, i), 3, b"tmp", by(1, 10 + 10 * u64::from(i)));
+                // 最初の行だけ `tmp` のまま
+                if i > 0 {
+                    f.note_name(i, (1, i), 3, format!("k{i}").as_bytes(), by(1, 15 + 10 * u64::from(i)));
+                }
+            }
+            let mut look = |slot: u32| {
+                let units = f.units(slot, 3, (1, slot), None);
+                NAME_WRITES_READ.with(|n| n.set(0));
+                let (near, dead) = f.near_in_time(slot, 3, &units, live);
+                f.thin(3, dead, live);
+                (near, NAME_WRITES_READ.with(|n| n.get()))
+            };
+            for slot in [0, rows + 1] {
+                look(slot);
+                let (near, read) = look(slot);
+                assert_eq!(near, [if slot == 0 { rows + 1 } else { 0 }]);
+                assert!(read <= 4, "{rows} 行: {read} 件を見た");
+            }
         }
     }
 
