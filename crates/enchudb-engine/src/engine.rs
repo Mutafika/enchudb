@@ -16828,10 +16828,26 @@ pub struct PreparedText<'a> {
     himo: u16,
     text: &'a str,
     value: u32,
+    /// Leaf の列の履歴の本文を置いた (`archive`)
+    archived: bool,
 }
 
 impl PreparedText<'_> {
+    /// 履歴を宣言した Leaf の列の本文を `hist/` に置く。 置いた file は戻せない (前の版と同じ本文は 1 つの file) ので、 1 行のいくつもの
+    /// 列を書く呼び手は、 全部の列の準備が通ってから呼ぶ (#1123: 前は準備の中で置き、 後の列が断られると本文だけが残った)。
+    /// 呼ばなければ `publish` が置く。
+    pub fn archive(&mut self) -> Result<(), TieRejected> {
+        if !self.archived {
+            if self.eng.leaf_for(self.himo as usize).is_some() && !self.eng.prepare_leaf_history(self.himo, self.text.as_bytes()) {
+                return Err(TieRejected::Fault(FaultKind::DiskSpace));
+            }
+            self.archived = true;
+        }
+        Ok(())
+    }
+
     pub fn publish(mut self) -> Result<(), TieRejected> {
+        self.archive()?;
         self.eng.publish_text(&mut self)
     }
 }
@@ -32921,8 +32937,11 @@ impl Engine {
         if self.slot_is_dead(local) || !self.accepts_write(local, himo_id, hlc, || self.text_owned_by_id(hid, local).as_deref() != Some(bytes)) {
             if self.hist_wants(himo_id) && self.leaf_for(hid).is_some() {
                 let _guard = self.row_locks.write(local);
-                if !self.slot_is_dead(local) && self.remote_row_holds_slot(local, row) {
-                    self.hist_note_lost_with(local, himo_id, hlc, || self.archive_leaf(himo_id, bytes).map(Some));
+                if !self.slot_is_dead(local)
+                    && self.remote_row_holds_slot(local, row)
+                    && !self.hist_note_lost_with(local, himo_id, hlc, || self.archive_leaf(himo_id, bytes).map(Some))
+                {
+                    return RemoteApply::RejectedCapacity; // #1121: 履歴に要る本文を置けなかった (再配送させる)
                 }
             }
             return RemoteApply::Stale;
@@ -34986,7 +35005,6 @@ impl Engine {
             self.check_record_size(Op::TieLeaf {
                 eid: app, himo_name: &self.himo_names[hid], himo_kind: self.value_types[hid] as u8, bytes,
             })?;
-            if !self.prepare_leaf_history(himo_id, bytes) { return Err(TieRejected::Fault(FaultKind::DiskSpace)); }
             let off = leaf.insert(bytes);
             if off == u32::MAX {
                 // #167: leaf payload を書けなかった (commit を伸ばせない = ディスク
@@ -35012,7 +35030,7 @@ impl Engine {
                 ht => panic!("tie_text_to_by_id on non-text himo_id {}: {:?}", himo_id, ht),
             }.map_err(|f| self.vocab_rejected(f))?
         };
-        Ok(PreparedText { eng: self, app, slot: eid, himo: himo_id, text: value, value: raw })
+        Ok(PreparedText { eng: self, app, slot: eid, himo: himo_id, text: value, value: raw, archived: false })
     }
 
     fn publish_text(&self, prepared: &mut PreparedText<'_>) -> Result<(), TieRejected> {
@@ -40955,12 +40973,10 @@ impl Engine {
             }
             DecodedOp::TieLeaf { eid, himo_name, himo_kind, bytes } => {
                 let Ok(hid) = self.ensure_himo_named(himo_name, *himo_kind) else { return };
-                let Some(le) = resolve(*eid, hid) else {
-                    self.hist_note_unapplied_leaf(*eid, hid, bytes, hlc);
-                    return;
-                };
-                let r = self.remote_tieleaf_apply(le, hid, bytes, hlc);
-                if r == RemoteApply::Stale { self.hist_note_unapplied_leaf(*eid, hid, bytes, hlc); }
+                let mut r = resolve(*eid, hid).map_or(RemoteApply::Stale, |le| self.remote_tieleaf_apply(le, hid, bytes, hlc));
+                if r == RemoteApply::Stale {
+                    r = self.hist_note_unapplied_leaf(*eid, hid, bytes, hlc);
+                }
                 refused(r);
             }
             DecodedOp::Untie { eid, himo_id } => {

@@ -7578,8 +7578,19 @@ impl<'a> AsOf<'a> {
         let eng = self.db.engine();
         let val = val.into();
         let raw = match (cd.ty, &val) {
-            (ColumnType::Leaf, Value::Text(s)) => eng.history_leaf_key(cd.himo_id, s.as_bytes())
-                .map_err(|e| SchemaError::Io(e.to_string()))?.unwrap_or(u64::MAX),
+            (ColumnType::Leaf, Value::Text(s)) => {
+                let found = eng.history_leaf_lookup(cd.himo_id, s.as_bytes()).map_err(|e| SchemaError::Io(e.to_string()))?;
+                // 読めない本文の行がその時点に居れば、 引いた本文だったかもしれない: 0 件と答えない (#1124)
+                for &k in &found.damaged {
+                    if !eng.pull_at(&cd.himo_name, k, self.t).map_err(|e| hist_err(col, e))?.is_empty() {
+                        return Err(SchemaError::Io(format!(
+                            "history of {col:?}: a past text that may be the one asked for is missing or damaged (hist/{:04}.leaf/{k:016x})",
+                            cd.himo_id
+                        )).into());
+                    }
+                }
+                found.key.unwrap_or(u64::MAX)
+            }
             _ => value_to_raw_for_query(eng, cd, &val)?,
         };
         if raw == u64::MAX {
@@ -7833,6 +7844,10 @@ fn write_existing<'a>(
         if let Value::Text(s) = v {
             text.push(eng.prepare_update_text(eid, cd.himo_id, s)?);
         }
+    }
+    // Leaf の履歴の本文は file に残るので、 全部の列が通ってから置く (#1123)
+    for t in &mut text {
+        t.archive()?;
     }
     let mut text = text.into_iter();
     for (cd, v) in values {

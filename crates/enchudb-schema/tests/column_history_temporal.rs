@@ -328,3 +328,113 @@ fn leaf_history_replay_after_exit() {
     }
     let _ = std::fs::remove_dir_all(path);
 }
+
+fn file_version(path: &str) -> u32 {
+    let bytes = std::fs::read(std::path::Path::new(path).join("header.seg")).unwrap();
+    u32::from_le_bytes(bytes[4..8].try_into().unwrap())
+}
+
+/// #1122: Leaf と Tag の履歴をまとめて足して Tag が断られたら、 file の version も元のまま (前は v18 に上がったまま)。
+#[test]
+fn a_failed_history_declaration_keeps_the_file_version() {
+    let path = tmp("partial_leaf");
+    let mut db = Database::create_growable_with_capacity(&path, 65536).unwrap();
+    db.engine().enable_vocab_reclaim().unwrap();
+    db.table("job").number("id").leaf("memo").tag("status").primary_key("id").history("id").build().unwrap();
+    assert_eq!(file_version(&path), 16);
+    let refused = db.table("job").number("id").leaf("memo").tag("status").primary_key("id").history("memo").history("status").build();
+    assert!(refused.is_err());
+    assert_eq!(db.engine().history_declarations(), ["job.id"]);
+    assert_eq!(file_version(&path), 16);
+    drop(db);
+    let db = Database::open(&path).unwrap();
+    assert_eq!(file_version(&path), 16);
+    assert_eq!(db.engine().history_declarations(), ["job.id"]);
+    drop(db);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+/// `hist/NNNN.leaf/` の本文 (file の名前, 中身)。 この DB に Leaf の履歴の列は 1 つ。
+fn payloads(path: &str) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let hist = std::path::Path::new(path).join("hist");
+    let dir = std::fs::read_dir(hist).unwrap().flatten().map(|e| e.path()).find(|p| p.is_dir()).expect("Leaf の本文の置き場");
+    let mut out: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| (e.path(), std::fs::read(e.path()).unwrap())).collect();
+    out.sort_by(|a, b| a.1.cmp(&b.1));
+    out
+}
+
+/// #1123: 後の列が WAL の 1 件の上限で断られたら、 先の列の本文を履歴の置き場に残さない (列の順によらない)。
+#[test]
+fn a_refused_update_leaves_no_payload_behind() {
+    let path = tmp("refused_payload");
+    let mut db = Database::create_growable_with_capacity(&path, 65536).unwrap();
+    db.table("tasks").tag("key").leaf("memo").leaf("other").number("n").primary_key("key").history("memo").build().unwrap();
+    let db = db.finish_with_oplog(8 << 20).unwrap();
+    let t = db.get_table("tasks").unwrap();
+    let id = t.insert().set("key", "test").set("memo", "original").set("n", 1).commit().unwrap();
+    let huge = "a".repeat(5 << 20);
+    for i in 0..3 {
+        let memo = format!("uncommitted-{i}");
+        assert!(t.entity(id).set("memo", memo.as_str()).set("other", huge.as_str()).commit().is_err());
+        assert!(t.entity(id).set("other", huge.as_str()).set("memo", memo.as_str()).commit().is_err());
+        assert!(t.upsert().set("key", "test").set("memo", memo.as_str()).set("other", huge.as_str()).commit().is_err());
+        assert_eq!(t.entity(id).get("memo"), text("original"));
+    }
+    t.entity(id).set("memo", "changed").set("other", "small").commit().unwrap();
+    let bodies = |path: &str| payloads(path).into_iter().map(|(_, b)| String::from_utf8(b).unwrap()).collect::<Vec<_>>();
+    assert_eq!(bodies(&path), ["changed", "original"]);
+    let versions = t.for_system_time_all().versions(id, "memo").unwrap();
+    assert_eq!(versions.into_iter().map(|v| v.value).collect::<Vec<_>>(), [text("original"), text("changed")]);
+    db.engine().oplog_sync().unwrap();
+    drop(db);
+    assert_eq!(bodies(&path), ["changed", "original"]);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+/// #1124: 過去の本文の file が欠けた / 別の中身に壊れたら、 その版に触る読みはどの API でも Err (前は `where_eq` が 0 件、 壊れた中身は
+/// `get` と `versions` がそのまま返した)。 その版に触らない読みは答える。
+#[test]
+fn a_missing_or_damaged_past_text_is_an_error_everywhere() {
+    for damage in ["missing", "same-length", "truncated"] {
+        let path = tmp(&format!("payload_{damage}"));
+        let mut db = Database::create(&path).unwrap();
+        db.table("tasks").number("id").leaf("memo").primary_key("id").history("memo").build().unwrap();
+        let t = db.get_table("tasks").unwrap();
+        let before = tick();
+        let id = t.insert().set("id", 1).set("memo", "original").commit().unwrap();
+        let other = t.insert().set("id", 2).set("memo", "other").commit().unwrap();
+        let at = tick();
+        t.entity(id).set("memo", "changed").commit().unwrap();
+        let after = tick();
+        drop(db);
+        let (file, _) = payloads(&path).into_iter().find(|(_, b)| b == b"original").unwrap();
+        match damage {
+            "missing" => std::fs::remove_file(&file).unwrap(),
+            "same-length" => std::fs::write(&file, b"replaced").unwrap(),
+            _ => std::fs::write(&file, b"origina").unwrap(),
+        }
+        for readonly in [true, false] {
+            let db = if readonly { Database::open_immutable(&path) } else { Database::open(&path) }.unwrap();
+            let t = db.get_table("tasks").unwrap();
+            let then = t.for_system_time_as_of(at);
+            assert!(then.get(id, "memo").is_err(), "{damage}: get");
+            assert!(then.where_eq("memo", "original").is_err(), "{damage}: where_eq");
+            assert!(then.count_eq("memo", "original").is_err(), "{damage}: count_eq");
+            assert!(t.for_system_time_all().versions(id, "memo").is_err(), "{damage}: versions");
+            // 読めない版に触らない読み
+            assert_eq!(then.get(other, "memo").unwrap(), text("other"));
+            assert_eq!(then.where_eq("memo", "other").unwrap(), vec![other]);
+            assert_eq!(then.where_eq("memo", "never").unwrap(), vec![]);
+            assert_eq!(then.where_eq("memo", "replaced").unwrap(), vec![]);
+            let now = t.for_system_time_as_of(after);
+            assert_eq!(now.get(id, "memo").unwrap(), text("changed"));
+            assert_eq!(now.where_eq("memo", "changed").unwrap(), vec![id]);
+            assert_eq!(now.where_eq("memo", "original").unwrap(), vec![], "その時点に読めない版の行は居ない");
+            if before >= t.history_starts_at("memo").unwrap() {
+                assert_eq!(t.for_system_time_as_of(before).where_eq("memo", "original").unwrap(), vec![]);
+            }
+            assert_eq!(t.entity(id).get("memo"), text("changed"));
+        }
+        let _ = std::fs::remove_dir_all(path);
+    }
+}

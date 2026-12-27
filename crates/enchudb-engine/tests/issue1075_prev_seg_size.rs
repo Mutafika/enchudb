@@ -29,6 +29,12 @@ const PAGE_SLOTS: u32 = 128;
 /// 目次の page 1 つが覆う場所
 const LEAF_SLOTS: u32 = 128 * 1024;
 
+/// OS の page の大きさ (`SegmentMap` は segment をこの境まで伸ばす)。
+fn os_page() -> u64 {
+    // SAFETY: 引数の無い問い合わせ
+    unsafe { libc::sysconf(libc::_SC_PAGESIZE) as u64 }
+}
+
 struct Db(String);
 
 impl Drop for Db {
@@ -107,7 +113,8 @@ fn prev_seg_grows_with_the_pages_of_the_reused_slots() {
         let (len, disk, reserve) = prev_seg_size(&db);
         // 目次の目次 (予約 131072 場所ごとに 4 B、 page の境まで)
         let dir = (u64::from(reserve.div_ceil(LEAF_SLOTS)) * 4).div_ceil(PAGE) * PAGE;
-        let apparent_max = LOG_END + dir + pages * PAGE + 64 * 1024;
+        // 先回りの 64 KiB の後、 OS の page の境まで切り上げる (macOS の arm64 は 16 KiB、 #1127)
+        let apparent_max = (LOG_END + dir + pages * PAGE + 64 * 1024).next_multiple_of(os_page());
         // 実ディスク: header・log に積んだ件 (48 B)・目次の目次・page と、 先回りの分
         let disk_max = 128 * 1024 + u64::from(n) * 48 + dir + pages * PAGE;
         eprintln!("n {n}: pages {pages}, prev.seg {len} B apparent / {disk} B on disk (max {apparent_max} / {disk_max})");

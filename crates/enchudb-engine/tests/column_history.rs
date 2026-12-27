@@ -1230,6 +1230,8 @@ mod power_loss {
             })));
         }
         let to = s.0.join("copy");
+        // 写し先を先に作る: 無いと APFS では directory ごと clone して、 1 つずつ写す道 (`CopiedEntry`) を通らない (#1126)
+        std::fs::create_dir(&to).unwrap();
         let r = eng.snapshot_export(to.to_str().unwrap());
         write_out_hook::set(None);
         r.unwrap();
