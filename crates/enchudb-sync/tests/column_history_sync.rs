@@ -1246,3 +1246,168 @@ fn valid_first_delete_survives_repair_and_another_reopen() {
         assert_eq!(v, None, "log {len} -> {restored}");
     }
 }
+
+// ─── Leaf の列 ───
+
+const BODY: &str = "notes.memo";
+
+/// Leaf の列に履歴を宣言した受け手 (peer 2)。 `slots` = 表 `notes` の枠、 `full` なら残りの枠を別の表に渡して足せなくする。
+fn leaf_peer(path: &str, slots: u32, full: bool) -> Arc<Engine> {
+    let mut e = Engine::create_with_capacity(path, 4096).unwrap();
+    e.define_table("notes", slots).unwrap();
+    e.define_himo_in("notes", "memo", ValueType::Leaf, 0).unwrap();
+    e.enable_sync_tables().unwrap();
+    let rest = e.remaining_eid_capacity();
+    if full && rest > 0 {
+        e.define_table("pad", rest).unwrap();
+    }
+    let eng = Engine::concurrentize_with_oplog(e, CAP).unwrap();
+    eng.set_peer_id(2);
+    eng.declare_history(BODY).unwrap();
+    eng
+}
+
+fn tie_leaf(at: Hlc, world: EntityId, bytes: &[u8]) -> WireRecord {
+    WireRecord::unsigned(at, at.peer, DecodedOp::TieLeaf {
+        eid: world,
+        himo_name: BODY.into(),
+        himo_kind: ValueType::Leaf as u8,
+        bytes: bytes.to_vec(),
+    })
+}
+
+/// 行 `row` の本文の版 (古い順、 `None` = 消えた)。
+fn bodies(eng: &Engine, row: EntityId) -> Vec<Option<String>> {
+    let hid = eng.himo_id(BODY).unwrap() as u16;
+    eng.history(row, BODY)
+        .unwrap()
+        .into_iter()
+        .map(|c| c.value.map(|k| String::from_utf8(eng.history_leaf_bytes(hid, k).unwrap()).unwrap()))
+        .collect()
+}
+
+fn some(s: &str) -> Option<String> {
+    Some(s.into())
+}
+
+/// #1120: 消えた他の peer の行の場所を使い回し、 表に空きが無い (写像を作り直せない) 所へ、 削除より前の Leaf が届く。 数の列と同じく
+/// 消えた行の履歴に入る。 削除より後の本文は入らず、 場所の今の行は変わらない。
+#[test]
+fn a_delayed_leaf_reaches_the_deleted_row_when_the_table_is_full() {
+    for reopen_first in [false, true] {
+        let path = tmp_path("leaf-full");
+        let _dir = Dir(path.clone());
+        let mut eng = leaf_peer(&path, 4, true);
+        let tr = Arc::new(InMemoryTransport::new());
+        let world = enchudb_oplog::make_eid(1, 0);
+        let base = now_ms() + 5_000;
+        tr.publish(1, vec![tie_leaf(h(base, 0, 1), world, b"first"), delete(h(base + 20, 0, 1), 1, world)]);
+        assert_eq!(Syncer::new(eng.clone(), tr.clone()).pull_once(1).received, 2);
+        let old = eng.history_row_of(world).unwrap();
+        let mut new = None;
+        for _ in 0..4 {
+            let r = eng.entity_in("notes").unwrap();
+            eng.tie_text_to(r, BODY, "fresh");
+            if eng.eid_slot(r) == eng.eid_slot(old) {
+                new = Some(r);
+            }
+        }
+        let new = new.expect("前提: 消えた行の場所を使い回した");
+        assert!(eng.resolve_remote_eid_existing(world).is_none(), "前提: 写像が無い");
+        if reopen_first {
+            drop(eng);
+            eng = Engine::open_concurrent_with_oplog(&path, CAP).unwrap();
+            eng.set_peer_id(2);
+        }
+        tr.publish(3, vec![tie_leaf(h(base + 10, 0, 3), world, b"delayed"), tie_leaf(h(base + 30, 0, 3), world, b"too late")]);
+        assert_eq!(Syncer::new(eng.clone(), tr.clone()).pull_once(3).received, 2);
+        let check = |db: &Engine| {
+            assert_eq!(db.history_row_of(world), Some(old));
+            assert_eq!(bodies(db, old), [some("first"), some("delayed"), None]);
+            assert_eq!(db.get_text_owned(new, BODY).as_deref(), Some(&b"fresh"[..]));
+            assert_eq!(bodies(db, new), [some("fresh")]);
+        };
+        check(&eng);
+        drop(eng);
+        let eng = Engine::open_concurrent_with_oplog(&path, CAP).unwrap();
+        eng.set_peer_id(2);
+        check(&eng);
+    }
+}
+
+/// 遅れて届く本文 `b"B"` (時刻 +20) が入る所。
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Late {
+    /// 今の値より前
+    BeforeCurrent,
+    /// 削除より前 (行は消えている)
+    BeforeDelete,
+    /// 削除より前で、 場所は使い回されて表に空きが無い (#1120 の道)
+    BeforeDeleteReused,
+    /// 削除より後 (履歴に要らない)
+    AfterDelete,
+}
+
+/// #1121: 履歴にだけ入る本文を置けなかった時は、 当てたことにせず cursor を止める。 置けるようになった後の pull で 1 回だけ入る。
+/// 履歴に要らない本文では止めない。
+#[test]
+fn a_delayed_leaf_is_redelivered_after_an_archive_error() {
+    for late in [Late::BeforeCurrent, Late::BeforeDelete, Late::BeforeDeleteReused, Late::AfterDelete] {
+        let path = tmp_path("leaf-retry");
+        let _dir = Dir(path.clone());
+        let reused = late == Late::BeforeDeleteReused;
+        let eng = leaf_peer(&path, if reused { 4 } else { 64 }, reused);
+        let hid = eng.himo_id(BODY).unwrap();
+        let tr = Arc::new(InMemoryTransport::new());
+        let sync = Syncer::new(eng.clone(), tr.clone());
+        let world = enchudb_oplog::make_eid(1, 0);
+        let base = now_ms() + 5_000;
+        let last = match late {
+            Late::BeforeCurrent => tie_leaf(h(base + 30, 0, 1), world, b"C"),
+            Late::AfterDelete => delete(h(base + 10, 0, 1), 1, world),
+            _ => delete(h(base + 30, 0, 1), 1, world),
+        };
+        tr.publish(1, vec![tie_leaf(h(base, 0, 1), world, b"A"), last]);
+        assert_eq!(sync.pull_once(1).received, 2);
+        let row = eng.history_row_of(world).unwrap();
+        if reused {
+            for _ in 0..4 {
+                let r = eng.entity_in("notes").unwrap();
+                eng.tie_text_to(r, BODY, "fresh");
+            }
+            assert!(eng.resolve_remote_eid_existing(world).is_none(), "前提: 写像が無い");
+        }
+        tr.publish(3, vec![tie_leaf(h(base + 20, 0, 3), world, b"B")]);
+        // 本文の置き場を file に差し替える間だけ、 置けない
+        let dir = std::path::Path::new(&path).join("hist").join(format!("{hid:04}.leaf"));
+        let saved = dir.with_extension("saved");
+        std::fs::rename(&dir, &saved).unwrap();
+        std::fs::write(&dir, b"temporarily unavailable").unwrap();
+        let failed = sync.pull_once(3);
+        std::fs::remove_file(&dir).unwrap();
+        std::fs::rename(&saved, &dir).unwrap();
+        let expected = match late {
+            Late::BeforeCurrent => vec![some("A"), some("B"), some("C")],
+            Late::AfterDelete => vec![some("A"), None],
+            _ => vec![some("A"), some("B"), None],
+        };
+        if late == Late::AfterDelete {
+            assert_eq!(failed.rejected_capacity, 0, "履歴に要らない本文で止まった");
+        } else {
+            assert_eq!(failed.rejected_capacity, 1, "{late:?}: 置けなかった本文を当てたことにした");
+            assert_eq!(failed.min_rejected_hlc, Some(h(base + 20, 0, 3)));
+            assert!(sync.cursors_of(3).is_empty());
+            assert_eq!(sync.pull_once(3).received, 1, "{late:?}");
+        }
+        assert_eq!(sync.pull_once(3).received, 0, "{late:?}");
+        assert_eq!(bodies(&eng, row), expected, "{late:?}");
+        // 同じ record がもう一度届いても (cursor を持たない受け手)、 版は増えない
+        assert_eq!(Syncer::new(eng.clone(), tr.clone()).pull_once(3).received, 1);
+        assert_eq!(bodies(&eng, row), expected, "{late:?}: 配り直しで版が増えた");
+        drop(sync);
+        drop(eng);
+        let eng = Engine::open_concurrent_with_oplog(&path, CAP).unwrap();
+        eng.set_peer_id(2);
+        assert_eq!(bodies(&eng, row), expected, "{late:?}: 開き直した後");
+    }
+}

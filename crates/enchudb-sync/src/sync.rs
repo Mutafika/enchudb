@@ -2391,17 +2391,19 @@ impl Syncer {
 
     /// 列の履歴 (sync する DB): もう無い自分の行宛ての record (引かずに捨てる) の書き込みを、 削除より前なら消えた行の鎖へ
     /// (`Engine::hist_note_unapplied`)。 列が宣言されていなければ値を訳さない (行も払い出さない)。
-    fn note_unapplied_history(&self, rec: &WireRecord) {
+    ///
+    /// 返すのは record の結果: 普段は `r` のまま、 履歴に要る本文を置けなかったら `RejectedCapacity` (#1121: cursor を止めて再配送させる)。
+    fn note_unapplied_history(&self, rec: &WireRecord, r: ApplyResult) -> ApplyResult {
         let (eid, hid, value) = match &rec.op {
             DecodedOp::Tie { eid, himo_id, value } if self.engine.hist_wants(*himo_id) => {
                 let v = if self.engine.himo_is_ref(*himo_id) {
-                    let Ok(foreign) = u32::try_from(*value) else { return };
+                    let Ok(foreign) = u32::try_from(*value) else { return r };
                     match self.engine.try_resolve_remote_ref_value(rec.author_peer, foreign, *himo_id) {
                         Ok(Some(v)) => u64::from(v),
-                        _ => return,
+                        _ => return r,
                     }
                 } else {
-                    let Some(v) = self.engine.try_translate_remote_vid(rec.author_peer, *himo_id, *value) else { return };
+                    let Some(v) = self.engine.try_translate_remote_vid(rec.author_peer, *himo_id, *value) else { return r };
                     v
                 };
                 (*eid, *himo_id, Some(v))
@@ -2409,27 +2411,30 @@ impl Syncer {
             DecodedOp::TieRef { eid, himo_id, target } if self.engine.hist_wants(*himo_id) => {
                 match self.engine.try_resolve_remote_ref_value(enchudb_oplog::eid_peer(*target), enchudb_oplog::eid_local(*target), *himo_id) {
                     Ok(Some(v)) => (*eid, *himo_id, Some(u64::from(v))),
-                    _ => return,
+                    _ => return r,
                 }
             }
             DecodedOp::TieNamed { eid, himo_name, value, .. } => {
-                let Some(h) = self.engine.himo_id(himo_name).and_then(|h| u16::try_from(h).ok()) else { return };
+                let Some(h) = self.engine.himo_id(himo_name).and_then(|h| u16::try_from(h).ok()) else { return r };
                 if !self.engine.hist_wants(h) {
-                    return;
+                    return r;
                 }
-                let Some(v) = self.engine.try_translate_remote_vid(rec.author_peer, h, *value) else { return };
+                let Some(v) = self.engine.try_translate_remote_vid(rec.author_peer, h, *value) else { return r };
                 (*eid, h, Some(v))
             }
             DecodedOp::TieLeaf { eid, himo_name, bytes, .. } => {
-                if let Some(h) = self.engine.himo_id(himo_name) {
-                    self.engine.hist_note_unapplied_leaf(*eid, h as u16, bytes, rec.hlc);
-                }
-                return;
+                return match self.engine.himo_id(himo_name) {
+                    Some(h) if self.engine.hist_note_unapplied_leaf(*eid, h as u16, bytes, rec.hlc) == RemoteApply::RejectedCapacity => {
+                        ApplyResult::RejectedCapacity
+                    }
+                    _ => r,
+                };
             }
             DecodedOp::Untie { eid, himo_id } => (*eid, *himo_id, None),
-            _ => return,
+            _ => return r,
         };
         self.engine.hist_note_unapplied(eid, hid, value, rec.hlc);
+        r
     }
 
     /// `bound`: `bind_by_primary_key` が束ねた / 払い出した local eid (Tie だけ。 あれば写像を引き直さない)。
@@ -2465,8 +2470,7 @@ impl Syncer {
                 _ => {}
             }
             // 列の履歴 (sync する DB): 削除より前の書き込みは、 消えた行の鎖へ (削除の後に届いても)
-            self.note_unapplied_history(rec);
-            return ApplyResult::SkippedOlder;
+            return self.note_unapplied_history(rec, ApplyResult::SkippedOlder);
         }
         match &rec.op {
             DecodedOp::Tie { eid, himo_id, value } => {
@@ -2483,8 +2487,7 @@ impl Syncer {
                     Ok(Some(e)) => e,
                     Ok(None) => {
                         // 列の履歴 (sync する DB): 行を払い出せない (表が一杯) 消えた行宛ての書き込みも、 削除より前ならその行の鎖へ
-                        self.note_unapplied_history(rec);
-                        return ApplyResult::Dropped;
+                        return self.note_unapplied_history(rec, ApplyResult::Dropped);
                     }
                     Err(r) => return ApplyResult::from(r),
                 };
@@ -2641,8 +2644,7 @@ impl Syncer {
                 let local_eid = match self.engine.try_resolve_remote_eid(*eid, *himo_id) {
                     Ok(Some(e)) => e,
                     Ok(None) => {
-                        self.note_unapplied_history(rec);
-                        return ApplyResult::Dropped;
+                        return self.note_unapplied_history(rec, ApplyResult::Dropped);
                     }
                     Err(r) => return ApplyResult::from(r),
                 };
@@ -2687,8 +2689,7 @@ impl Syncer {
                 let local_eid = match self.engine.try_resolve_remote_eid(*eid, *himo_id) {
                     Ok(Some(e)) => e,
                     Ok(None) => {
-                        self.note_unapplied_history(rec);
-                        return ApplyResult::Dropped;
+                        return self.note_unapplied_history(rec, ApplyResult::Dropped);
                     }
                     Err(r) => return ApplyResult::from(r),
                 };
@@ -2740,8 +2741,7 @@ impl Syncer {
                 let local_eid = match self.engine.try_resolve_remote_eid(*eid, local_hid) {
                     Ok(Some(e)) => e,
                     Ok(None) => {
-                        self.note_unapplied_history(rec);
-                        return ApplyResult::Dropped;
+                        return self.note_unapplied_history(rec, ApplyResult::Dropped);
                     }
                     Err(r) => return ApplyResult::from(r),
                 };
@@ -2785,7 +2785,8 @@ impl Syncer {
                 };
                 let local_eid = match self.engine.try_resolve_remote_eid(*eid, local_hid) {
                     Ok(Some(e)) => e,
-                    Ok(None) => return ApplyResult::Dropped,
+                    // 列の履歴: 行を払い出せない (表が一杯) 消えた行宛てでも、 削除より前ならその行の鎖へ (Tie と同じ、 #1120)
+                    Ok(None) => return self.note_unapplied_history(rec, ApplyResult::Dropped),
                     Err(r) => return ApplyResult::from(r),
                 };
                 // #917: Tie と同じ (当てる行を lock の下で確かめる、 読み直し [P])
@@ -2798,7 +2799,7 @@ impl Syncer {
                 let Some(held) = self.engine.hold_remote_row(*eid, local_eid) else {
                     return self.apply_one(store, rec, None, dying); // 引いた後に付け替わった: 引き直す
                 };
-                let r = ApplyResult::from(self.engine.remote_tieleaf_apply_at(local_eid, row, local_hid, bytes, rec.hlc));
+                let mut r = ApplyResult::from(self.engine.remote_tieleaf_apply_at(local_eid, row, local_hid, bytes, rec.hlc));
                 // #1034 の読み直し [F1]: TieRef と同じ
                 if self.gone_after_resolve(r, local_eid, row) {
                     drop(held);
@@ -2806,7 +2807,7 @@ impl Syncer {
                 }
                 // #928 の読み直し [5]: カードは当てた後に (TieRef と同じ)
                 if r == ApplyResult::SkippedOlder {
-                    self.engine.hist_note_unapplied_leaf(*eid, local_hid, bytes, rec.hlc);
+                    r = self.note_unapplied_history(rec, r);
                 }
                 self.engine.note_bound_leaf(local_eid, *eid, local_hid, bytes, rec.hlc);
                 drop(held);

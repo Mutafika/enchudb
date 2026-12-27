@@ -95,41 +95,43 @@ impl Engine {
         self.hist_note_lost_with(local, himo_id, hlc, || value.map(|raw| self.history_cell(himo_id, raw)).transpose());
     }
 
-    // A rejected TieLeaf has bytes but no Leaf offset. Convert only after
-    // checking the row identity, deletion and the settled history horizon.
+    /// [`Self::hist_note_lost`] の、 値を後から作る形 (Leaf: 負けた TieLeaf は bytes だけを持つ)。 `value` は行・削除・確定の線を
+    /// 確かめて、 履歴に要ると決まってから呼ぶ。 要るのに足せなければ false (#1121: 受信はその record を再配送させる)。
     pub(super) fn hist_note_lost_with(
         &self, local: u32, himo_id: u16, hlc: Hlc, value: impl FnOnce() -> io::Result<Option<u64>>,
-    ) {
+    ) -> bool {
         let hid = himo_id as usize;
         if hlc == Hlc::ZERO || self.hist.get(hid).is_none_or(|h| !h.is_sync()) {
-            return;
+            return true;
         }
         // 削除優先: 消した行 / 削除より古い書き込み
         if self.slot_is_dead(local) {
-            return;
+            return true;
         }
         let tomb = self.tombstone_version_of(local);
         if tomb != Hlc::ZERO && hlc < tomb {
-            return;
+            return true;
         }
         // 同じ record の当て直し (cell の版数と同じ): 履歴にはもう在る
         if self.version_of(local, himo_id) == hlc {
-            return;
+            return true;
         }
         // 古い区間を捨てる側が入れ替える列を掴んでから足す (`live_set` の WAL の無い書き手と同じ)
-        let Some(h) = self.hist.pin(hid) else { return };
+        let Some(h) = self.hist.pin(hid) else { return true };
         let t = history::pack(hlc);
         if t <= h.fixed() {
-            return;
+            return true;
         }
         let Ok(value) = value() else {
             self.record_fault(FaultKind::DiskSpace, "history: cannot archive Leaf");
-            return;
+            return false;
         };
         let eid = self.generations().local(local);
         if h.note_raw_by(local, eid, value, t, 0, hlc.peer).is_err() {
             self.record_fault(FaultKind::DiskSpace, "history: cannot grow the history segment — the change is not in the history");
+            return false;
         }
+        true
     }
 
     /// sync する DB の受信から (行の lock の下): もう消えている行 `local` (最後の行) への、 別の peer の削除 (2 人が別々に消した)。
@@ -172,26 +174,33 @@ impl Engine {
     #[inline]
     pub fn hist_note_unapplied(&self, world: enchudb_oplog::EntityId, himo: u16, value: Option<u64>, hlc: Hlc) {
         if self.hist.any() {
-            self.hist_note_unapplied_slow(world, himo, value, hlc);
+            self.hist_note_unapplied_with(world, himo, hlc, || Ok(value));
         }
     }
 
+    /// [`Self::hist_note_unapplied`] の、 値を後から作る形。 `value` は履歴に要ると決まってから呼ぶ。 要るのに足せなければ false。
     #[cold]
-    fn hist_note_unapplied_slow(&self, world: enchudb_oplog::EntityId, himo: u16, value: Option<u64>, hlc: Hlc) {
+    pub(super) fn hist_note_unapplied_with(
+        &self,
+        world: enchudb_oplog::EntityId,
+        himo: u16,
+        hlc: Hlc,
+        value: impl FnOnce() -> io::Result<Option<u64>>,
+    ) -> bool {
         let hid = himo as usize;
         if hlc == Hlc::ZERO || self.hist.get(hid).is_none_or(|h| !h.is_sync()) {
-            return;
+            return true;
         }
-        let Some((row, tomb)) = self.hist_dead_row_of(world) else { return };
+        let Some((row, tomb)) = self.hist_dead_row_of(world) else { return true };
         if tomb == Hlc::ZERO {
-            return;
+            return true;
         }
         let slot = self.generations().split(row).0;
         let t = history::pack(hlc);
         let _row = self.row_locks.write(slot);
-        let Some(h) = self.hist.pin(hid) else { return };
+        let Some(h) = self.hist.pin(hid) else { return true };
         if t <= h.fixed() {
-            return;
+            return true;
         }
         // 削除の集まり: 削除の版数 (一番新しい削除)・受けた削除の時刻の表 (2 人以上が別々に消した行: 一番古い削除が届いた時に宣言した
         // 列のどれにも値が無くても残る)・宣言した sync の列の削除の entry
@@ -210,21 +219,27 @@ impl Engine {
         // 一番古い削除より後の書き込みは入れない (その削除を先に受けた peer は捨てた: 削除優先。 削除の版数 = 一番新しい削除も
         // 集まりに居るので、 どの削除よりも後の書き込みもここで落ちる)
         if dels.first().is_some_and(|&d| d <= (t, hlc.peer)) {
-            return;
+            return true;
         }
+        let Ok(value) = value() else {
+            self.record_fault(FaultKind::DiskSpace, "cannot save delayed Leaf history");
+            return false;
+        };
         // 場所の最後の行でない (使い回した場所の前の住人): 鎖の頭にしない
         let prev = if self.last_local_of_slot(slot) != row { history::flag::PEND } else { 0 };
         if h.note_raw_by(slot, row, value, t, prev, hlc.peer).is_err() {
             self.record_fault(FaultKind::DiskSpace, "history: cannot grow the history segment — the change is not in the history");
-            return;
+            return false;
         }
         // この列に無い削除の entry (この列に値の無いまま消えた行): 足す。 確定済みの線以下は足さない (削除はその前に入っている)
         let have = h.delete_keys(slot, row);
         for d in dels {
             if d.0 > h.fixed() && !have.contains(&d) && h.note_raw_by(slot, row, None, d.0, history::flag::DELETE | prev, d.1).is_err() {
                 self.record_fault(FaultKind::DiskSpace, "history: cannot grow the history segment — the change is not in the history");
+                return false;
             }
         }
+        true
     }
 
     /// sync する DB の受信の削除 (宛名 `world`、 版数 `hlc`) を当てる前に: その削除と、 それまでに知っていた削除 (行の削除の版数 /
@@ -594,9 +609,7 @@ impl Engine {
         if let Err(e) = self.persist_hist_decls_under(&g) {
             self.hist.remove(id);
             HistCol::remove_files(dir, id as u16);
-            if !self.hist.any_declared() {
-                let _ = self.stamp_history_version(false);
-            }
+            let _ = self.stamp_history_version(self.hist.any_declared());
             return Err(format!("declare_history: cannot write the declaration to the tables file: {e}"));
         }
         Ok(true)
@@ -635,9 +648,10 @@ impl Engine {
         if std::env::var_os("ENCHU_TEST_ABORT_AFTER_DROP_DECL").is_some() {
             std::process::abort();
         }
-        // 宣言を全部外したら version を上げる前に戻す (旧 binary で開ける)。 戻せなくても file は消す (前はここで抜けて残した:
-        // レビュー B8)。 戻せなかった version は次に書き手で開いた時に合わせる (`settle_history_version`)
-        let stamped = if self.hist.any_declared() { Ok(()) } else { self.stamp_history_version(false) };
+        // version を残りの宣言に合わせる (旧 binary で開ける): 全部外したら上げる前に戻し、 最後の Leaf の宣言を外したら v18 から
+        // v16 / v17 に下げる (#1122: 前は下げず、 断られた宣言の巻き戻しの後も v18 のままだった)。 戻せなくても file は消す (前は
+        // ここで抜けて残した: レビュー B8)。 戻せなかった version は次に書き手で開いた時に合わせる (`settle_history_version`)
+        let stamped = self.stamp_history_version(self.hist.any_declared());
         #[cfg(not(target_arch = "wasm32"))]
         if let Backing::Segments(set) = &self.backing {
             HistCol::remove_files(set.dir(), id as u16);
@@ -654,22 +668,26 @@ impl Engine {
         Ok(true)
     }
 
-    /// header の version を履歴の宣言に合わせる: `on` なら v16 (sync する DB は v17、 上げる前の version を控える)、 でなければ控えた
-    /// version に戻す。 既に合っていれば何もしない。 header の他の書き手 (紐の定義・枠の伸ばし・世代への移り) と並べる。
+    /// header の version を履歴の宣言に合わせる: `on` なら v16 (sync する DB は v17、 Leaf の列の宣言があれば v18。 上げる前の version
+    /// を控える)、 でなければ控えた version に戻す。 既に合っていれば何もしない。 header の他の書き手 (紐の定義・枠の伸ばし・世代への
+    /// 移り) と並べる。
     pub(super) fn stamp_history_version(&self, on: bool) -> io::Result<()> {
         self.stamp_history_version_for(on, false)
     }
 
-    fn stamp_history_version_for(&self, on: bool, leaf: bool) -> io::Result<()> {
+    /// `adding_leaf` = これから Leaf の列の宣言を足す (まだ宣言の一覧に居ない)。
+    fn stamp_history_version_for(&self, on: bool, adding_leaf: bool) -> io::Result<()> {
         #[cfg(not(target_arch = "wasm32"))]
         if matches!(self.backing, Backing::Segments(_)) {
+            // 今ある宣言 (開けずに持ち越した物も) から決める: 今の version からは決めない (#1122)
+            let leaf = adding_leaf || self.hist_decls_raw().iter().any(|&(h, _)| self.value_types.get(h as usize) == Some(&ValueType::Leaf));
             let _def = self.himo_def_lock.lock().unwrap_or_else(|p| p.into_inner());
             // header は backing 越しに書く。 書き込みの lock で header の他の書き手 (layout を書きで取る) と並べる
             #[allow(clippy::readonly_write_lock)]
             let layout = self.layout.write().unwrap();
             let buf = self.backing.header_mut(layout.header_size);
             let cur = u32::from_le_bytes(buf[H_VERSION..H_VERSION + 4].try_into().unwrap());
-            let target = if leaf || cur == FILE_VERSION_HISTORY_LEAF { FILE_VERSION_HISTORY_LEAF } else if self.hist_sync() { FILE_VERSION_HISTORY_SYNC } else { FILE_VERSION_HISTORY };
+            let target = if leaf { FILE_VERSION_HISTORY_LEAF } else if self.hist_sync() { FILE_VERSION_HISTORY_SYNC } else { FILE_VERSION_HISTORY };
             if (on && cur == target) || (!on && !is_history_version(cur)) {
                 return Ok(());
             }
@@ -691,7 +709,7 @@ impl Engine {
             write_header_crc(buf);
             self.backing.flush_header(layout.header_size)?;
         }
-        let _ = (on, leaf);
+        let _ = (on, adding_leaf);
         Ok(())
     }
 
