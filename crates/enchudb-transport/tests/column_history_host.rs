@@ -401,3 +401,78 @@ fn a_write_between_two_deletes_of_a_row_without_values_stays_out_everywhere() {
     drop((c1, c2, c3, host));
     cleanup(&[&hp, &p1, &p2, &p3]);
 }
+
+// ─── Leaf の列 ───
+
+const BODY: &str = "notes.body";
+
+/// 名前 `k` と本文 `body` (Leaf、 履歴を宣言) の表 `notes` の sync の DB。
+fn leaf_db(path: &str, peer: PeerId) -> Arc<Engine> {
+    {
+        let mut e = Engine::create_with_cell_version(path, 65_536).unwrap();
+        e.define_table("notes", 64).unwrap();
+        e.define_himo_in("notes", "k", ValueType::Number, 0).unwrap();
+        e.define_himo_in("notes", "body", ValueType::Leaf, 0).unwrap();
+        let k = e.himo_id("notes.k").unwrap() as u16;
+        e.set_table_pk("notes", k).unwrap();
+        e.enable_sync_tables().unwrap();
+        e.flush().unwrap();
+    }
+    let e = Engine::open_concurrent_with_oplog(path, 16 << 20).unwrap();
+    e.set_peer_id(peer);
+    assert_eq!(e.declare_history(BODY), Ok(true));
+    e
+}
+
+/// 行 `k` の本文の版 (古い順)。
+fn bodies(e: &Engine, k: u32) -> Vec<String> {
+    let hid = e.himo_id(BODY).unwrap() as u16;
+    let versions = e.history(row(e, k), BODY).unwrap();
+    versions.into_iter().map(|c| String::from_utf8(e.history_leaf_bytes(hid, c.value.unwrap()).unwrap()).unwrap()).collect()
+}
+
+/// #1121: 今の値より前の本文を、 ホストが一度だけ置けなかった。 ホストは受けたことにせず、 client が送り直して、 3 台とも同じ履歴になる
+/// (前はホストの履歴だけから恒久に抜けた)。
+#[test]
+fn a_past_text_the_host_could_not_save_arrives_later() {
+    const ROW: u32 = 7;
+    let (hp, p1, p2) = (tmp("leaf-host"), tmp("leaf-c1"), tmp("leaf-c2"));
+    let host_eng = leaf_db(&hp, HOST);
+    let host = HttpHost::start("127.0.0.1:0", host_eng.clone(), Some(format!("{hp}.cursors").into())).unwrap();
+    let url = format!("http://{}", host.addr());
+    let (a, b) = (client(leaf_db(&p1, 1), &url), client(leaf_db(&p2, 2), &url));
+    let write = |c: &Client, body: &str| {
+        c.eng.tie_text_to(row(&c.eng, ROW), BODY, body);
+        c.eng.oplog_commit();
+    };
+    let e = a.eng.entity_in("notes").unwrap();
+    a.eng.tie_to(e, "notes.k", ROW);
+    write(&a, "tokyo");
+    a.sync();
+    b.sync();
+    write(&a, "osaka");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    write(&b, "kyoto");
+    b.sync();
+    // ホストの本文の置き場を file に差し替える間だけ、 置けない
+    let hid = host_eng.himo_id(BODY).unwrap();
+    let dir = std::path::Path::new(&hp).join("hist").join(format!("{hid:04}.leaf"));
+    let saved = dir.with_extension("saved");
+    std::fs::rename(&dir, &saved).unwrap();
+    std::fs::write(&dir, b"temporarily unavailable").unwrap();
+    a.eng.oplog_sync().unwrap();
+    a.s.publish_since(Hlc::ZERO);
+    std::fs::remove_file(&dir).unwrap();
+    std::fs::rename(&saved, &dir).unwrap();
+    assert_eq!(bodies(&host_eng, ROW), ["tokyo", "kyoto"], "前提: ホストは一度置けなかった");
+    for _ in 0..3 {
+        a.sync();
+        b.sync();
+    }
+    for e in [&host_eng, &a.eng, &b.eng] {
+        assert_eq!(bodies(e, ROW), ["tokyo", "osaka", "kyoto"], "peer {}", e.peer_id());
+        assert_eq!(e.get_text_owned(row(e, ROW), BODY).as_deref(), Some(&b"kyoto"[..]), "peer {}", e.peer_id());
+    }
+    drop((a, b, host));
+    cleanup(&[&hp, &p1, &p2]);
+}
