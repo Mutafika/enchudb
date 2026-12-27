@@ -285,3 +285,68 @@ fn leaf_history_blocks_older_writers_and_cleans_up() {
     assert_eq!(header_version(&p), (before, 0));
     assert!(!archive.exists());
 }
+
+/// #1122: 最後の Leaf の宣言を外したら、 残りの宣言に合う version まで下げる (前は v18 のまま = 0.41.3 で開けない)。 控えはそのまま。
+#[test]
+fn dropping_the_last_leaf_history_lowers_the_version() {
+    for sync in [false, true] {
+        let s = Scratch::new(if sync { "leaf_lower_sync" } else { "leaf_lower" });
+        let p = s.db();
+        let mut eng = Engine::create_with_capacity(p.to_str().unwrap(), 65536).unwrap();
+        eng.define_table("t", 64).unwrap();
+        eng.define_himo_in("t", "v", ValueType::Number, 0).unwrap();
+        eng.define_himo_in("t", "a", ValueType::Leaf, 0).unwrap();
+        eng.define_himo_in("t", "b", ValueType::Leaf, 0).unwrap();
+        if sync {
+            eng.enable_sync_tables().unwrap();
+        }
+        eng.flush().unwrap();
+        eng.persist_tables().unwrap();
+        let eng = Engine::concurrentize_with_oplog(eng, CAP).unwrap();
+        let (before, _) = header_version(&p);
+        let plain = if sync { 17 } else { 16 };
+        eng.declare_history(V).unwrap();
+        assert_eq!(header_version(&p), (plain, before));
+        eng.declare_history("t.a").unwrap();
+        eng.declare_history("t.b").unwrap();
+        assert_eq!(header_version(&p), (18, before));
+        eng.drop_history("t.a").unwrap();
+        assert_eq!(header_version(&p), (18, before), "Leaf の宣言が残っているのに下げた");
+        eng.drop_history("t.b").unwrap();
+        assert_eq!(header_version(&p), (plain, before));
+        drop(eng);
+        let eng = reopen(&p);
+        assert_eq!(header_version(&p), (plain, before));
+        assert_eq!(eng.history_declarations(), [V]);
+        eng.drop_history(V).unwrap();
+        assert_eq!(header_version(&p), (before, 0));
+    }
+}
+
+/// #1122: 開けずに持ち越している Leaf の宣言 (`hist/` を落とした写し) がある間は v18 のまま。 外せば下がる。
+#[test]
+fn a_held_leaf_declaration_keeps_the_version() {
+    let s = Scratch::new("leaf_held");
+    let p = s.db();
+    let mut eng = Engine::create_with_capacity(p.to_str().unwrap(), 65536).unwrap();
+    eng.define_table("t", 64).unwrap();
+    eng.define_himo_in("t", "v", ValueType::Number, 0).unwrap();
+    let hid = eng.define_himo_in("t", "body", ValueType::Leaf, 0).unwrap();
+    eng.flush().unwrap();
+    eng.persist_tables().unwrap();
+    let (before, _) = header_version(&p);
+    eng.declare_history(V).unwrap();
+    eng.declare_history("t.body").unwrap();
+    drop(eng);
+    for f in std::fs::read_dir(p.join("hist")).unwrap().flatten() {
+        if f.file_name().to_string_lossy().starts_with(&format!("{hid:04}.")) && f.path().is_file() {
+            std::fs::remove_file(f.path()).unwrap();
+        }
+    }
+    let eng = reopen(&p);
+    assert!(eng.history_starts_at("t.body").is_err(), "前提: 宣言を持ち越した");
+    assert_eq!(eng.history_declarations(), [V, "t.body"]);
+    assert_eq!(header_version(&p), (18, before));
+    eng.drop_history("t.body").unwrap();
+    assert_eq!(header_version(&p), (16, before));
+}

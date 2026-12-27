@@ -804,6 +804,8 @@ pub struct HistCol {
     linked_upto: Pad<AtomicU64>,
     edecks: RwLock<HashMap<u64, EDeck, std::hash::BuildHasherDefault<U64Hash>>>,
     e_observed: AtomicBool,
+    /// Leaf の列: 履歴が指しているのに本文の file が無かった鍵 (昇順、 [`Self::lost_payloads`] が最初に 1 回調べる)
+    lost_payloads: OnceLock<Box<[u64]>>,
     /// 控えの間隔の下限 (差分の数)。 間隔は max(これ, 前の控えの束の大きさ) = 控えは 1 差分あたり 4 B 以下
     e_kmin: std::sync::atomic::AtomicUsize,
     /// 場所を取って書けなかった穴 (区間を作れなかった / 伸ばせなかった)。 繋ぐ側は穴だけを飛ばし、 他の書きかけは書き終わるのを待つ
@@ -1595,6 +1597,7 @@ impl HistCol {
             linked_upto: Pad(AtomicU64::new(0)),
             edecks: RwLock::new(HashMap::default()),
             e_observed: AtomicBool::new(false),
+            lost_payloads: OnceLock::new(),
             e_kmin: std::sync::atomic::AtomicUsize::new(1024),
             holes: Mutex::new(std::collections::BTreeSet::new()),
             linker_stop: AtomicBool::new(false),
@@ -2848,6 +2851,30 @@ impl HistCol {
             made += 1;
         }
         made
+    }
+
+    /// Leaf の列の履歴が指す鍵のうち、 `have` (在る本文の鍵) に居ない物 (昇順)。 最初の 1 回だけ entry と土台をなめて比べ、 後は覚えた
+    /// 答え (なめた後にこの process が足す entry の本文は、 entry より先に置いてある)。 `have` は entry をなめた後に呼ぶ: 先に一覧を
+    /// 取ると、 隣の書き手の process がその後に足した本文を 「無い」 と読む。
+    pub fn lost_payloads(&self, have: impl FnOnce() -> io::Result<Vec<u64>>) -> io::Result<&[u64]> {
+        if let Some(l) = self.lost_payloads.get() {
+            return Ok(l);
+        }
+        self.drain();
+        let mut keys: Vec<u64> = self.trim_state().map_or_else(Vec::new, |t| t.base.iter().map(|b| b.value).collect());
+        for idx in self.boundary()..self.linked_upto.load(Ordering::Acquire) {
+            if let Some(e) = self.valid(idx)
+                && e.flags & flag::VOID == 0
+            {
+                keys.push(e.value);
+            }
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        let mut have = have()?;
+        have.sort_unstable();
+        keys.retain(|k| *k != ABSENT && have.binary_search(k).is_err());
+        Ok(self.lost_payloads.get_or_init(|| keys.into()))
     }
 
     /// 読む前に末尾を繋ぐ (末尾が無ければ atomic 2 回)。
@@ -4536,6 +4563,9 @@ pub struct Histories {
     held: Mutex<Vec<(u16, u64)>>,
     /// 外している途中の紐 (`u32::MAX` = なし): `tables` に書く宣言から除く (宣言を書けてから列を外す。 書けなければ何も変えない)
     pub dropping: AtomicU32,
+    /// Leaf の本文の置き場 (`hist/NNNN.leaf/`) のうち、 中の名前が全部 disk に届いている紐 (本文を足すのもこの lock の下で 1 つずつ、
+    /// `Engine::archive_leaf`)
+    pub leaf_dirs_synced: Mutex<std::collections::BTreeSet<u16>>,
     /// 試験用 (crashsim): 宣言 (`tables`) の書き込みを失敗させる
     #[cfg(feature = "crashsim")]
     pub test_fail_decls: AtomicBool,
@@ -4787,6 +4817,7 @@ impl Default for Histories {
             decl_lock: Mutex::new(()),
             held: Mutex::new(Vec::new()),
             dropping: AtomicU32::new(u32::MAX),
+            leaf_dirs_synced: Mutex::new(std::collections::BTreeSet::new()),
             #[cfg(feature = "crashsim")]
             test_fail_decls: AtomicBool::new(false),
             #[cfg(feature = "crashsim")]
