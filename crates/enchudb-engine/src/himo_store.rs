@@ -260,7 +260,8 @@ impl<'a> Cells<'a> {
 /// (fused scan)。 eid の昇順。 組んだ紐が条件にある時、 または組む時に届いた紐がある時 (その紐は組む) は `None` (呼び手は組んだ
 /// 紐の中で最小の件数の値を軸にし、 組んでいない紐は照らした件数を数える、 `HimoStore::charge_cold_checks`)。 なめた cell の数を
 /// 各紐に足す。 条件が 1 つも無ければ `None`。
-pub(crate) fn scan_and_cold(conds: &[(&HimoStore, u64)]) -> Option<Vec<u32>> {
+/// `take` が false を返したらその場で止める。索引を組む判断は全件読む時と同じ。
+pub(crate) fn scan_and_cold_while(conds: &[(&HimoStore, u64)], mut take: impl FnMut(u32) -> bool) -> Option<()> {
     if conds.is_empty() {
         return None;
     }
@@ -279,10 +280,26 @@ pub(crate) fn scan_and_cold(conds: &[(&HimoStore, u64)]) -> Option<Vec<u32>> {
     if built {
         return None;
     }
+    // よくある 2 列の AND は、列の幅・長さ・値を外で 1 回だけ解決し、
+    // 行ごとに可変長の条件の配列をたどらない。数え方は下の多列の道と同じ。
+    if let [(a, x), (b, y)] = *conds {
+        let (Some(x), Some(y)) = (x.checked_add(1), y.checked_add(1)) else { return Some(()) };
+        let (left, right) = (Cells::of(a.col()), Cells::of(b.col()));
+        let n = left.len().min(right.len());
+        a.scanned.fetch_add(n as u64, Ordering::Relaxed);
+        b.scanned.fetch_add(n as u64, Ordering::Relaxed);
+        hook::at("fused_scan");
+        for i in 0..n {
+            if left.get(i) == x && right.get(i) == y && !take(i as u32) {
+                break;
+            }
+        }
+        return Some(());
+    }
     let mut want = Vec::with_capacity(conds.len());
     for &(_, v) in conds {
         // 列に書けない値 (stored 形式が溢れる) はどの cell も持たない
-        let Some(w) = v.checked_add(1) else { return Some(Vec::new()) };
+        let Some(w) = v.checked_add(1) else { return Some(()) };
         want.push(w);
     }
     let cells: Vec<Cells<'_>> = conds.iter().map(|&(h, _)| Cells::of(h.col())).collect();
@@ -292,15 +309,14 @@ pub(crate) fn scan_and_cold(conds: &[(&HimoStore, u64)]) -> Option<Vec<u32>> {
         h.scanned.fetch_add(n as u64, Ordering::Relaxed);
     }
     hook::at("fused_scan");
-    let mut out = Vec::new();
     let (first, rest) = cells.split_first().expect("conds is not empty");
     let (w0, wrest) = want.split_first().expect("conds is not empty");
     for i in 0..n {
-        if first.get(i) == *w0 && rest.iter().zip(wrest).all(|(c, &w)| c.get(i) == w) {
-            out.push(i as u32);
+        if first.get(i) == *w0 && rest.iter().zip(wrest).all(|(c, &w)| c.get(i) == w) && !take(i as u32) {
+            break;
         }
     }
-    Some(out)
+    Some(())
 }
 
 pub struct HimoStore {
@@ -1814,6 +1830,35 @@ impl HimoStore {
             out.dedup();
             out
         }
+    }
+
+    /// 軸以外の条件。索引がない場合と同じ atomic な列を使い、列の末尾より後は当たらない。
+    pub(crate) fn check_equal(&self, value: u64) -> impl Fn(u32) -> bool + '_ {
+        let cells = Cells::of(self.col());
+        let want = value.checked_add(1);
+        move |slot| (slot as usize) < cells.len() && Some(cells.get(slot as usize)) == want
+    }
+
+    /// `pull` と同じ候補を同じ順に使う。内部の照合と集計だけで使い、外部の関数は呼ばない。
+    pub(crate) fn with_equal_rows<R>(&self, value: u64, mut read: impl FnMut(&[u32]) -> R) -> R {
+        // Ref の世代、古い entry の照合・整理・重複除去、sparse の並びは既存の読みを通す。
+        if self.cylinder_built() && self.value_type != ValueType::Ref
+            && let Some(out) = self.cyl.with_clean_dense(value, &mut read)
+        {
+            return out;
+        }
+        read(&self.pull(value))
+    }
+
+    /// 等値の先頭だけ。索引を組む前は上限に届いたところで止める。
+    pub(crate) fn with_equal_prefix<R>(&self, value: u64, limit: usize, mut read: impl FnMut(&[u32]) -> R) -> R {
+        if limit != usize::MAX && self.scan_cold() {
+            let Some(want) = value.checked_add(1) else { return read(&[]) };
+            let cells = Cells::of(self.col());
+            let slots: Vec<_> = (0..cells.len()).filter(|&i| cells.get(i) == want).take(limit).map(|i| i as u32).collect();
+            return read(&slots);
+        }
+        self.with_equal_rows(value, |rows| read(&rows[..limit.min(rows.len())]))
     }
 
     /// [`pull`](Self::pull) の、 呼び手の buffer の後ろに足す版 (多くの値を続けて引く時に、 値ごとの Vec を

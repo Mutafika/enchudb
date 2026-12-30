@@ -73,18 +73,20 @@ fn name_records_are_compacted_outside_the_lock_and_read_back_the_same() {
             names[at] = if names[at] < ROWS { names[at] + ROWS } else { names[at] - ROWS };
             eng.tie_to_by_id(e, key, names[at]);
             rows[at] = e;
+            if round == 0 && i == 0 {
+                // 最初の書き出しは log だけ。その後、書き出しの lock の外で pkformer に移す
+                // (review987 [3])。consumer が先にまとめ直すこともある。次の名前を足す前に
+                // 空の log を確かめる。2 件目以降はその log に追記されてよい。
+                eng.persist_sync_state().unwrap();
+                assert!(len(&path, PKFORMER_LOG) > 0, "前提: 前の住人の名前を書き出した");
+                eng.compact_name_records_now();
+                assert!(len(&path, PKFORMER) > 0, "最初の書き出しの後に pkformer にまとめ直さない");
+                assert_eq!(len(&path, PKFORMER_LOG), 24, "まとめ直した後の log に record が残った");
+                assert_eq!(eng.pkformer_disk_diff().unwrap(), None);
+            }
         }
         eng.persist_sync_state().unwrap();
         assert_eq!(eng.pkformer_disk_diff().unwrap(), None, "{round} 回目: pkformer の disk と memory が違う");
-        if round == 0 {
-            // disk の無い DB の最初の書き出しは log だけ (memory の全部を `pkformer` に並べない)。 その後、 書き出しの lock の外で
-            // `pkformer` にまとめ直す (review987 [3]: log を読まない 0.37.4 以前も前の名前を読める)。 consumer の周期が先に走っていれば
-            // もう `pkformer` がある
-            assert!(len(&path, PKFORMER_LOG) > 0, "前提: 前の住人の名前を書き出した");
-            eng.compact_name_records_now();
-            assert!(len(&path, PKFORMER) > 0, "最初の書き出しの後に pkformer にまとめ直さない");
-            assert_eq!(len(&path, PKFORMER_LOG), 24, "まとめ直した後の log に record が残った");
-        }
         eng.compact_name_records_now();
         assert_eq!(eng.pkformer_disk_diff().unwrap(), None, "{round} 回目: まとめ直した後に pkformer の disk と memory が違う");
         let tombs = len(&path, PKTOMBS);

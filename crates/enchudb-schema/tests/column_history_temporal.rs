@@ -35,13 +35,28 @@ fn as_of_between_and_all() {
     let a = t.insert().set("id", 1).set("status", "open").set("prio", 3).commit().unwrap();
     let b = t.insert().set("id", 2).set("status", "open").set("prio", 1).commit().unwrap();
     let c = t.insert().set("id", 3).set("status", "open").set("prio", 2).commit().unwrap();
-    let t0 = tick();
+    // 表の作成直後は、両列の書き込みの時刻が壁時計より先の場合がある。
+    // 両方の列で、直前の変更を含む ms が確定したところを取る。
+    let settled = || {
+        let target = ["ticket.status", "ticket.prio"].map(|c| {
+            enchudb_engine::history::unpack(db.engine().history_clock(c).unwrap()).wall
+        }).into_iter().max().unwrap();
+        let start = std::time::Instant::now();
+        loop {
+            let ms = t.history_now_ms("status").unwrap().min(t.history_now_ms("prio").unwrap());
+            if ms >= target { break ms; }
+            assert!(start.elapsed() < std::time::Duration::from_secs(1), "history did not settle");
+            std::thread::sleep(std::time::Duration::from_micros(100));
+        }
+    };
+    let t0 = settled();
     t.entity(a).set("status", "closed").commit().unwrap();
     t.entity(b).set("prio", 5).commit().unwrap();
-    let t1 = tick();
+    let t1 = settled();
     t.entity(c).delete().unwrap();
     t.entity(b).set("status", "closed").commit().unwrap();
-    let t2 = tick();
+    let t2 = settled();
+    assert!(t0 < t1 && t1 < t2);
 
     // AS OF: 1 行
     let then = t.for_system_time_as_of(t0);
@@ -90,6 +105,9 @@ fn as_of_between_and_all() {
     assert!(matches!(then.get(a, "note"), Err(TemporalError::NoHistory(c)) if c == "note"));
     assert!(matches!(t.for_system_time_as_of(1).get(a, "status"), Err(TemporalError::BeforeHistoryStart { .. })));
     assert!(matches!(t.for_system_time_as_of(1).where_eq("status", "nope"), Err(TemporalError::BeforeHistoryStart { .. })));
+    assert!(matches!(t.for_system_time_as_of(1).count_eq("status", "nope"), Err(TemporalError::BeforeHistoryStart { .. })));
+    assert!(t.for_system_time_as_of(t2).count_eq("status", 1).is_err());
+    assert!(t.for_system_time_as_of(t2).count_eq("no_column", "open").is_err());
     let starts = t.history_starts_at("status").unwrap();
     assert!(starts >= declared_ms && starts <= t0, "履歴の始まり {starts}");
     let e = t.for_system_time_as_of(starts - 1).get(a, "status").unwrap_err();
@@ -138,8 +156,7 @@ fn delete_history_before() {
     let _ = std::fs::remove_dir_all(&path);
 }
 
-/// README の例をそのまま回す: 挿した後の `history_now_ms` の時点は、 すぐ後 (同じ ms) の書き換えを含まない (前は確定の線の ms を
-/// そのまま返し、 `as_of` がその ms の終わりまでを含むので、 同じ ms の書き換えが見えた: レビュー B2)。
+/// 挿入直後の確定済みの ms と、挿入を含む確定済みの ms を両方検査する（B2）。
 #[test]
 fn readme_example_history_now_ms() {
     for round in 0..30 {
@@ -148,8 +165,19 @@ fn readme_example_history_now_ms() {
         db.table("ticket").number("id").tag("status").number("prio").primary_key("id").history("id").history("status").build().unwrap();
         let t = db.get_table("ticket").unwrap();
         let a = t.insert().set("id", 1).set("status", "open").set("prio", 3).commit().unwrap();
-        let before = t.history_now_ms("status").unwrap();
+        let inserted = t.for_system_time_all().versions(a, "status").unwrap()[0].sys_start_ms;
+        let first = t.history_now_ms("status").unwrap();
+        let seen = t.for_system_time_as_of(first).get(a, "status").unwrap();
+        assert_eq!(seen, if first >= inserted { text("open") } else { None });
+        let mut before = first;
+        let start = std::time::Instant::now();
+        while before < inserted {
+            assert!(start.elapsed() < std::time::Duration::from_secs(1), "history did not settle");
+            std::thread::sleep(std::time::Duration::from_micros(100));
+            before = t.history_now_ms("status").unwrap();
+        }
         t.entity(a).set("status", "closed").commit().unwrap();
+        assert_eq!(t.for_system_time_as_of(first).get(a, "status").unwrap(), seen);
         assert_eq!(t.for_system_time_as_of(before).get(a, "status").unwrap(), text("open"), "round {round}");
         assert_eq!(t.for_system_time_as_of(before).where_eq("status", "open").unwrap(), vec![a], "round {round}");
         drop(t);
@@ -254,9 +282,14 @@ fn a_sync_db_takes_history_and_its_now_waits_for_the_peers() {
     db.engine().set_peer_id(7);
     let t = db.get_table("ticket").unwrap();
     let a = t.insert().set("id", 1).set("status", "open").commit().unwrap();
-    let t0 = tick();
+    // WAL は宣言の次の ms に進んでいることがある。両方の変更が同じ ms に入らないようにする。
+    let t0 = t.for_system_time_all().versions(a, "status").unwrap()[0].sys_start_ms;
+    while now_ms() <= t0 {
+        std::thread::sleep(std::time::Duration::from_micros(200));
+    }
     t.entity(a).set("status", "closed").commit().unwrap();
-    let t1 = tick();
+    let t1 = t.for_system_time_all().versions(a, "status").unwrap()[1].sys_start_ms;
+    assert!(t0 < t1);
     assert_eq!(t.for_system_time_as_of(t0).get(a, "status").unwrap(), text("open"));
     assert_eq!(t.for_system_time_as_of(t1).get(a, "status").unwrap(), text("closed"));
     let start = t.history_starts_at("status").unwrap();

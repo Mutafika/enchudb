@@ -28,6 +28,15 @@ fn cleanup(path: &std::path::Path) {
 }
 
 #[test]
+fn version_without_opening_a_database() {
+    for flag in ["--version", "-V"] {
+        let out = Command::new(bin()).arg(flag).output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, concat!("enchu ", env!("CARGO_PKG_VERSION"), "\n").as_bytes());
+    }
+}
+
+#[test]
 fn create_and_basic_repl_flow() {
     let db = tmp_db("basic");
 

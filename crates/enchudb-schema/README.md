@@ -454,6 +454,50 @@ for (eid, names) in delta.changed {
 
 指定列は同じ表の列。前回から結果に残っている各行について、`get_many` で取得した値を比較し、変わった列名だけを返す。費用は該当行の指定列全体の大きさに比例する。次の poll までに元の値に戻った変更は出ない。行ごとに読むので、複数行を同一時点で見た結果は保証しない。購読はメモリ上にあり、再起動後は初回の全件を取り直す。
 
+## 更新の直後を控えて読み直す
+
+ローカルの表で、複数列の状態を同じ時点で記録する。対象の列には先に
+`.history("qty").history("price").history("active")` を宣言しておく。変更列を毎回申告する必要はない。
+
+```rust
+let a = items.history_point(&["qty", "price", "active"])?;
+items.entity(id).set("qty", 0).commit()?;
+let b = items.history_point(&["qty", "price", "active"])?;
+let before = items.at_history_point(&a);
+let values = before.get_many(id, &["qty", "price"])?;
+let active = before.count_eq("active", 1)?;
+let ids = before.where_eq("active", 1)?;
+```
+
+- `history_now_ms` は最後まで確定したミリ秒を返す。直前の更新は次のミリ秒に入ることがある。
+  控えはミリ秒の途中でも書き終えた変更を含む。
+- 並行して書いている時は全列の位置を確認する。確認できなければ
+  `TemporalError::Point(HistoryPointError::Busy)` が返るので再試行できる。
+  複数の書き込みの途中も控えられる。数量と単価を必ず同時に切り替えたい場合は、アプリ側で更新と記録の順を決める。
+- 1 件は `a.to_bytes()` と `HistoryPoint::from_bytes(&bytes)`、同じ列の連続した控えは
+  `HistoryPoint::encode_series(&[a, b])` と `HistoryPoint::decode_series(&bytes)` で保存・復元する。
+  連続した控えは列ごとの位置と時刻の差分を記録する。変化がない列と、前回と同じだけ進んだ列が
+  3 つ以上並んだ部分は、最大 6 つを 2 バイトにまとめる。節約できるのは控えを保存する容量。
+  DB の書き出しが成功してから控えを外に出す。WAL ありなら `db.engine().oplog_sync()?`、なしなら
+  `db.engine().flush_clean()?` を使う。
+- 控えは値も行番号も持たない。元の DB と列の宣言を残す。同じ主キーで作り直した行の番号は変わるので、
+  当時の行番号を控えるか、履歴のある列の `where_eq` で引く。古い区間を捨てて控えの時刻が範囲を外れると
+  `BeforeHistoryStart` になる。控えていない列や宣言し直した列は `Mismatch` になる。
+- 作成は同期を使わない書き手に限る。正常に閉じた後は読み取り専用でも使える。DB を複製した後に
+  両方で書き進めると、控えだけではどちらの DB か判別できない。
+
+[在庫の例](examples/history_point.rs) は 7 回の棚卸しをまとめて保存し、DB を開き直して当時の金額を集計する。
+
+## 遅れて届いた変更と当時の値
+
+同期で確定済みの時刻より古い変更を受け取り、現在値に反映した場合、その変更は確定した線の直後に置く。
+直前の区間の値は端末ごとに異なることがある。`table.for_system_time_as_of(ms).get_with_status(eid, "qty")?`
+の `uncertain` が真なら、次の変更は実際にはその時点までに起きていたかもしれない。
+`value` が `None` でもこの印を確認できる。版の一覧では、その次の版の `RowVersion::uncertain` に対応する。
+
+`get` や `get_many` は値だけを返す。`where_eq` と `count_eq` は保存された履歴を使い、時刻の不確かさを返さない。
+同期の進み具合は別に `history_now_ms` で確認する。確定していても `uncertain` が立つことがある。
+
 ## Leaf の履歴
 
 `.leaf("memo").history("memo")` を宣言すると、`for_system_time_as_of(ms).get(eid, "memo")`、同じ時点の `where_eq`、`for_system_time_all().versions(eid, "memo")` で過去の本文を読める。同じ列の同じ本文は共有する。異なる本文ごとに `hist/` 配下にファイルを追加して同期するため、頻繁に変わる大きな本文は容量と書き込み時間を事前に測ること。`delete_history_before` は版の検索範囲を狭める。本文ファイルは `drop_history` でその列の履歴を外すまで残る。

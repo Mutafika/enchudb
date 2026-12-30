@@ -26,7 +26,7 @@
 //!   (`hist_fold_copy`、 確定の線以下も本当の時刻で)、 消える側の entry は外す (`hist_fold_void`)。 束ねた行は時点によらず 1 行
 //! - 改名の分け (#765、 束ねた行を 2 つに戻す) の値の付け替えは、 今まで通り 「遅くとも」 の entry (届いた順で答えが割れうる)
 use super::*;
-use crate::history::{self, flag, At, Change, HistCol, HistError};
+use crate::history::{self, flag, At, Change, HistCol, HistError, HistoryPoint, HistoryPointError};
 use enchudb_oplog::Hlc;
 
 /// 突き合わせの足す entry の時刻に立てる 「遅くとも」 の bit (時刻は 2^63 未満)。
@@ -70,8 +70,8 @@ impl Engine {
             // sync する DB の列: 順は (時刻, 書き手の peer)。 cell に当てる書き込み (LWW の勝ち) が確定済みの線 (始まり / 全 peer が
             // 受け取り済みの線) 以下の時刻なら、 確定した区間は変えずに線の直後に 「遅くとも」 で置く (cell = 履歴の最新を保つ。
             // 寄せるのは `note_raw_by`)
-            let peer = if hlc == Hlc::ZERO || hlc == HIST_NO_TIME { 0 } else { hlc.peer };
-            if h.note_raw_by(slot, eid, value, time, extra, peer).is_err() {
+            let order = if hlc == Hlc::ZERO || hlc == HIST_NO_TIME { 0 } else { history::clock_order(hlc) };
+            if h.note_ordered(slot, eid, value, time, extra, order).is_err() {
                 self.record_fault(FaultKind::DiskSpace, "history: cannot grow the history segment — the change is not in the history");
             }
             return;
@@ -127,7 +127,7 @@ impl Engine {
             return false;
         };
         let eid = self.generations().local(local);
-        if h.note_raw_by(local, eid, value, t, 0, hlc.peer).is_err() {
+        if h.note_ordered(local, eid, value, t, 0, history::clock_order(hlc)).is_err() {
             self.record_fault(FaultKind::DiskSpace, "history: cannot grow the history segment — the change is not in the history");
             return false;
         }
@@ -148,7 +148,7 @@ impl Engine {
             if !h.is_sync() || t <= h.fixed() || h.latest_value(local, eid).is_none() {
                 continue;
             }
-            if h.note_raw_by(local, eid, None, t, flag::DELETE, hlc.peer).is_err() {
+            if h.note_ordered(local, eid, None, t, flag::DELETE, history::clock_order(hlc)).is_err() {
                 self.record_fault(FaultKind::DiskSpace, "history: cannot grow the history segment — the change is not in the history");
             }
         }
@@ -204,21 +204,21 @@ impl Engine {
         }
         // 削除の集まり: 削除の版数 (一番新しい削除)・受けた削除の時刻の表 (2 人以上が別々に消した行: 一番古い削除が届いた時に宣言した
         // 列のどれにも値が無くても残る)・宣言した sync の列の削除の entry
-        let mut dels = vec![(history::pack(tomb), tomb.peer)];
+        let mut dels = vec![(history::pack(tomb), history::clock_order(tomb))];
         let key = (enchudb_oplog::eid_peer(world), enchudb_oplog::eid_local(world));
-        dels.extend(self.hist.del_times(key).into_iter().map(|d| (history::pack(d), d.peer)));
+        dels.extend(self.hist.del_times(key).into_iter().map(|d| (history::pack(d), history::clock_order(d))));
         for c in self.hist.declared() {
             if let Some(o) = self.hist.pin(c as usize)
                 && o.is_sync()
             {
-                dels.extend(o.delete_keys(slot, row));
+                dels.extend(o.delete_orders(slot, row));
             }
         }
         dels.sort_unstable();
         dels.dedup();
         // 一番古い削除より後の書き込みは入れない (その削除を先に受けた peer は捨てた: 削除優先。 削除の版数 = 一番新しい削除も
         // 集まりに居るので、 どの削除よりも後の書き込みもここで落ちる)
-        if dels.first().is_some_and(|&d| d <= (t, hlc.peer)) {
+        if dels.first().is_some_and(|&d| d <= (t, history::clock_order(hlc))) {
             return true;
         }
         let Ok(value) = value() else {
@@ -227,14 +227,14 @@ impl Engine {
         };
         // 場所の最後の行でない (使い回した場所の前の住人): 鎖の頭にしない
         let prev = if self.last_local_of_slot(slot) != row { history::flag::PEND } else { 0 };
-        if h.note_raw_by(slot, row, value, t, prev, hlc.peer).is_err() {
+        if h.note_ordered(slot, row, value, t, prev, history::clock_order(hlc)).is_err() {
             self.record_fault(FaultKind::DiskSpace, "history: cannot grow the history segment — the change is not in the history");
             return false;
         }
         // この列に無い削除の entry (この列に値の無いまま消えた行): 足す。 確定済みの線以下は足さない (削除はその前に入っている)
-        let have = h.delete_keys(slot, row);
+        let have = h.delete_orders(slot, row);
         for d in dels {
-            if d.0 > h.fixed() && !have.contains(&d) && h.note_raw_by(slot, row, None, d.0, history::flag::DELETE | prev, d.1).is_err() {
+            if d.0 > h.fixed() && !have.contains(&d) && h.note_ordered(slot, row, None, d.0, history::flag::DELETE | prev, d.1).is_err() {
                 self.record_fault(FaultKind::DiskSpace, "history: cannot grow the history segment — the change is not in the history");
                 return false;
             }
@@ -275,7 +275,7 @@ impl Engine {
             if !h.is_sync() || t <= h.fixed() || h.latest_value(slot, row).is_none() {
                 continue;
             }
-            if h.note_raw_by(slot, row, None, t, history::flag::DELETE | prev, hlc.peer).is_err() {
+            if h.note_ordered(slot, row, None, t, history::flag::DELETE | prev, history::clock_order(hlc)).is_err() {
                 self.record_fault(FaultKind::DiskSpace, "history: cannot grow the history segment — the change is not in the history");
             }
         }
@@ -369,14 +369,14 @@ impl Engine {
             }
             let entries = {
                 let _r = self.row_locks.write(s);
-                h.identity_entries(s, srow)
+                h.ordered_entries(s, srow)
             };
             let _w = self.row_locks.write(d);
-            for (time, peer, value, flags) in entries.into_iter().rev() {
+            for (time, order, value, flags) in entries.into_iter().rev() {
                 if flags & (history::flag::BASE | history::flag::OBSERVED | history::flag::DELETE) != 0 {
                     continue;
                 }
-                if h.note_copy(d, drow, value, time, 0, peer).is_err() {
+                if h.copy_ordered(d, drow, value, time, 0, order).is_err() {
                     self.record_fault(FaultKind::DiskSpace, "history: cannot grow the history segment — the change is not in the history");
                 }
             }
@@ -434,7 +434,7 @@ impl Engine {
         if let Some(old) = renamed_from {
             h.void_at(slot, eid, history::pack(hlc), old);
         }
-        if h.note_raw_by(slot, eid, value, history::pack(hlc), if deleting { flag::DELETE } else { 0 }, hlc.peer).is_err() {
+        if h.note_ordered(slot, eid, value, history::pack(hlc), if deleting { flag::DELETE } else { 0 }, history::clock_order(hlc)).is_err() {
             self.record_fault(FaultKind::DiskSpace, "history: cannot grow the history segment — the change is not in the history");
         }
     }
@@ -561,7 +561,7 @@ impl Engine {
         };
         let next = Hlc { wall: ms.saturating_add(1), logical: 0, peer: 0 };
         if let Some(w) = self.oplog.as_ref() {
-            w.observe_hlc(next);
+            w.observe_history_hlc(next);
         }
         let horizon = history::pack(next) - 1;
         let col = HistCol::create_with(dir, id as u16, horizon, self.max_entities(), shift).map_err(|e| format!("declare_history: {e}"))?;
@@ -798,6 +798,9 @@ impl Engine {
                 Ok(c) => {
                     // sync する DB の列 (順は (時刻, peer)): 繋ぎ直しより前に決める
                     c.set_sync(self.hist_sync());
+                    if c.is_sync() {
+                        c.restore_sync_order(|eid| self.generations().split(eid).0)?;
+                    }
                     if self.hist_sync() && !readonly {
                         self.hist.try_gone_attach(set.dir())?;
                     }
@@ -809,7 +812,7 @@ impl Engine {
                     // 印より後の entry を繋ぎ直す (戻せなければ全部を繋ぎ直す)。 readonly は繋ぎ直せない (entry を書く) ので、 印が末尾で
                     // なければその process の読みは答えない
                     if readonly && c.heads_stale() {
-                        eprintln!("warning: history of himo {h}: heads are not up to date (the writer did not close cleanly); readonly reads see no history");
+                        eprintln!("warning: history of himo {h}: open with a writer to restore the history indexes before reading this column");
                     }
                     let a = std::time::Instant::now();
                     if !readonly {
@@ -978,8 +981,13 @@ impl Engine {
         if !self.hist.any() {
             return;
         }
-        let top = self.hist.cols().into_iter().map(|h| h.clock()).max().unwrap_or(0);
-        wal.observe_hlc(history::unpack(top));
+        // 同期では確定済みの線までに起きた変更が遅れて届くと、履歴は線の直後に置く。
+        // この位置を後続のローカル書込みにも渡すと、同じ時刻で peer 番号順に逆転し得る。
+        // 既に WAL がある所で declare_history した場合と同じく、次の採番はその先にする。
+        let top = self.hist.cols().into_iter().map(|h| {
+            if h.is_sync() { h.clock().max(h.fixed().saturating_add(1)) } else { h.clock() }
+        }).max().unwrap_or(0);
+        wal.observe_history_hlc(history::unpack(top));
     }
 
     /// きれいに閉じる時 (`sync_and_mark_clean_with` の closing、 書き手の居ない所): 宣言した列ごとに場所の最新 (heads) を file に置く。
@@ -1017,9 +1025,7 @@ impl Engine {
             return Err(if self.hist.is_held(id) { HistError::Unavailable } else { HistError::NotDeclared });
         };
         // heads が entry と合わない (readonly で戻せなかった / 書き手で繋げなかった): 答えない
-        if h.heads_stale() {
-            return Err(HistError::Unavailable);
-        }
+        h.checked_read(())?;
         Ok(h)
     }
 
@@ -1170,35 +1176,88 @@ impl Engine {
         Ok(self.hist_col(himo)?.heads_loaded())
     }
 
+    /// ローカルの履歴を持つ列の位置を一度に控える。WAL の有無を問わない。
+    /// 書き手が並行していても、成功したら全列の履歴に共通の一時点。書き込みと重なって
+    /// 確かめられなければ [`HistoryPointError::Busy`]。複数の書き込みを 1 つの取引にはしない。
+    ///
+    /// 控えを外に渡す前に DB を書き出すこと。控えは DB の書き出しも履歴の保護もしない。
+    /// 同じ宣言のまま履歴を残し、元の行番号を使う。同期する DB は別の時刻の変更が後から入るので対象外。
+    pub fn history_point(&self, himos: &[&str]) -> Result<HistoryPoint, HistoryPointError> {
+        if self.is_readonly() || self.is_replica() || self.hist_sync() {
+            return Err(HistoryPointError::Unsupported);
+        }
+        let _decl = self.hist.decl_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let mut cols = himos.iter().map(|name| self.hist_col(name)).collect::<Result<Vec<_>, _>>()?;
+        cols.sort_unstable_by_key(|h| h.hid);
+        let point = HistoryPoint::capture(&cols)?;
+        if self.fault_count(FaultKind::DiskSpace) != 0 {
+            return Err(HistoryPointError::Unavailable);
+        }
+        Ok(point)
+    }
+
+    /// [`Self::history_point`] で控えた時点の値。削除前の行も元の eid で読める。
+    pub fn value_at_point(&self, eid: enchudb_oplog::EntityId, himo: &str, point: &HistoryPoint) -> Result<At, HistoryPointError> {
+        let h = self.hist_col(himo)?;
+        let t = point.time(&h)?;
+        Ok(h.value_linked(self.slot_unchecked(eid), enchudb_oplog::eid_local(eid), t).map_err(HistError::from)?)
+    }
+
+    /// [`Self::history_point`] で控えた時点に `value` を持っていた行 (順不同)。
+    pub fn pull_at_point(&self, himo: &str, value: u64, point: &HistoryPoint) -> Result<Vec<enchudb_oplog::EntityId>, HistoryPointError> {
+        let h = self.hist_col(himo)?;
+        let t = point.time(&h)?;
+        if value == history::ABSENT {
+            return Ok(Vec::new());
+        }
+        let peer = self.peer_id();
+        Ok(h.pull_linked(value, t).map_err(HistError::from)?.into_iter().map(|l| enchudb_oplog::make_eid(peer, l)).collect())
+    }
+
+    /// [`Self::pull_at_point`] と同じ時点の件数。結果の行番号を列挙しない。
+    pub fn count_at_point(&self, himo: &str, value: u64, point: &HistoryPoint) -> Result<usize, HistoryPointError> {
+        let h = self.hist_col(himo)?;
+        let t = point.time(&h)?;
+        if value == history::ABSENT {
+            return Ok(0);
+        }
+        Ok(h.count_linked(value, t).map_err(HistError::from)?)
+    }
+
     /// 行 `eid` (世代 | 場所) の列 `himo` の、 時点 `t` (`history::pack` した HLC) の値。 始まりより前は `TooOld`。 場所が使い回された後も、
     /// 前の住人の eid で前の住人の値を読む。
     pub fn value_at(&self, eid: enchudb_oplog::EntityId, himo: &str, t: u64) -> Result<At, HistError> {
         let h = self.hist_col(himo)?;
         let local = enchudb_oplog::eid_local(eid);
-        Ok(h.value_at(self.slot_unchecked(eid), local, t)?)
+        h.checked_read(h.value_at(self.slot_unchecked(eid), local, t)?)
     }
 
     /// 行 `eid` の列 `himo` の `n` 回目の変更 (宣言の時の値 / 最初の書き込み = 0)。
     pub fn value_at_seq(&self, eid: enchudb_oplog::EntityId, himo: &str, n: u64) -> Result<Option<Change>, HistError> {
         let h = self.hist_col(himo)?;
-        Ok(h.at_seq(self.slot_unchecked(eid), enchudb_oplog::eid_local(eid), n))
+        h.checked_read(h.at_seq(self.slot_unchecked(eid), enchudb_oplog::eid_local(eid), n))
     }
 
     /// 行 `eid` の列 `himo` の変更の一覧 (古い順)。
     pub fn history(&self, eid: enchudb_oplog::EntityId, himo: &str) -> Result<Vec<Change>, HistError> {
         let h = self.hist_col(himo)?;
-        Ok(h.history(self.slot_unchecked(eid), enchudb_oplog::eid_local(eid)))
+        h.checked_read(h.history(self.slot_unchecked(eid), enchudb_oplog::eid_local(eid)))
     }
 
     /// 時点 `t` に列 `himo` が `value` だった行 (eid、 順不同)。 値ごとに、 最初に見た時に差分の並びを作り、 後は裏の係が足す。
     pub fn pull_at(&self, himo: &str, value: u64, t: u64) -> Result<Vec<enchudb_oplog::EntityId>, HistError> {
         let h = self.hist_col(himo)?;
-        // 今 (列の時計) 以後の時点の値の行集合は今の円柱そのもの (cell = 集まりの最新)。 差分の並びを読まない
-        h.drain();
         // 今の円柱の近道 (t ≥ 時計) は外した: cell を書いた後・entry を足す前に読むと後の変更を含み、 entry が足された後は消えた (レビュー
         // 1 回目の 6)。 今は entry を cell より先に足し、 確定の線 (`history_clock`) 以下の時点の答えは後から変わらない
         let peer = self.peer_id();
-        Ok(h.pull_at_e(value, t)?.into_iter().map(|l| enchudb_oplog::make_eid(peer, l)).collect())
+        h.checked_read(h.pull_at_e(value, t)?.into_iter().map(|l| enchudb_oplog::make_eid(peer, l)).collect())
+    }
+
+    /// schema 用。`pull_at` と同じ行の数。過去の行 ID の一覧は作らない。
+    #[doc(hidden)]
+    pub fn count_at(&self, himo: &str, value: u64, t: u64) -> Result<usize, HistError> {
+        let h = self.hist_col(himo)?;
+        h.checked_read(h.count_at_e(value, t)?)
     }
 
     /// 列 `himo` の確定の線: この時刻以下の時点の読み (`value_at` / `pull_at`) は後から変わらない。 書きかけが無ければ見た最大の時刻
@@ -1261,6 +1320,9 @@ impl Engine {
         let _one = self.hist.trim_lock.lock().unwrap_or_else(|p| p.into_inner());
         // 列は engine の寿命の間生きる (`Histories::owned`)。 掴まない (掴むと自分を待つ)
         let h = self.hist.get(id).ok_or_else(|| format!("delete_history_before: '{himo}' has no history"))?;
+        if h.ambiguous_order() {
+            return Err("delete_history_before: the order of legacy clocks is ambiguous".into());
+        }
         if h.heads_stale() {
             return Err("delete_history_before: heads are not rebuilt".into());
         }
@@ -1323,7 +1385,7 @@ impl Engine {
             let Some(c) = self.hist.get(id) else { continue };
             let Some(t) = c.trim_due() else { continue };
             let _one = self.hist.trim_lock.lock().unwrap_or_else(|p| p.into_inner());
-            if c.heads_stale() {
+            if c.heads_stale() || c.ambiguous_order() {
                 continue;
             }
             match c.drop_before(t, || self.hist.quiesce(id)) {
@@ -1384,5 +1446,81 @@ impl Engine {
                 c.restart_at(t);
             }
         }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod wal_history_boundary {
+    use super::*;
+
+    struct Temp(std::path::PathBuf);
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    // 実時間を変えずに、宣言の直後に同じ ms で WAL を付ける場合と同じ時計を用意する。
+    // 以前の時点の答えと、その後の全版の順序の両方を確かめる。
+    fn check_boundary(tag: &str, at_end: bool) {
+        let root = std::env::temp_dir().join(format!("enchu_history_handoff_{}_{tag}_{}", std::process::id(), now_ms()));
+        std::fs::create_dir(&root).unwrap();
+        let tmp = Temp(root);
+        let path = tmp.0.join("db");
+        let path = path.to_str().unwrap();
+        let mut e = Engine::create_with_capacity(path, 4096).unwrap();
+        e.define_table("t", 32).unwrap();
+        e.define_himo_in("t", "v", crate::ValueType::Number, 0).unwrap();
+        e.flush().unwrap();
+        e.persist_tables().unwrap();
+        let name = "t.v";
+        assert!(e.declare_history(name).unwrap());
+        let row = e.entity_in("t").unwrap();
+        let wall = now_ms() + 60_000;
+        let before = if at_end {
+            history::pack(Hlc { wall: wall + 1, logical: 0, peer: 0 }) - 1
+        } else {
+            history::pack(Hlc { wall, logical: 42, peer: 0 })
+        };
+        e.hist_col(name).unwrap().advance_clock(before);
+        assert_eq!(e.history_clock(name).unwrap(), before);
+        assert_eq!(e.value_at(row, name, before).unwrap().value, None);
+        assert!(e.pull_at(name, 32, before).unwrap().is_empty());
+
+        let e = Engine::concurrentize_with_oplog(e, 4 << 20).unwrap();
+        for value in 1..=32u32 {
+            e.tie_to(row, name, value);
+        }
+        let check = |e: &Engine| {
+            let changes = e.history(row, name).unwrap();
+            assert_eq!(changes.len(), 32);
+            assert_eq!(e.value_at(row, name, before).unwrap().value, None, "a settled answer changed after attaching the WAL");
+            assert!(e.pull_at(name, 32, before).unwrap().is_empty());
+            let mut previous = before;
+            for (i, c) in changes.into_iter().enumerate() {
+                assert!(!c.observed && c.time > previous);
+                assert_eq!(history::unpack(c.time).wall, wall + u64::from(at_end));
+                assert_eq!(c.value, Some(i as u64 + 1));
+                assert_eq!(e.value_at_seq(row, name, i as u64).unwrap(), Some(c));
+                assert_eq!(e.value_at(row, name, c.time).unwrap().seq, Some(i as u64));
+                assert_eq!(e.pull_at(name, i as u64 + 1, c.time).unwrap(), vec![row]);
+                previous = c.time;
+            }
+        };
+        check(&e);
+        e.oplog_sync().unwrap();
+        drop(e);
+        let e = Engine::open_concurrent_with_oplog(path, 4 << 20).unwrap();
+        check(&e);
+    }
+
+    #[test]
+    fn last_tick_remains_settled_when_wal_attaches() {
+        check_boundary("last", true);
+    }
+
+    #[test]
+    fn ordinary_tick_does_not_advance_to_another_millisecond() {
+        check_boundary("middle", false);
     }
 }

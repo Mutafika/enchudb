@@ -371,6 +371,24 @@ impl Half {
     }
 }
 
+/// この WAL を開いている間に履歴の時計を引き継いだか。値は file に置かない。
+/// 履歴を宣言する前の HLC、受け取った版、先に払い出した版は書き換えない。
+#[derive(Default, Clone, Copy)]
+struct WalClock {
+    wall: u64,
+    logical: u32,
+    history: bool,
+}
+
+impl WalClock {
+    fn observe(&mut self, recv: Hlc) {
+        if (recv.wall, recv.logical) > (self.wall, self.logical) {
+            self.wall = recv.wall;
+            self.logical = recv.logical;
+        }
+    }
+}
+
 /// append のたびに `append_lock` の持ち手が読み書きする欄 (区画 2 つ、 今の区画の番号、 LSN、 HLC) を 1 本の cache line (Apple
 /// Silicon の 128 B) に置く。 持ち手が別の core に替わるたびに取りに行く line が 1 本で済む (区画の欄と採番の欄が別の line だった
 /// 間、 書き手 8 本の append の合計が 0.36 の 0.80〜0.84 倍だった)。
@@ -385,7 +403,7 @@ struct Hot {
     /// 2 つを 1 つの lock で読み書きする: 別々の atomic だと、 同じ ms の中では wall の CAS が
     /// 同じ値への CAS になって必ず成功し、 並行した採番が同じ logical を読んで同じ HLC を払い出す
     /// (同期経路の `append` と async 経路の `mint_hlc` は別の lock の中から呼ばれる)。
-    hlc_state: parking_lot::Mutex<(u64, u32)>,
+    hlc_state: parking_lot::Mutex<WalClock>,
     /// 自分の、 中身のある record (Commit を除く、 中継を除く) を積んだ回数。 append の直列化の内側で進める (`quiet_since`)
     own_data: AtomicU64,
 }
@@ -2031,7 +2049,7 @@ impl OpLog {
                 halves: l.halves,
                 next_lsn: AtomicU64::new(1),
                 active: std::sync::atomic::AtomicUsize::new(l.active),
-                hlc_state: parking_lot::Mutex::new((0, 0)),
+                hlc_state: parking_lot::Mutex::new(WalClock::default()),
                 own_data: AtomicU64::new(0),
             },
             two: std::sync::atomic::AtomicBool::new(l.two),
@@ -2577,14 +2595,26 @@ impl OpLog {
     pub fn next_lsn(&self) -> u64 { self.hot.next_lsn.load(Ordering::Acquire) }
 
     /// 次の HLC を払い出す。
-    /// wall が前回より進んでいれば logical=0 にリセット、同じ/戻っていれば logical+1。
+    /// 履歴を引き継いだ WAL には、履歴で区別できる 20 bit の範囲で版を払い出す。
     fn next_hlc(&self) -> Hlc {
         let peer = self.peer_id.load(Ordering::Acquire);
         let now = current_wall_ms();
         let mut st = self.hot.hlc_state.lock();
-        let (last, logical) = *st;
-        *st = if now > last { (now, 0) } else { (last, logical.wrapping_add(1)) };
-        Hlc { wall: st.0, logical: st.1, peer }
+        if now > st.wall {
+            st.wall = now;
+            st.logical = 0;
+        } else if st.logical >= (1 << 20) - 1 && st.history {
+            if st.wall < (1 << 44) - 1 {
+                st.wall += 1;
+                st.logical = 0;
+            } else {
+                // 履歴時刻自体の上端。HLC のカウンタは折り返さない。
+                st.logical = st.logical.saturating_add(1);
+            }
+        } else {
+            st.logical = st.logical.wrapping_add(1);
+        }
+        Hlc { wall: st.wall, logical: st.logical, peer }
     }
 
     /// request17-A3: HLC を **1 個だけ先に払い出す**。 採番したら clock は進むので、
@@ -2919,10 +2949,16 @@ impl OpLog {
     }
 
     fn merge_external_hlc(&self, recv: Hlc) {
+        self.hot.hlc_state.lock().observe(recv);
+    }
+
+    /// engine 用。列の履歴を宣言する時、または WAL に履歴を引き継ぐ時に一度呼ぶ。
+    /// 以降、同じ WAL を使う間は全列が同じ時計を共有する。
+    #[doc(hidden)]
+    pub fn observe_history_hlc(&self, recv: Hlc) {
         let mut st = self.hot.hlc_state.lock();
-        if (recv.wall, recv.logical) > *st {
-            *st = (recv.wall, recv.logical);
-        }
+        st.history = true;
+        st.observe(recv);
     }
 
     fn append_inner(
@@ -3981,7 +4017,7 @@ impl OpLog {
         let dropped = self.dropped.lock().unwrap_or_else(|p| p.into_inner());
         let st = *self.hot.hlc_state.lock();
         DurableCutPoint {
-            hlc: Hlc { wall: st.0, logical: st.1, peer: author },
+            hlc: Hlc { wall: st.wall, logical: st.logical, peer: author },
             dropped_pending: dropped.iter().any(|(a, _)| *a == author),
             dropped_gen: self.dropped_gen.load(Ordering::Acquire),
             lap: self.active_half().lap(),
@@ -4634,7 +4670,14 @@ impl OpLog {
             self.hot.next_lsn.store(s.max_lsn + 1, Ordering::Release);
         }
         if s.max_hlc.wall > 0 {
-            *self.hot.hlc_state.lock() = (s.max_hlc.wall, s.max_hlc.logical);
+            let mut st = self.hot.hlc_state.lock();
+            if st.history {
+                // 引き継ぎ済みの履歴は WAL の最後の record より先の場合がある。
+                st.observe(s.max_hlc);
+            } else {
+                st.wall = s.max_hlc.wall;
+                st.logical = s.max_hlc.logical;
+            }
         }
         let out = (strip_offsets(s.out), strip_offsets(s.tail));
         note_wal_read(|r| {

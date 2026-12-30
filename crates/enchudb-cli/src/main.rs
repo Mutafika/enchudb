@@ -23,6 +23,7 @@ Usage:
   enchu --migrate-v10 <old.db> <new.db>
                                    v8 / v9 の 1 ファイル DB を v10 の directory に変換
                                    (旧 DB と隣の sidecar は不変、 new.db は無いこと)
+  enchu --version                  バージョンを表示 (DB は開かない)
   enchu --help
 
 <preset>: --default | --compact | --growable | --tiny
@@ -135,6 +136,10 @@ fn open_engine(args: &Args) -> io::Result<Engine> {
 }
 
 fn run(argv: &[String]) -> Result<(), String> {
+    if let [flag] = argv && matches!(flag.as_str(), "--version" | "-V") {
+        println!("enchu {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     // v10: offline migration。 REPL とは独立の one-shot。
     if argv.first().map(String::as_str) == Some("--migrate-v10") {
         let (src, dst) = match (argv.get(1), argv.get(2)) {

@@ -1124,6 +1124,16 @@ impl LockFreeCylinder {
         }
     }
 
+    /// 削除や置き換えが無く、確かめ直す必要も無い dense の読みだけ。
+    /// slice・削除印・backing の再確認は通常の読みと同じ。guard を抜ける前に使い切る。
+    pub(crate) fn with_clean_dense<R>(&self, value: u64, mut use_rows: impl FnMut(&[u32]) -> R) -> Option<R> {
+        self.with_value(value, |b, guard| {
+            let Some(b) = b else { return Some(use_rows(&[])) };
+            let (rows, stale) = b.snapshot_in(guard);
+            if stale { None } else { Some(use_rows(rows)) }
+        }, |_| None)
+    }
+
     /// value の全 eid を Vec で返す（dense / sparse 両対応、 内部で pin）。
     /// 注: stale filter はしない（caller = HimoStore が Column verify する）。
     #[allow(dead_code)]
@@ -2367,6 +2377,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn dense_limited_reads_skip_dirty_buckets_and_keep_their_backing() {
+        let c = LockFreeCylinder::new(0);
+        c.insert(2, 3, all);
+        c.insert(9, 3, all);
+        let n = c.with_clean_dense(3, |rows| {
+            // 読む間に backing が伸びて差し替わっても、この読みの範囲は変わらない。
+            for id in 10..90 {
+                c.insert(id, 3, all);
+            }
+            assert_eq!(rows, &[2, 9]);
+            rows.len()
+        });
+        assert_eq!(n, Some(2));
+        assert_eq!(c.with_clean_dense(3, |s| s.len()), Some(82));
+        let _ = c.note_stale(3);
+        assert_eq!(c.with_clean_dense(3, |_| panic!("requires verification")), None::<usize>);
+    }
+
     /// dense の **成長中に reader が読む** 形。 事前確保 (`new(max_values)`) がある間は
     /// 成長は 「宣言を超えた時」 しか起きないので、 この経路は実質踏まれていなかった。
     /// 事前確保を打ち切る (request23 案 F) と **主経路になる**ので、 先に押さえる。
@@ -2409,6 +2438,9 @@ mod tests {
                         }
                         let v = (seen.wrapping_mul(2654435761).wrapping_add(k) as u32) % hi;
                         let got = c.read_to_vec(v as u64);
+                        if let Some(first) = c.with_clean_dense(v as u64, |s| s.first().copied()) {
+                            assert_eq!(first, Some(v));
+                        }
                         assert!(
                             got.iter().all(|&e| e == v),
                             "value {v} に別の eid が混ざった: {got:?}"
