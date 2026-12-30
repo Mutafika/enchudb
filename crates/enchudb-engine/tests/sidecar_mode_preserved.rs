@@ -110,14 +110,15 @@ fn compacted_name_records_keep_the_mode_the_caller_set() {
         eng.persist_sync_state().unwrap();
     };
     let files = [PKTOMBS, PKFORMER, PKFORMER_LOG].map(|n| path_for(&path, n));
-    let ino = |p: &Path| std::fs::metadata(p).map(|m| m.ino()).ok();
     // 最初の書き出し (`pktombs` と log だけ) の後、 まとめ直しの前に締める
     churn(0);
     assert!(files[0].exists() && files[2].exists(), "前提: 最初の書き出しが pktombs と log を書いた");
     for p in [&files[0], &files[2]] {
         std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
-    let before: Vec<Option<u64>> = files.iter().map(|p| ino(p)).collect();
+    // 何度も置き換えると、最後の file が最初の inode 番号を使い回すことがある。
+    // 比較が済むまで元の file を開いておく。まだない pkformer は新規作成を確かめる。
+    let before = files.each_ref().map(|p| p.try_exists().unwrap().then(|| std::fs::File::open(p).unwrap()));
     for round in 1..40u32 {
         churn(round);
         eng.compact_name_records_now();
@@ -126,7 +127,10 @@ fn compacted_name_records_keep_the_mode_the_caller_set() {
     eng.forget_deletes_before(line.expect("前提: 30 回目に消した"));
     eng.persist_sync_state().unwrap();
     eng.compact_name_records_now();
-    let replaced: Vec<bool> = files.iter().zip(&before).map(|(p, b)| ino(p).is_some() && ino(p) != *b).collect();
+    let replaced: Vec<bool> = files.iter().zip(&before).map(|(p, old)| {
+        let now = std::fs::metadata(p).unwrap_or_else(|e| panic!("{p:?}: {e}"));
+        old.as_ref().is_none_or(|f| f.metadata().unwrap().ino() != now.ino())
+    }).collect();
     let loosened: Vec<String> = files
         .iter()
         .filter(|p| p.exists() && mode_of(p) != 0o600)
