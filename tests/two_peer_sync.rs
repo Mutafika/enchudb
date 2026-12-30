@@ -541,3 +541,51 @@ fn delete_remote_removes_all_himos() {
 
     cleanup(&pa);
 }
+
+#[test]
+fn schema_reports_uncertainty_before_a_late_change_even_when_the_value_is_missing() {
+    use enchudb::schema::{Database, HistoricalValue, Value};
+    let path = tmp("history_status");
+    let mut db = Database::create_with_capacity(&path, 4096).unwrap();
+    db.enable_sync().unwrap();
+    db.table("t").number("val").with_capacity(32).history("val").build().unwrap();
+    let db = db.finish_with_oplog(8 << 20).unwrap();
+    let eng = db.arc_engine();
+    eng.set_peer_id(19);
+    let start = db.get_table("t").unwrap().history_starts_at("val").unwrap();
+    let world = enchudb_oplog::make_eid(7, 17);
+    let hid = eng.himo_id("t.val").unwrap() as u16;
+    {
+        let transport = Arc::new(InMemoryTransport::new());
+        let syncer = Syncer::new(eng.clone(), transport.clone());
+        let receive = |wall, value| {
+            let op = DecodedOp::Tie { eid: world, himo_id: hid, value };
+            transport.publish(7, vec![WireRecord::unsigned(Hlc { wall, logical: 1, peer: 7 }, 7, op)]);
+            assert_eq!(syncer.pull_once(7).received, 1);
+        };
+        receive(start - 3, 42);
+        eng.set_history_received_line(Hlc { wall: start + 2, logical: 0, peer: 19 });
+        receive(start + 1, 101);
+        eng.set_history_received_line(Hlc { wall: start + 3, logical: 0, peer: 19 });
+    }
+    let row = eng.history_row_of(world).unwrap();
+    let check = |db: &Database| {
+        let t = db.get_table("t").unwrap();
+        assert!(t.history_now_ms("val").unwrap() >= start + 2);
+        for (dt, value, uncertain) in [(0, None, true), (1, Some(42), true), (2, Some(101), false)] {
+            let at = t.for_system_time_as_of(start + dt);
+            let value = value.map(Value::Number);
+            assert_eq!(at.get(row, "val").unwrap(), value);
+            assert_eq!(at.get_with_status(row, "val").unwrap(), HistoricalValue { value, uncertain });
+        }
+    };
+    check(&db);
+    eng.oplog_sync().unwrap();
+    drop(eng);
+    drop(db);
+    let db = Database::open_with_oplog(&path, 8 << 20).unwrap();
+    db.engine().set_peer_id(19);
+    check(&db);
+    drop(db);
+    cleanup(&path);
+}

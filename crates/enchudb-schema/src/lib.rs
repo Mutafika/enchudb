@@ -6663,7 +6663,7 @@ impl<'a> Query<'a> {
     /// 件数 (`find()?.len()` と同じ)。 条件が 1 つの列の等値 / IN / 範囲だけなら、 索引の数 (値ごとの bucket の live の数) を
     /// 足すだけで entity を読まない (等値は O(1)、 範囲は範囲の中の値の数に比例)。 条件の無い `.all()` は、 代表列に値のある
     /// row の数 (書く時に足し引きした数、 O(1))。 並び (`order_by`) のある時は、 並びの列に値の無い row を外す
-    /// (`order_by` の doc) ので `find().len()`。 それ以外も `find().len()`。 `limit` があれば超えない。
+    /// (`order_by` の doc) ので `find().len()`。等値だけの AND は条件に合う数を直接数える。`limit` があれば超えない。
     pub fn count(self) -> Result<usize, SchemaError> {
         // 並びの列に値の無い row は find が外すので、 索引の数では数えない (未知の列は find と同じく誤り)
         if self.order_col()?.is_some() {
@@ -6677,6 +6677,11 @@ impl<'a> Query<'a> {
                 let n = if s.is_empty() { Some(self.rep_himo().map_or(0, |h| eng.count_present_by_id(h))) } else { s.count_only(eng) };
                 if let Some(n) = n {
                     return Ok(self.limit.map_or(n, |l| n.min(l)));
+                }
+                // limit(0) も索引を育てる現行の順序を保つ。0 の時は従来の find に戻す。
+                if self.limit != Some(0) && s.eq.len() > 1 && s.in_.is_none() && s.ranges.is_empty() {
+                    eng.rebuild();
+                    return Ok(eng.query_count_by_id64(&s.eq, self.limit.unwrap_or(usize::MAX)));
                 }
             }
             Plan::Complex => {}
@@ -6754,6 +6759,10 @@ impl<'a> Query<'a> {
             Plan::Simple(s) => s,
             Plan::Complex => unreachable!("Via / Or / Not / Present / Exists は find の先頭で find_by に回している"),
         };
+        // 上限 0 の呼び出しの後に更新すると、索引をいつ組んだかで返る先頭が変わり得る。
+        if let Some(n) = self.limit && n != 0 && !s.eq.is_empty() && s.in_.is_none() && s.ranges.is_empty() {
+            return Ok(eng.query_limit_by_id64(&s.eq, n));
+        }
         let mut candidates = if s.is_empty() {
             // 条件なし = `.all()` 系 → table 所属を表す代表 column (PK or first col) で 「値が tie された全 entity」 を取る。
             // case 1 設計では「table の row」 = 「table の column を 1 つ以上 tie してる entity」、
@@ -7382,6 +7391,8 @@ impl<'a> Query<'a> {
 // 列の履歴: `.history(col)` を宣言した列の、 過去の時点の値と変更の一覧。 時刻はアプリの壁時計の ms (UNIX epoch)。
 // 名前は SQL:2011 の system-versioned table の問い (`FOR SYSTEM_TIME AS OF` / `BETWEEN … AND …` / `FROM … TO …` / `ALL`) に揃える。
 
+pub use enchudb_engine::history::{HistoryPoint, HistoryPointError};
+
 /// 時点の読みが答えられない理由。
 #[derive(Debug)]
 pub enum TemporalError {
@@ -7389,6 +7400,8 @@ pub enum TemporalError {
     NoHistory(String),
     /// 時点が残した履歴の始まり (宣言の時刻 / `delete_history_before` で捨てた所) より前。 `starts_at_ms` 以後なら答えられる
     BeforeHistoryStart { starts_at_ms: u64 },
+    /// 履歴の位置を控えられない、または控えと列が合わない。
+    Point(HistoryPointError),
     Schema(SchemaError),
 }
 
@@ -7396,6 +7409,7 @@ impl std::fmt::Display for TemporalError {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
             TemporalError::NoHistory(c) => write!(f, "column {c:?} keeps no history (declare it with .history({c:?}))"),
+            TemporalError::Point(e) => write!(f, "{e}"),
             TemporalError::BeforeHistoryStart { starts_at_ms } => {
                 write!(f, "the time is before the kept history (history starts at {starts_at_ms} ms)")
             }
@@ -7427,8 +7441,8 @@ pub struct RowVersion {
     /// それより前、 表示は 「X 以前から」)、 または [`Table::delete_history_before`] で古い版を捨てた後の最初の版 (`sys_start_ms` は
     /// この値になった本当の時刻)
     pub from_history_start: bool,
-    /// 始まりの時刻が 「遅くとも」: 電源断の後に開き直した時、 WAL に載らなかった書き込みを今の値に揃えた版。 本当の変更はそれより前
-    /// (表示は 「遅くとも X」)。 普段の書き込みでは立たない
+    /// この版の開始時刻は「遅くとも」。確定した時刻より古い変更を同期で受け取った時や、
+    /// 開き直して現在値に揃えた時など。本当の変更はそれより前だったかもしれない。
     pub uncertain: bool,
 }
 
@@ -7461,7 +7475,37 @@ impl<'a> Table<'a> {
     /// let rows = then.where_eq("status", "open")?;    // その時に open だった行
     /// ```
     pub fn for_system_time_as_of(&self, ms: u64) -> AsOf<'a> {
-        AsOf { db: self.db, table: self.inner, t: hist_time_of_ms(ms) }
+        AsOf { db: self.db, table: self.inner, at: ReadTime::Time(hist_time_of_ms(ms)) }
+    }
+
+    /// ローカルの表で、選んだ列の履歴を一度に控える。ミリ秒の途中でも直前に書き終えた値まで入る。
+    /// どの列にも `.history()` が必要。書き込みと重なり全列の位置を確かめられなければ
+    /// `TemporalError::Point(HistoryPointError::Busy)` を返すので再試行できる。
+    ///
+    /// 複数の書き込みを一括で確定する機能はない。DB を書き出してから控えを保存し、
+    /// 同じ DB で同じ宣言と履歴を残して使う。同期する DB では使えない。
+    pub fn history_point(&self, columns: &[&str]) -> Result<HistoryPoint, TemporalError> {
+        let mut names = Vec::with_capacity(columns.len());
+        for &name in columns {
+            names.push(hist_col(self.inner, name)?.himo_name.as_str());
+        }
+        let eng = self.db.engine();
+        eng.history_point(&names).map_err(|e| {
+            // 成功時は宣言を二度引かない。失敗した列が分かる時だけ他の時点の読みと同じエラーにする。
+            if let HistoryPointError::History(cause) = e {
+                for (&column, name) in columns.iter().zip(&names) {
+                    if eng.history_starts_at(name) == Err(cause) {
+                        return hist_err(column, cause);
+                    }
+                }
+            }
+            TemporalError::Point(e)
+        })
+    }
+
+    /// [`Self::history_point`] の時点を読む。控えに無い列や、宣言し直した列の読みはエラー。
+    pub fn at_history_point<'p>(&'p self, point: &'p HistoryPoint) -> AsOf<'p> {
+        AsOf { db: self.db, table: self.inner, at: ReadTime::Point(point) }
     }
 
     /// SQL:2011 `FOR SYSTEM_TIME BETWEEN from_ms AND to_ms`: 期間が [from_ms, to_ms] (両端を含む) に重なる版。
@@ -7499,11 +7543,11 @@ impl<'a> Table<'a> {
     }
 
     /// 列 `col` の履歴の今 (ms): この時点以下の `as_of` の答えは後から変わらない (書いている途中の書き込みは入らない)。 アプリが
-    /// 「今」 を控えて後で問う時はこれを使う (壁時計は同じ ms に書いた分だけ遅れうる)。
+    /// ミリ秒単位で確定した時点を控える時に使う。直前の書き込みがこの時点に含まれないこともある。
     ///
     /// 書き手の process では、 時計 (宣言した列の時計と WAL の時計) を次の ms の始まりへ進める: その後に同じ ms に書いた変更は
-    /// 次の ms の時刻で刻まれる (壁時計より最大 1 ms 先)。 自分の書き込みを `SystemTime::now()` の ms で問うと見えないことがある:
-    /// 書いた後の時点は、 もう一度 `history_now_ms` で取る。
+    /// 次の ms 以後に刻まれる。同じ ms 内で呼び直しても、その変更が入るとは限らない。
+    /// 同期のない単独の書き手で特定の版を含めるには、その版の `sys_start_ms` に達したかを確認する。
     pub fn history_now_ms(&self, col: &str) -> Result<u64, TemporalError> {
         let cd = hist_col(self.inner, col)?;
         let t = self.db.eng.history_settle_now(&cd.himo_name).map_err(|e| hist_err(col, e))?;
@@ -7530,9 +7574,8 @@ fn hist_err(col: &str, e: enchudb_engine::history::HistError) -> TemporalError {
         HistError::NotDeclared => TemporalError::NoHistory(col.to_string()),
         HistError::TooOld { starts_at } => TemporalError::BeforeHistoryStart { starts_at_ms: ms_of_hist_time(starts_at) },
         HistError::Unavailable => TemporalError::Schema(SchemaError::Io(
-            "history is not readable in this process (a readonly process while the writer did not close cleanly, a declaration kept \
-             without its files or for a column that no longer allows history, or a relink that failed; drop_history removes a kept \
-             declaration)"
+            "history is unavailable for this column. Check the open warnings for incomplete indexes, ambiguous legacy clocks, \
+             missing files or a column that no longer supports history"
                 .into(),
         )),
     }
@@ -7550,20 +7593,55 @@ fn hist_value(eng: &Engine, cd: &ColumnInner, raw: u64) -> Result<Value, SchemaE
     })
 }
 
-/// [`Table::for_system_time_as_of`] の時点。
+enum ReadTime<'a> {
+    Time(u64),
+    Point(&'a HistoryPoint),
+}
+
+fn point_error(col: &str, error: HistoryPointError) -> TemporalError {
+    match error {
+        HistoryPointError::History(e) => hist_err(col, e),
+        e => TemporalError::Point(e),
+    }
+}
+
+/// [`AsOf::get_with_status`] が読んだ 1 行 1 列。値が無い場合にも時刻の不確かさを返す。
+#[derive(Debug, Clone, PartialEq)]
+pub struct HistoricalValue {
+    /// [`AsOf::get`] と同じ値。
+    pub value: Option<Value>,
+    /// 次の版の始まりが「遅くとも」で、実際の変更は問うた時点より前だったかもしれない。
+    /// この印は同期の完了を示すものではない。確定した時刻までの読みでも立ちうる。
+    pub uncertain: bool,
+}
+
+/// [`Table::for_system_time_as_of`] または [`Table::at_history_point`] の時点。
 pub struct AsOf<'a> {
     db: &'a Database,
     table: &'a TableInner,
-    t: u64,
+    at: ReadTime<'a>,
 }
 
 impl<'a> AsOf<'a> {
     /// 行 `eid` の列 `col` のその時点の値 (`None` = 値が無い / まだ居ない / 消えていた)。 消えた行も、 前に得た eid で読める。
+    /// 遅れて届いた変更などで当時の値が不確かな場合を区別するには [`Self::get_with_status`] を使う。
     pub fn get(&self, eid: EntityId, col: &str) -> Result<Option<Value>, TemporalError> {
+        Ok(self.get_with_status(eid, col)?.value)
+    }
+
+    /// 値と [`HistoricalValue::uncertain`] を一度に読む。同期で遅れて届いた変更は、確定済みの
+    /// 履歴を変えずにその直後に置くため、直前の区間の値は端末によって違いうる。
+    pub fn get_with_status(&self, eid: EntityId, col: &str) -> Result<HistoricalValue, TemporalError> {
         let cd = hist_col(self.table, col)?;
         let eng = self.db.engine();
-        let at = eng.value_at(eid, &cd.himo_name, self.t).map_err(|e| hist_err(col, e))?;
-        Ok(at.value.map(|v| hist_value(eng, cd, v)).transpose()?)
+        let at = match self.at {
+            ReadTime::Time(t) => eng.value_at(eid, &cd.himo_name, t).map_err(|e| hist_err(col, e))?,
+            ReadTime::Point(p) => eng.value_at_point(eid, &cd.himo_name, p).map_err(|e| point_error(col, e))?,
+        };
+        Ok(HistoricalValue {
+            value: at.value.map(|v| hist_value(eng, cd, v)).transpose()?,
+            uncertain: at.uncertain,
+        })
     }
 
     /// いくつもの列 (どれも履歴を宣言した列)。
@@ -7574,6 +7652,24 @@ impl<'a> AsOf<'a> {
     /// その時点に列 `col` が `val` だった行 (順不同)。 消した行も入る: 主キーで引き直すなら主キーの列にも `.history()` を付けて
     /// `get(eid, "id")` で読む。
     pub fn where_eq<V: Into<Value>>(&self, col: &str, val: V) -> Result<Vec<EntityId>, TemporalError> {
+        let Some((name, raw)) = self.resolve_eq(col, val)? else { return Ok(Vec::new()) };
+        let eng = self.db.engine();
+        match self.at {
+            ReadTime::Time(t) => eng.pull_at(name, raw, t).map_err(|e| hist_err(col, e)),
+            ReadTime::Point(p) => eng.pull_at_point(name, raw, p).map_err(|e| point_error(col, e)),
+        }
+    }
+
+    fn count_raw(&self, col: &str, name: &str, raw: u64) -> Result<usize, TemporalError> {
+        let eng = self.db.engine();
+        match self.at {
+            ReadTime::Time(t) => eng.count_at(name, raw, t).map_err(|e| hist_err(col, e)),
+            ReadTime::Point(p) => eng.count_at_point(name, raw, p).map_err(|e| point_error(col, e)),
+        }
+    }
+
+    /// 時点・列・型・本文の検査は一覧と件数で共通。
+    fn resolve_eq<V: Into<Value>>(&self, col: &str, val: V) -> Result<Option<(&'a str, u64)>, TemporalError> {
         let cd = hist_col(self.table, col)?;
         let eng = self.db.engine();
         let val = val.into();
@@ -7582,7 +7678,7 @@ impl<'a> AsOf<'a> {
                 let found = eng.history_leaf_lookup(cd.himo_id, s.as_bytes()).map_err(|e| SchemaError::Io(e.to_string()))?;
                 // 読めない本文の行がその時点に居れば、 引いた本文だったかもしれない: 0 件と答えない (#1124)
                 for &k in &found.damaged {
-                    if !eng.pull_at(&cd.himo_name, k, self.t).map_err(|e| hist_err(col, e))?.is_empty() {
+                    if self.count_raw(col, &cd.himo_name, k)? != 0 {
                         return Err(SchemaError::Io(format!(
                             "history of {col:?}: a past text that may be the one asked for is missing or damaged (hist/{:04}.leaf/{k:016x})",
                             cd.himo_id
@@ -7593,20 +7689,21 @@ impl<'a> AsOf<'a> {
             }
             _ => value_to_raw_for_query(eng, cd, &val)?,
         };
-        if raw == u64::MAX {
-            // 辞書に無い語 (どの時点にも無い)。 時点が始まりより前かは見る
+        if raw == u64::MAX && let ReadTime::Time(t) = self.at {
+            // 辞書に無い語でも時点を確かめる。控えは engine 側で列と照合する。
             let h = eng.history_starts_at(&cd.himo_name).map_err(|e| hist_err(col, e))?;
-            if self.t < h {
+            if t < h {
                 return Err(TemporalError::BeforeHistoryStart { starts_at_ms: ms_of_hist_time(h) });
             }
-            return Ok(Vec::new());
+            return Ok(None);
         }
-        eng.pull_at(&cd.himo_name, raw, self.t).map_err(|e| hist_err(col, e))
+        Ok(Some((&cd.himo_name, raw)))
     }
 
     /// その時点に列 `col` が `val` だった行の数。
     pub fn count_eq<V: Into<Value>>(&self, col: &str, val: V) -> Result<usize, TemporalError> {
-        Ok(self.where_eq(col, val)?.len())
+        let Some((name, raw)) = self.resolve_eq(col, val)? else { return Ok(0) };
+        self.count_raw(col, name, raw)
     }
 }
 

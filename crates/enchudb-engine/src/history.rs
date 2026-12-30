@@ -19,7 +19,8 @@
 //! 履歴は書き手の HLC の順の書き込みの集まり。 時点 t の値は t 以前で一番新しい書き込みで、 同じ書き込みの集まりを受けた peer は
 //! 届いた順によらず同じ答えを返す。
 //!
-//! - 順は (時刻, 書き手の peer) (entry の空き 48..52 に peer。 heads の写しは eid の後ろの空き)。 同じ (時刻, peer, 値) の entry
+//! - 順は (時刻, 書き手の peer)。確定済みの線の直後に寄せた変更は peer の欄を 0 にし、同じ時刻の本来の変更に先立て、
+//!   寄せた変更の中では本体に当てた順にする。 同じ (時刻, peer, 値) の entry
 //!   だけを重複として落とし、 値の変わらない書き込みも足す (後から間に届く書き込みがあると変更になる: 落とすと届いた順で答えが割れる)
 //! - 最新より前の (時刻, peer) の entry (他の peer の書き込みが遅れて届いた・LWW で負けた) は場所を繋ぎ直して鎖の途中に入れ、 値の
 //!   行集合は入れた entry の前後の差分だけを直す (log には外す件 `DECK_UNDIFFS`)。 並びは捨てない
@@ -62,6 +63,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
+
+#[path = "history_point.rs"]
+mod point;
+pub use point::{HistoryPoint, HistoryPointError};
 
 /// entry 1 件の大きさ。 2 の冪で 512 以下 (disk の sector も page もまたがない: 電源断で entry の半分だけ書かれた形を作らない)。
 pub const ENTRY: usize = 64;
@@ -195,9 +200,30 @@ pub mod flag {
     pub const LAZY: u32 = 0x01;
 }
 
-/// HLC を時刻に詰める: wall ms << 20 | logical (logical は 2^20 未満に切る。 1 ms に 100 万回は書かない)。
+const LOGICAL_MAX: u32 = (1 << 20) - 1;
+
+#[inline]
+fn at_last_tick(time: u64) -> bool {
+    time as u32 & LOGICAL_MAX == LOGICAL_MAX
+}
+
+// 公開時刻の最終 tick に重なる書き込みだけ、比較に元の logical 全体を使う。
+// 通常の変更では下位の peer だけ。線の直後に寄せた変更は両方とも 0。
+#[inline]
+pub(crate) fn clock_order(h: enchudb_oplog::Hlc) -> u64 {
+    let logical = if h.logical >= LOGICAL_MAX { h.logical } else { 0 };
+    u64::from(logical) << 32 | u64::from(h.peer)
+}
+
+fn packed_order(time: u64, peer: u32) -> u64 {
+    let logical = if peer != 0 && at_last_tick(time) { LOGICAL_MAX } else { 0 };
+    u64::from(logical) << 32 | u64::from(peer)
+}
+
+/// HLC を公開時刻に詰める。wall ms << 20 | min(logical, 2^20 - 1)。
+/// 同期時の最後の tick の中の順は別に持つ。時刻で引くとその tick の最後の状態を返す。
 pub fn pack(h: enchudb_oplog::Hlc) -> u64 {
-    (h.wall << 20) | u64::from(h.logical.min((1 << 20) - 1))
+    (h.wall << 20) | u64::from(h.logical.min(LOGICAL_MAX))
 }
 
 /// [`pack`] の逆 (peer は 0)。
@@ -261,11 +287,11 @@ struct Entry {
     jump: u64,
     time: u64,
     value: u64,
-    /// 書き手の peer (sync する DB の列だけ。 同じ時刻の書き込みの順を決める: 順は (時刻, peer)。 sync しない DB は 0)
-    peer: u32,
+    /// 同時刻の順。最後の tick の logical (上位) と書き手の peer (下位)。
+    order: u64,
 }
 
-/// entry の欄の offset (64 B): flags << 56 | 深さ (u64、 最後に書く) / eid / prev / jump / 時刻 / 値 / 書き手の peer (u32) / 空き 12 B。
+/// entry の欄の offset (64 B): flags << 56 | 深さ (u64、 最後に書く) / eid / prev / jump / 時刻 / 値 / peer / 寄せた書き手 / 最終 tick の logical / 空き 4 B。
 /// peer の欄は 0.40.0 では空き (0): sync しない DB の列は 0 のまま (0.40.0 と同じ byte)。
 const E_EID: usize = 8;
 const E_PREV: usize = 16;
@@ -273,6 +299,10 @@ const E_JUMP: usize = 24;
 const E_TIME: usize = 32;
 const E_VALUE: usize = 40;
 const E_PEER: usize = 48;
+// 確定の線の直後に寄せた変更だけ、並べる時の peer (0) と元の書き手を別にする。0.42 までは空き。
+const E_AUTHOR: usize = 52;
+// 最終 tick の元の論理時計。0 は 0.42 までの空き、通常の変更、または寄せた変更。
+const E_LOGICAL: usize = 56;
 
 /// flags と深さを 1 つの欄に。
 #[inline]
@@ -293,8 +323,16 @@ struct Diff {
 impl Diff {
     /// 並びの順 (鎖の順と同じ: 時刻, peer, 位置)。
     #[inline]
-    fn key(&self) -> (u64, u32, u64) {
-        (self.time, self.peer, self.idx_in >> 1)
+    fn key_in(&self, col: Option<&HistCol>) -> (u64, u64, u64) {
+        let idx = self.idx_in >> 1;
+        // 全ての差分に 8 B 増やさず、必要な tick だけ不変の欄を読む。
+        let logical = if self.peer != 0 && at_last_tick(self.time) { col.map_or(0, |c| c.logical_at(idx)) } else { 0 };
+        (self.time, u64::from(logical) << 32 | u64::from(self.peer), idx)
+    }
+
+    #[cfg(test)]
+    fn key(&self) -> (u64, u64, u64) {
+        self.key_in(None)
     }
 }
 
@@ -482,6 +520,15 @@ impl Heads {
         for c in 0..nch {
             let p = self.chunks[c].load(Ordering::Acquire);
             parts.push(if p.is_null() { &zero } else { unsafe { std::slice::from_raw_parts(p, CHUNK_BYTES) } });
+        }
+        // 最終塊の未使用の場所は file を伸ばして 0 を置く。 位置と長さは従来と同じ。
+        #[cfg(unix)]
+        if used % CHUNK_SLOTS != 0 {
+            let keep = (used % CHUNK_SLOTS) as usize * HEAD;
+            if CHUNK_BYTES - keep >= 64 * 1024 {
+                parts[nch] = &parts[nch][..keep];
+                return crate::db_files::write_atomic_padded(path, &parts, (CHUNK_BYTES - keep) as u64);
+            }
         }
         write_atomic_parts(path, &parts)
     }
@@ -736,6 +783,8 @@ impl Linked {
 
 /// 書きかけの数を分ける line の数 (thread ごとに 1 つを使う、 越えたら回して使う)。
 const STRIPES: usize = 16;
+// 控えを取る時にだけ、次の書き手を少し待たせるための印。下の 31 bit は従来通り書きかけの数。
+const POINT_PAUSE: u32 = 1 << 31;
 
 /// この thread の書きかけの数の line。
 fn stripe() -> usize {
@@ -746,7 +795,7 @@ fn stripe() -> usize {
     MINE.with(|m| *m)
 }
 
-/// 書き手の数える atomic (len / top / 書きかけ) と係の数える atomic (繋いだ所) を別の cache line に置く (同じ line だと係が読むたびに
+/// 書き手の数える atomic (len / 書きかけ) と係の数える atomic (top / 繋いだ所) を別の cache line に置く (同じ line だと係が読むたびに
 /// 書き手の次の書き込みが line を取り戻しに行く)。
 #[repr(align(64))]
 struct Pad<T>(T);
@@ -852,9 +901,11 @@ pub struct HistCol {
     apply_lock: Mutex<()>,
     /// 書きかけ (entry を足してから cell を書き終えるまで) の書き手の数
     inflight: Box<[Pad<AtomicU32>]>,
+    /// 履歴の位置を控える側が印を立てている間に来た書き手だけ、ここで印が外れるのを待つ。
+    point_gate: parking_lot::RwLock<()>,
     /// 確定の線: 書きかけが 0 に戻った時の時計。 この時刻以下の時点の読みは後から変わらない
     settled: Pad<AtomicU64>,
-    /// 書いた entry の時刻の最大 (書き手が RMW なしで上げる。 時計の読みは末尾をなめない)
+    /// 繋いだ entry の最大時刻。繋ぐ係が linked_upto を公開する前に進める。
     top: Pad<AtomicU64>,
     /// 古い区間を捨てた列 (WAL の再生が始まり以前の record を足さない)
     trimmed: AtomicBool,
@@ -884,6 +935,9 @@ pub struct HistCol {
     /// sync する DB の列 (開く / 宣言の時に engine が決める): 順は (時刻, peer)、 値の変わらない書き込みも足す、 時刻の戻る entry は
     /// 値の行集合を差分で直す ([`Self::set_sync`])
     sync: AtomicBool,
+    // 旧版の書き手が最終 tick に置いた変更。後着の変更と重なった時も検出する。
+    legacy_ticks: OnceLock<Box<std::collections::HashSet<(u32, u64)>>>,
+    ambiguous: AtomicBool,
     /// sync する DB の、 全 peer が受け取り済みの線 (`pack` した時刻、 header の `H_LINE`)。 これ以下の時刻の entry はもう足さない
     line: AtomicU64,
     /// 古い履歴を捨てる求め (`pack` した時刻、 header の `H_TRIM_REQ`)。 sync する列は min(求め, 確定済みの線) まで捨てる
@@ -898,6 +952,12 @@ pub struct HistCol {
 const H_LINE: usize = 128;
 const H_TRIM_REQ: usize = 136;
 const H_RESTART: usize = 144;
+// sync の履歴を旧版の書き手が足した場合も、その分だけ開く時に調べる。
+// 0.42 以前は 0。u64::MAX は、順序を直し始めてまだ heads と索引を置き直せていない印。
+const H_ORDER_THROUGH: usize = 152;
+// ローカルの履歴の控え。初めて控えた時にだけ宣言を識別する番号を作る。
+const H_POINT_ID: usize = 160;
+const H_POINT_TOP: usize = 168;
 
 impl Drop for HistCol {
     fn drop(&mut self) {
@@ -964,10 +1024,9 @@ impl EDeck {
 
     /// 差分 [0, k) を当てた束 (手前の控え + 控えより後の差分)。
     fn members_upto(&self, k: usize) -> Vec<u32> {
-        let si = self.snaps.partition_point(|(i, _)| *i <= k);
-        let (from, base): (usize, &[u32]) = if si == 0 { (0, &[]) } else { (self.snaps[si - 1].0, &self.snaps[si - 1].1) };
+        let (base, tail) = self.parts(k);
         let mut last: HashMap<u32, bool, std::hash::BuildHasherDefault<U64Hash>> = HashMap::default();
-        for d in &self.diffs[from..k] {
+        for d in tail {
             last.insert(d.eid, d.idx_in & 1 == 1);
         }
         let mut out: Vec<u32> = base.iter().copied().filter(|e| last.get(e).is_none_or(|&inn| inn)).collect();
@@ -975,16 +1034,122 @@ impl EDeck {
         out
     }
 
+    /// 昇順・重複なしの控えと、それより後に当てる差分だけを取り出す。
+    fn parts(&self, k: usize) -> (&[u32], &[Diff]) {
+        let i = self.snaps.partition_point(|(pos, _)| *pos <= k);
+        let (from, base): (usize, &[u32]) = if i == 0 { (0, &[]) } else { (self.snaps[i - 1].0, &self.snaps[i - 1].1) };
+        (base, &self.diffs[from..k])
+    }
+
+    /// 各行の最後の出入りと控えでの状態が異なる時だけ足し引きする。
+    /// 同じ行の差分が何度あっても、同じ状態を指しても `members_upto` と同じ。
+    fn count_at(&self, t: u64) -> usize {
+        let (base, tail) = self.parts(self.diffs.partition_point(|x| x.time <= t));
+        // 広い範囲に散らばった ID で大きな表を作らない。変更が少なければ控え全体には触れない。
+        if tail.len() >= 64
+            && let Some(n) = Self::count_bits(base, tail)
+        {
+            return n;
+        }
+        let mut incoming = 0;
+        let mut touched = 0;
+        if tail.len() <= 8 {
+            for (i, d) in tail.iter().enumerate() {
+                if !tail[i + 1..].iter().any(|later| later.eid == d.eid) {
+                    incoming += (d.idx_in & 1) as usize;
+                    touched += usize::from(base.binary_search(&d.eid).is_ok());
+                }
+            }
+        } else {
+            let mut seen: std::collections::HashSet<u32, std::hash::BuildHasherDefault<U64Hash>> = Default::default();
+            for d in tail.iter().rev() {
+                if seen.insert(d.eid) { incoming += (d.idx_in & 1) as usize; }
+            }
+            touched = if seen.len() < base.len() / 8 {
+                seen.iter().filter(|eid| base.binary_search(eid).is_ok()).count()
+            } else {
+                base.iter().filter(|&eid| seen.contains(eid)).count()
+            };
+        }
+        base.len() - touched + incoming
+    }
+
+    /// 差分に出る行の最小 ID から最大 ID までだけを開く。外側の行は控えから変わらない。
+    /// 読みの間だけ 1 行 1 bit。差分 1 件当たり最大 8 B、全体で最大 256 KiB に抑える。
+    fn count_bits(base: &[u32], tail: &[Diff]) -> Option<usize> {
+        let mut lo = tail.first()?.eid;
+        let mut hi = lo;
+        let max_words = tail.len().min(32768);
+        for d in tail {
+            lo = lo.min(d.eid);
+            hi = hi.max(d.eid);
+            if ((hi - lo) / 64) as usize >= max_words { return None; }
+        }
+        let left = base.partition_point(|&e| e < lo);
+        let right = base.partition_point(|&e| e <= hi);
+        let inside = &base[left..right];
+        let outside = base.len() - inside.len();
+        let width = (hi - lo) as usize + 1;
+        let words = width.div_ceil(64);
+        if words == 1 {
+            let mut current = 0u64;
+            for &e in inside { current |= 1 << (e - lo); }
+            for d in tail {
+                let mask = 1 << (d.eid - lo);
+                if d.idx_in & 1 != 0 { current |= mask; } else { current &= !mask; }
+            }
+            return Some(outside + current.count_ones() as usize);
+        }
+        // この範囲全体の初期値を埋めず、最後に触った行だけを印す。
+        let mut bits = vec![0u64; words];
+        let (mut distinct, mut incoming) = (0usize, 0usize);
+        for d in tail.iter().rev() {
+            let i = d.eid - lo;
+            let mask = 1u64 << (i % 64);
+            let word = &mut bits[(i / 64) as usize];
+            if *word & mask == 0 {
+                *word |= mask;
+                distinct += 1;
+                incoming += (d.idx_in & 1) as usize;
+            }
+        }
+        let touched = if inside.len() == width {
+            distinct
+        } else if distinct < inside.len() / 32 {
+            let mut hits = 0;
+            for (i, &word) in bits.iter().enumerate() {
+                let mut w = word;
+                while w != 0 {
+                    let id = lo + (i * 64) as u32 + w.trailing_zeros();
+                    hits += usize::from(inside.binary_search(&id).is_ok());
+                    w &= w - 1;
+                }
+            }
+            hits
+        } else {
+            inside.iter().map(|&id| {
+                let i = id - lo;
+                ((bits[(i / 64) as usize] >> (i % 64)) & 1) as usize
+            }).sum()
+        };
+        Some(base.len() - touched + incoming)
+    }
+
     /// 差分を 1 つ足す (時刻の順の位置に。 普通は末尾)。 控えより前に入ったら、 そこより後の控えを捨てる。 間隔が来たら控えを置く。
+    #[cfg(test)]
     fn push(&mut self, x: Diff, kmin: usize) {
+        self.push_in(x, kmin, None)
+    }
+
+    fn push_in(&mut self, x: Diff, kmin: usize, col: Option<&HistCol>) {
         if x.time <= self.floor && self.floor > 0 {
             return;
         }
-        let key = x.key();
-        let pos = if self.diffs.last().is_none_or(|y| y.key() < key) {
+        let key = x.key_in(col);
+        let pos = if self.diffs.last().is_none_or(|y| y.key_in(col) < key) {
             self.diffs.len()
         } else {
-            let p = self.diffs.partition_point(|y| y.key() < key);
+            let p = self.diffs.partition_point(|y| y.key_in(col) < key);
             if self.diffs.get(p).is_some_and(|y| (y.time, y.idx_in) == (x.time, x.idx_in)) {
                 return;
             }
@@ -1003,14 +1168,19 @@ impl EDeck {
     }
 
     /// 差分を 1 つ外す (sync する DB の列: 時刻の戻る entry が後ろの entry の 「前の値」 を変えた)。 外した位置より後の控えを捨てる。
+    #[cfg(test)]
     fn remove(&mut self, x: Diff) {
+        self.remove_in(x, None)
+    }
+
+    fn remove_in(&mut self, x: Diff, col: Option<&HistCol>) {
         if x.time <= self.floor && self.floor > 0 {
             return;
         }
-        let key = x.key();
-        let mut p = self.diffs.partition_point(|y| y.key() < key);
+        let key = x.key_in(col);
+        let mut p = self.diffs.partition_point(|y| y.key_in(col) < key);
         while let Some(y) = self.diffs.get(p) {
-            if y.key() != key {
+            if y.key_in(col) != key {
                 return;
             }
             if y.idx_in == x.idx_in {
@@ -1564,12 +1734,13 @@ impl HistCol {
         }
         // 時計は最後の entry まで (readonly でも読む)
         let n = c.len.load(Ordering::Relaxed);
-        let mut top = c.horizon();
+        let mut top = c.horizon().max(c.meta_u64(H_POINT_TOP));
         for i in n.saturating_sub(4096).max(c.boundary())..n {
             if let Some(e) = c.valid(i) {
                 top = top.max(e.time);
             }
         }
+        c.top.store(top, Ordering::Relaxed);
         c.clock.store(top, Ordering::Relaxed);
         Ok(c)
     }
@@ -1627,6 +1798,7 @@ impl HistCol {
             test_abort_drop: std::sync::atomic::AtomicU8::new(0),
             apply_lock: Mutex::new(()),
             inflight: (0..STRIPES).map(|_| Pad(AtomicU32::new(0))).collect(),
+            point_gate: parking_lot::RwLock::new(()),
             settled: Pad(AtomicU64::new(horizon)),
             top: Pad(AtomicU64::new(horizon)),
             trimmed: AtomicBool::new(false),
@@ -1642,6 +1814,8 @@ impl HistCol {
             deck_gen: AtomicU64::new(0),
             ckpt_lock: Mutex::new(()),
             sync: AtomicBool::new(false),
+            legacy_ticks: OnceLock::new(),
+            ambiguous: AtomicBool::new(false),
             line: AtomicU64::new(0),
             trim_req: AtomicU64::new(0),
             trim_done: AtomicU64::new(0),
@@ -1814,10 +1988,8 @@ impl HistCol {
         self.horizon.load(Ordering::Acquire)
     }
 
-    /// 見た最大の時刻。 書き手は時計を触らない (書き込みの道の RMW を 1 つ減らす): entry は大体時刻の順に足すので、 末尾の entry の
-    /// 時刻の最大と覚えた値の大きい方。
+    /// 列の時計と、繋ぐ係が見た最大時刻の大きい方。まだ繋いでいない末尾は読まない。
     pub fn clock(&self) -> u64 {
-        // 書き手は entry を書く時に `top` を (RMW でなく) 上げる。 並んだ書き手の間で少し低く残ることはある (確定の線は低い側 = 安全)
         self.clock.load(Ordering::Acquire).max(self.top.load(Ordering::Acquire))
     }
 
@@ -1827,15 +1999,27 @@ impl HistCol {
         #[cfg(feature = "crashsim")]
         let ms = ms + self.test_skew_ms.load(Ordering::Relaxed);
         let wall = pack(enchudb_oplog::Hlc { wall: ms, logical: 0, peer: 0 });
-        let t = wall.max(self.clock.load(Ordering::Acquire) + 1);
-        self.clock.fetch_max(t, Ordering::AcqRel);
-        t
+        // 並行した 2 人が同じ前回の値を読んでも、同じ時刻を渡さない。
+        // 時点を確定した直後に、先に読んでいた書き手が追い付く場合も同じ。
+        let mut old = self.clock.load(Ordering::Acquire);
+        loop {
+            let t = wall.max(old.saturating_add(1));
+            match self.clock.compare_exchange_weak(old, t, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return t,
+                Err(new) => old = new,
+            }
+        }
     }
 
     /// 書きかけを始める (WAL に積む前 / entry を足す前)。 数は thread ごとの line に分ける (書き手どうしが 1 つの atomic を取り合わない)。
     /// 始めた thread で [`Self::end_write`] を呼ぶ。
     pub fn begin_write(&self) {
-        self.inflight[stripe()].fetch_add(1, Ordering::AcqRel);
+        let count = &self.inflight[stripe()];
+        while count.fetch_add(1, Ordering::AcqRel) & POINT_PAUSE != 0 {
+            count.fetch_sub(1, Ordering::AcqRel);
+            // 既に書きかけの thread に CPU を渡す。再加算の前には何も握らない。
+            drop(self.point_gate.read());
+        }
     }
 
     /// 書きかけを終える (cell を書いた後)。 確定の線は動かさない (読み手が [`Self::settled`] で進める)。
@@ -1915,6 +2099,11 @@ impl HistCol {
         h[24..32].copy_from_slice(&decl.to_le_bytes());
         h[32..36].copy_from_slice(&self.shift.to_le_bytes());
         self.meta.mark_dirty(0, 40);
+        if self.meta_u64(H_POINT_ID) != 0 {
+            // 先に採番した書き手が遅れて末尾に書くことがある。末尾の 4096 件より前にある
+            // 最大の時刻も保ち、開き直してから同じ時刻を使わない。
+            self.put_meta_u64(H_POINT_TOP, self.top.load(Ordering::Acquire));
+        }
     }
 
     /// 宣言の始まり (header に置いた値。 古い区間を捨てても変わらない: 宣言 (`{db}/tables` の HIS1) と同じ)。
@@ -1974,9 +2163,24 @@ impl HistCol {
                 jump: std::ptr::read(p.add(E_JUMP) as *const u64),
                 time: std::ptr::read(p.add(E_TIME) as *const u64),
                 value: std::ptr::read(p.add(E_VALUE) as *const u64),
-                peer: std::ptr::read(p.add(E_PEER) as *const u32),
+                order: u64::from(std::ptr::read(p.add(E_LOGICAL) as *const u32)) << 32 | u64::from(std::ptr::read(p.add(E_PEER) as *const u32)),
             })
         }
+    }
+
+    // 差分の並びを作る時は鎖を繋ぎ直す係と並走する。書き手が公開してから
+    // 変えない logical だけを読む。呼び手は列の世代を掴むか、繋ぐ lock を持つ。
+    fn logical_at(&self, idx: u64) -> u32 {
+        if idx < self.boundary() {
+            return 0;
+        }
+        let Some(m) = self.sec(idx >> self.shift) else { return 0 };
+        let off = self.off_in(idx);
+        if off + ENTRY > m.committed() {
+            return 0;
+        }
+        // SAFETY: 確保済みの entry (64 B) 内、4 B 境界。差分が引くのは公開済みの位置だけ。
+        unsafe { std::ptr::read(m.base().add(off + E_LOGICAL) as *const u32) }
     }
 
     /// 糸 (位置 + 1) の先の entry。
@@ -2008,7 +2212,7 @@ impl HistCol {
             std::ptr::write(p.add(E_JUMP) as *mut u64, e.jump);
             std::ptr::write(p.add(E_TIME) as *mut u64, e.time);
             std::ptr::write(p.add(E_VALUE) as *mut u64, e.value);
-            std::ptr::write(p.add(E_PEER) as *mut u32, e.peer);
+            std::ptr::write(p.add(E_PEER) as *mut u32, e.order as u32);
             #[cfg(test)]
             if let Some(f) = self.test_rewrite_mid.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
                 f(self);
@@ -2018,10 +2222,15 @@ impl HistCol {
         }
     }
 
-    /// `top` を見ずに書く (繋ぐ係: 時刻は書き手が足した時に `top` に入れた)。 区間を引くのは 1 回、 汚れの印は flags より前に付ける:
+    /// `top` は後で繋ぐ係が進める。区間を引くのは 1 回、汚れの印は flags より前に付ける:
     /// flags を書いた後は繋ぐ側がこの entry を越えて区間を捨てうる (書き手は掴んでいない) ので、 flags の後に区間に触らない (汚れの
     /// 印より後・flags より前に書き出しが走っても、 繋ぐ側が糸を書く時にもう一度印を付ける)。
-    fn write_body(&self, idx: u64, e: &Entry) {
+    fn write_body(&self, idx: u64, e: &Entry, moved_author: u32) {
+        if e.order != 0 && at_last_tick(e.time) && e.flags & (flag::OBSERVED | flag::BASE) == 0
+            && self.legacy_ticks.get().is_some_and(|xs| xs.contains(&(e.eid, e.time)))
+        {
+            self.mark_ambiguous();
+        }
         let m = self.sec(idx >> self.shift).expect("hist: section");
         let off = self.off_in(idx);
         unsafe {
@@ -2031,7 +2240,9 @@ impl HistCol {
             std::ptr::write(p.add(E_JUMP) as *mut u64, e.jump);
             std::ptr::write(p.add(E_TIME) as *mut u64, e.time);
             std::ptr::write(p.add(E_VALUE) as *mut u64, e.value);
-            std::ptr::write(p.add(E_PEER) as *mut u32, e.peer);
+            std::ptr::write(p.add(E_PEER) as *mut u32, e.order as u32);
+            std::ptr::write(p.add(E_AUTHOR) as *mut u32, moved_author);
+            std::ptr::write(p.add(E_LOGICAL) as *mut u32, (e.order >> 32) as u32);
             m.mark_dirty(off, ENTRY);
             AtomicU64::from_ptr(p as *mut u64).store(fd_of(e.flags, e.depth), Ordering::Release);
         }
@@ -2110,6 +2321,9 @@ impl HistCol {
         }
         unsafe {
             let fd = std::ptr::read(p.add(H_FD) as *const u64);
+            let time = std::ptr::read(p.add(H_TIME) as *const u64);
+            let peer = std::ptr::read(p.add(H_PEER) as *const u32);
+            let logical = if peer != 0 && at_last_tick(time) { self.logical_at(link - 1) } else { 0 };
             Some((
                 link - 1,
                 Entry {
@@ -2118,9 +2332,9 @@ impl HistCol {
                     eid: std::ptr::read(p.add(H_EID) as *const u32),
                     prev: 0,
                     jump: std::ptr::read(p.add(H_JUMP) as *const u64),
-                    time: std::ptr::read(p.add(H_TIME) as *const u64),
+                    time,
                     value: std::ptr::read(p.add(H_VALUE) as *const u64),
-                    peer: std::ptr::read(p.add(H_PEER) as *const u32),
+                    order: u64::from(logical) << 32 | u64::from(peer),
                 },
             ))
         }
@@ -2130,7 +2344,7 @@ impl HistCol {
     unsafe fn put_head_copy(p: *mut u8, e: &Entry) {
         unsafe {
             std::ptr::write(p.add(H_EID) as *mut u32, e.eid);
-            std::ptr::write(p.add(H_PEER) as *mut u32, e.peer);
+            std::ptr::write(p.add(H_PEER) as *mut u32, e.order as u32);
             std::ptr::write(p.add(H_FD) as *mut u64, fd_of(e.flags, e.depth));
             std::ptr::write(p.add(H_JUMP) as *mut u64, e.jump);
             std::ptr::write(p.add(H_TIME) as *mut u64, e.time);
@@ -2173,6 +2387,29 @@ impl HistCol {
 
     pub fn heads_stale(&self) -> bool {
         self.heads_stale.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn ambiguous_order(&self) -> bool {
+        self.ambiguous.load(Ordering::Acquire)
+    }
+
+    /// 読み始めた後、追い付く間に、古い時計との衝突や繋ぎ直しの失敗が判明しうる。
+    pub(crate) fn checked_read<T>(&self, answer: T) -> Result<T, HistError> {
+        if self.heads_stale() || self.ambiguous_order() { Err(HistError::Unavailable) } else { Ok(answer) }
+    }
+
+    fn mark_ambiguous(&self) {
+        if !self.ambiguous.swap(true, Ordering::AcqRel) {
+            eprintln!(
+                "warning: history of himo {}: multiple changes share a truncated legacy logical clock. History reads and trims on this column are unavailable. Current cells remain accessible.",
+                self.hid
+            );
+        }
+    }
+
+    fn order_checked(&self, len: u64) {
+        // 旧版の logical が分からない位置が残る間は、開き直した時にも調べる。
+        self.put_meta_u64(H_ORDER_THROUGH, if self.legacy_ticks.get().is_some() { 0 } else { len });
     }
 
     /// きれいに閉じる時 (書き手の居ない所): heads を file に置く (印 = 書き出した entry の数)。
@@ -2285,10 +2522,10 @@ impl HistCol {
     }
 
     /// 鎖 (順は (時刻, peer)) で、 (`t`, `peer`) 以下の最新の entry (sync する DB の列)。 `from` は identity の最新。
-    fn floor_key(&self, from: (u64, Entry), t: u64, peer: u32) -> Option<(u64, Entry)> {
+    fn floor_key(&self, from: (u64, Entry), t: u64, order: u64) -> Option<(u64, Entry)> {
         let (mut fl, _) = self.floor(from, t);
         while let Some((_, f)) = fl {
-            if f.time < t || f.peer <= peer {
+            if f.time < t || f.order <= order {
                 break;
             }
             fl = if f.depth == 0 { None } else { self.at(f.prev).filter(|(_, p)| p.depth < f.depth) };
@@ -2298,7 +2535,7 @@ impl HistCol {
 
     /// 足す entry の糸と印を決める (場所 `slot` の鎖を読む)。 足さない (同じ書き込み / 値が変わらない) なら None。
     #[allow(clippy::too_many_arguments)]
-    fn plan(&self, slot: u32, eid: u32, v: u64, time: u64, peer: u32, extra: u32, absent: bool) -> Option<Plan> {
+    fn plan(&self, slot: u32, eid: u32, v: u64, time: u64, order: u64, extra: u32, absent: bool) -> Option<Plan> {
         let sync = self.is_sync();
         let hc = self.head_copy(slot);
         let head = hc.map_or(NONE, |(i, _)| i + 1);
@@ -2314,18 +2551,18 @@ impl HistCol {
                     // sync する DB の列: 書き込みの集まり (順は (時刻, peer))。 同じ (時刻, peer, 値) の entry (同じ record の再配送・
                     // 再生) だけを落とす。 値の変わらない書き込みも足す (後から間に届く書き込みがあると変更になる: 届いた順で答えを
                     // 変えない)。 最新より前の (時刻, peer) は鎖の途中に入れる (`disordered`: 足した後にその場所を繋ぎ直す)
-                    if (time, peer) <= (le.time, le.peer) {
-                        let mut same = self.floor_key(self.at(li + 1).unwrap_or((li, le)), time, peer);
+                    if extra & flag::OBSERVED == 0 && (time, order) <= (le.time, le.order) {
+                        let mut same = self.floor_key(self.at(li + 1).unwrap_or((li, le)), time, order);
                         while let Some((_, f)) = same
-                            && (f.time, f.peer) == (time, peer)
+                            && (f.time, f.order) == (time, order)
                         {
-                            if f.value == v && f.flags & flag::OBSERVED == 0 && extra & flag::OBSERVED == 0 {
+                            if f.value == v && f.flags & flag::OBSERVED == 0 {
                                 return None;
                             }
                             same = if f.depth == 0 { None } else { self.at(f.prev).filter(|(_, p)| p.depth < f.depth) };
                         }
-                        disordered = (time, peer) < (le.time, le.peer);
                     }
+                    disordered = (time, order) < (le.time, le.order);
                 } else if extra & flag::OBSERVED == 0 && time <= le.time {
                     // 同じ時刻・同じ値の entry があれば足さない (再生・当て直し)。 時刻だけ同じで値が違うのは別の書き込み: 時刻を詰める
                     // 所で logical を切った (壁時計が戻っていた間、 HLC は wall を止めて logical を増やす) / 時計の entry (`OBSERVED`)
@@ -2520,19 +2757,31 @@ impl HistCol {
 
     /// [`Self::note_raw`] の、 書き手の peer `peer` を持たせる形 (sync する DB の列: 順は (時刻, peer))。
     pub fn note_raw_by(&self, slot: u32, eid: u32, value: Option<u64>, time: u64, extra: u32, peer: u32) -> io::Result<bool> {
+        self.note_ordered(slot, eid, value, time, extra, packed_order(time, peer))
+    }
+
+    pub(crate) fn note_ordered(&self, slot: u32, eid: u32, value: Option<u64>, time: u64, extra: u32, order: u64) -> io::Result<bool> {
         let v = value.unwrap_or(ABSENT);
         let sync = self.is_sync();
-        let peer = if sync { peer } else { 0 };
+        let order = if sync { order } else { 0 };
         // sync する DB の列: 確定済みの線以下の時刻の entry は足さない (線の直後に 「遅くとも」 で寄せる。 宣言の時の値は始まりちょうど)。
         // 受けた書き込みの道は呼ぶ前に決めている (LWW で負けた物は入れない): ここは開く時の突き合わせなど時刻を作る道の守り
-        let (time, extra) = if sync && extra & flag::BASE == 0 && time <= self.fixed() { (self.fixed() + 1, extra | flag::OBSERVED) } else { (time, extra) };
+        // 線の直後に寄せたのは本体に当たった変更だけ。元の時刻の違う書き手を peer 順に並べると、
+        // 最後に当てた値より古い値が残る。順を 0 に揃えると位置の順 (行の lock の下で当てた順) に
+        // なり、本当にこの時刻を持つ変更 (sync の peer は非 0) より前になる。WAL と cell の版はそのまま。
+        let fixed = if sync { self.fixed() } else { 0 };
+        let (time, extra, order, author) = if sync && extra & flag::BASE == 0 && time <= fixed {
+            (fixed.saturating_add(1), extra | flag::OBSERVED, 0, order as u32)
+        } else {
+            (time, extra, order, 0)
+        };
         // 古い区間を捨てた列で始まり以下の時刻 (開く時の突き合わせの 「遅くとも」 が tombstone / cell の版数を使う時など): 始まりの直後に
         // 寄せる。 値の索引は始まり以下の差分を畳んだ後なので、 そのまま足すと索引に入らず、 また始まりより前に新しい entry が並ぶ
         // (レビュー A10)
         let (time, extra) = if self.trimmed() && time <= self.horizon() { (self.horizon() + 1, extra | flag::OBSERVED) } else { (time, extra) };
         let idx = self.alloc()?;
         // `top` (見た最大の時刻) は書き手が触らない (書き手どうしが 1 つの line を取り合う)。 繋ぐ係が繋いだ分の最大で上げる
-        self.write_body(idx, &Entry { flags: flag::VALID | flag::LAZY | extra, depth: 0, eid, prev: NONE, jump: u64::from(slot), time, value: v, peer });
+        self.write_body(idx, &Entry { flags: flag::VALID | flag::LAZY | extra, depth: 0, eid, prev: NONE, jump: u64::from(slot), time, value: v, order }, author);
         Ok(true)
     }
 
@@ -2557,6 +2806,11 @@ impl HistCol {
         // lock は LINK_CHUNK 件ごとに放す (読み手は末尾を繋ぐのに同じ lock を取る: 係の一続きの間ずっと待たせない)。 繋いだ所も
         // 区切りごとに見せる
         let n = self.len.load(Ordering::SeqCst).saturating_sub(gap);
+        self.link_until(n, wait)
+    }
+
+    /// [0, n) だけを繋ぐ。控えより後の書き込みは待たない。
+    fn link_until(&self, n: u64, wait: bool) -> usize {
         let mut done = 0usize;
         loop {
             probe!(LOCKS, 1);
@@ -2642,7 +2896,7 @@ impl HistCol {
     fn apply_e(&self, idx: u64, mut e: Entry) -> io::Result<()> {
         let slot = e.jump as u32;
         let extra = e.flags & (flag::OBSERVED | flag::DELETE | flag::BASE | flag::PEND);
-        let Some(pl) = self.plan(slot, e.eid, e.value, e.time, e.peer, extra, e.value == ABSENT) else {
+        let Some(pl) = self.plan(slot, e.eid, e.value, e.time, e.order, extra, e.value == ABSENT) else {
             let c = self.flags_cell(idx);
             c.store((c.load(Ordering::Acquire) | (u64::from(flag::VOID) << FLAG_SHIFT)) & !(u64::from(flag::LAZY) << FLAG_SHIFT), Ordering::Release);
             self.mark_entry_dirty(idx);
@@ -2681,7 +2935,7 @@ impl HistCol {
                 if val == ABSENT {
                     continue;
                 }
-                let x = Diff { time: e.time, idx_in: (idx << 1) | u64::from(inn), eid: e.eid, peer: e.peer };
+                let x = Diff { time: e.time, idx_in: (idx << 1) | u64::from(inn), eid: e.eid, peer: e.order as u32 };
                 if !decks.contains_key(&val) && self.deck_lazy.lock().unwrap_or_else(|p| p.into_inner()).contains_key(&val) {
                     // log にあってまだ読んでいない並び: 読む時に足す差分として持ち、 log にも書き足す
                     self.deck_lazy_tail.lock().unwrap_or_else(|p| p.into_inner()).entry(val).or_default().push(x);
@@ -2689,7 +2943,7 @@ impl HistCol {
                     continue;
                 }
                 if let Some(d) = decks.get_mut(&val) {
-                    d.push(x, kmin);
+                    d.push_in(x, kmin, Some(self));
                     self.deck_pending.lock().unwrap_or_else(|p| p.into_inner()).push(DeckOp::Diff(val, x));
                 }
             }
@@ -2700,16 +2954,34 @@ impl HistCol {
     /// 時点 `t` に値 `v` だった eid。 末尾を繋いでから、 値の差分の並び (無ければ係を止めて作る。 書き手は止めない) の手前の控え
     /// + K 以内の差分。
     pub fn pull_at_e(&self, v: u64, t: u64) -> Result<Vec<u32>, TooOld> {
-        if t < self.horizon() {
-            return Err(TooOld { starts_at: self.horizon() });
-        }
+        self.check_horizon(t)?;
         self.drain();
+        self.pull_linked(v, t)
+    }
+
+    pub(crate) fn count_at_e(&self, v: u64, t: u64) -> Result<usize, TooOld> {
+        self.check_horizon(t)?;
+        self.drain();
+        self.count_linked(v, t)
+    }
+
+    // 履歴の位置を照合済みなら、それより後に場所を取った書き手を待たない。
+    pub(crate) fn pull_linked(&self, v: u64, t: u64) -> Result<Vec<u32>, TooOld> {
+        self.read_linked_deck(v, t, EDeck::at)
+    }
+
+    pub(crate) fn count_linked(&self, v: u64, t: u64) -> Result<usize, TooOld> {
+        self.read_linked_deck(v, t, EDeck::count_at)
+    }
+
+    fn read_linked_deck<T>(&self, v: u64, t: u64, read: impl FnOnce(&EDeck, u64) -> T) -> Result<T, TooOld> {
+        self.check_horizon(t)?;
         let mut tries = 0u32;
         let out = loop {
             {
                 let decks = self.edecks.read().unwrap_or_else(|p| p.into_inner());
                 if let Some(d) = decks.get(&v) {
-                    break d.at(t);
+                    break read(d, t);
                 }
             }
             // log にあってまだ読んでいない並び: 読む
@@ -2816,7 +3088,7 @@ impl HistCol {
             .into_iter()
             .zip(init)
             .map(|(mut r, init)| {
-                r.sort_unstable_by_key(Diff::key);
+                r.sort_unstable_by_key(|x| x.key_in(Some(self)));
                 EDeck::from_sorted_with(init, r, kmin)
             })
             .collect();
@@ -2842,9 +3114,9 @@ impl HistCol {
             if decks.contains_key(&v) {
                 continue;
             }
-            t.sort_unstable_by_key(Diff::key);
+            t.sort_unstable_by_key(|x| x.key_in(Some(self)));
             for x in t {
-                d.push(x, kmin);
+                d.push_in(x, kmin, Some(self));
             }
             self.deck_pending.lock().unwrap_or_else(|p| p.into_inner()).push(DeckOp::Observe(v, d.clone()));
             decks.insert(v, d);
@@ -2886,6 +3158,11 @@ impl HistCol {
     /// identity `eid` (場所 `slot`) の時点 `t` の値。 `t` が始まりより前なら [`TooOld`]。
     pub fn value_at(&self, slot: u32, eid: u32, t: u64) -> Result<At, TooOld> {
         self.drain();
+        self.value_linked(slot, eid, t)
+    }
+
+    /// 呼び手が末尾まで繋いだか、控えた位置まで繋がっていることを確認した時だけ。
+    pub(crate) fn value_linked(&self, slot: u32, eid: u32, t: u64) -> Result<At, TooOld> {
         self.check_horizon(t)?;
         #[cfg(test)]
         if let Some(f) = self.test_read_mid.lock().unwrap_or_else(|p| p.into_inner()).take() {
@@ -3004,10 +3281,10 @@ impl HistCol {
                 continue;
             }
             if let Some(i) = pick(old) {
-                out[i].push(Diff { time: e.time, idx_in: idx << 1, eid: e.eid, peer: e.peer });
+                out[i].push(Diff { time: e.time, idx_in: idx << 1, eid: e.eid, peer: e.order as u32 });
             }
             if let Some(i) = pick(e.value) {
-                out[i].push(Diff { time: e.time, idx_in: (idx << 1) | 1, eid: e.eid, peer: e.peer });
+                out[i].push(Diff { time: e.time, idx_in: (idx << 1) | 1, eid: e.eid, peer: e.order as u32 });
             }
         }
     }
@@ -3228,9 +3505,9 @@ impl HistCol {
                             }];
                             self.fill_peers(&mut x);
                             if kind == DECK_DIFFS {
-                                d.push(x[0], kmin);
+                                d.push_in(x[0], kmin, Some(self));
                             } else {
-                                d.remove(x[0]);
+                                d.remove_in(x[0], Some(self));
                             }
                         }
                     }
@@ -3240,7 +3517,7 @@ impl HistCol {
         }
         let Some(mut d) = deck else { return false };
         for x in tail {
-            d.push(x, kmin);
+            d.push_in(x, kmin, Some(self));
         }
         self.edecks.write().unwrap_or_else(|p| p.into_inner()).insert(v, d);
         true
@@ -3252,7 +3529,7 @@ impl HistCol {
             return;
         }
         for x in ds {
-            x.peer = self.valid(x.idx_in >> 1).map_or(0, |e| e.peer);
+            x.peer = self.valid(x.idx_in >> 1).map_or(0, |e| e.order as u32);
         }
     }
 
@@ -3303,6 +3580,82 @@ impl HistCol {
         self.deck_pending.lock().unwrap_or_else(|p| p.into_inner()).clear();
         *self.deck_mark.lock().unwrap_or_else(|p| p.into_inner()) = Some(l);
         Ok(b.len() as u64)
+    }
+
+    /// 開く時、係と WAL の再生が始まる前。0.42 以前の書き手が寄せた変更を調べる。
+    /// 比較だけ変えると、古い heads・値の差分と鎖が食い違い、前の版でも逆引きが壊れる。
+    /// 順序欄を直す時だけ、鎖と両方の索引を一緒に作り直す。途中で落ちたら次の書き手が
+    /// 全部をやり直す。既に捨てた区間、元から時刻の重なっていた実際の変更は復元できない。
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn restore_sync_order(&self, slot_of: impl Fn(u32) -> u32) -> io::Result<()> {
+        let checked = self.meta_u64(H_ORDER_THROUGH);
+        let end = self.mapped_end();
+        let from = if checked > self.len() { self.boundary() } else { checked.max(self.boundary()) };
+        let moved = |e: Entry| e.flags & (flag::OBSERVED | flag::VOID) == flag::OBSERVED && e.order != 0;
+        let mut first = None;
+        let mut legacy = std::collections::HashSet::new();
+        let exact = |e: Entry| {
+            at_last_tick(e.time) && e.flags & (flag::BASE | flag::VOID | flag::OBSERVED) == 0 && e.order != 0
+        };
+        for i in from..end {
+            let Some(e) = self.valid(i) else { continue };
+            if first.is_none() && moved(e) {
+                first = Some(i);
+            }
+            if exact(e) && e.order >> 32 == 0 {
+                legacy.insert((e.eid, e.time));
+            }
+        }
+        if !legacy.is_empty() {
+            // 古い 1 件だけなら答えられる。既に確認した新しい形式の範囲も含めて
+            // 同じ identity の同じ tick にもう 1 件ある時だけ、順を推測せずに止める。
+            let mut seen = std::collections::HashSet::new();
+            for i in self.boundary()..end {
+                if let Some(e) = self.valid(i).filter(|e| exact(*e))
+                    && legacy.contains(&(e.eid, e.time)) && !seen.insert((e.eid, e.time))
+                {
+                    self.mark_ambiguous();
+                    break;
+                }
+            }
+            let _ = self.legacy_ticks.set(Box::new(legacy));
+        }
+        if first.is_none() && checked != u64::MAX {
+            return Ok(());
+        }
+        if self.readonly {
+            // 古い並びの確定値を正しいものとして渡さない。書き手で開き直してから読める。
+            eprintln!("warning: history of himo {}: open once with a 0.43 or later writer to rebuild the order of delayed changes", self.hid);
+            self.heads_stale.store(true, Ordering::Release);
+            return Ok(());
+        }
+        self.put_meta_u64(H_ORDER_THROUGH, u64::MAX);
+        enchudb_oplog::io_point("history.order.mark")?;
+        self.meta.flush(0, HEADER)?;
+        enchudb_oplog::io_point("history.order.entries")?;
+        for idx in first.unwrap_or(end)..end {
+            if let Some(e) = self.valid(idx).filter(|e| moved(*e)) {
+                // まだ列を公開していない。元の書き手も同じ entry の中に残す。
+                // SAFETY: valid が確かめた 64 B の中。列を開いている書き手だけがここで書く。
+                let ptr = self.ptr(idx);
+                unsafe {
+                    std::ptr::write(ptr.add(E_AUTHOR) as *mut u32, e.order as u32);
+                    std::ptr::write(ptr.add(E_PEER) as *mut u32, 0);
+                }
+                self.mark_entry_dirty(idx);
+            }
+        }
+        enchudb_oplog::io_point("history.order.relink")?;
+        self.relink(slot_of)?;
+        enchudb_oplog::io_point("history.order.rebase")?;
+        self.rebase()?;
+        enchudb_oplog::io_point("history.order.dir")?;
+        crate::db_files::sync_dir(&self.dir.join("hist"))?;
+        self.restored_mark.store(self.len(), Ordering::Release);
+        self.write_header(self.len());
+        enchudb_oplog::io_point("history.order.finish")?;
+        self.order_checked(self.len());
+        self.meta.flush(0, HEADER)
     }
 
     /// 開いた後 (書き手、 WAL の再生の前): 戻せた印 M より後の entry を糸なしに戻し (次に繋ぐ)、 値の行集合の印が M より前なら間の差分を
@@ -3360,8 +3713,8 @@ impl HistCol {
         let mut slow: Vec<u32> = Vec::new();
         let mut fast: Vec<u64> = Vec::new();
         for &slot in &slots {
-            let head_key = self.head_copy(slot).map_or((0, 0), |(_, e)| (e.time, e.peer));
-            let ok = by_slot[&slot].iter().all(|&i| self.valid(i).is_some_and(|e| (e.time, e.peer) > head_key && e.flags & flag::OBSERVED == 0));
+            let head_key = self.head_copy(slot).map_or((0, 0), |(_, e)| (e.time, e.order));
+            let ok = by_slot[&slot].iter().all(|&i| self.valid(i).is_some_and(|e| (e.time, e.order) > head_key && e.flags & flag::OBSERVED == 0));
             if ok {
                 fast.extend_from_slice(&by_slot[&slot]);
             } else {
@@ -3384,7 +3737,7 @@ impl HistCol {
                     jump: u64::from(slot_of(e.eid)),
                     time: e.time,
                     value: e.value,
-                    peer: e.peer,
+                    order: e.order,
                 };
                 self.rewrite(idx, &r);
                 r
@@ -3450,10 +3803,10 @@ impl HistCol {
                 let mut decks = self.edecks.write().unwrap_or_else(|p| p.into_inner());
                 let mut pend = self.deck_pending.lock().unwrap_or_else(|p| p.into_inner());
                 for (v, mut a) in vs.into_iter().zip(add) {
-                    a.sort_unstable_by_key(Diff::key);
+                    a.sort_unstable_by_key(|x| x.key_in(Some(self)));
                     if let Some(d) = decks.get_mut(&v) {
                         for x in a {
-                            d.push(x, kmin);
+                            d.push_in(x, kmin, Some(self));
                             pend.push(DeckOp::Diff(v, x));
                         }
                     } else {
@@ -3645,6 +3998,9 @@ impl HistCol {
         }
         // 4. header (len)
         self.write_header(self.len());
+        if self.is_sync() {
+            self.order_checked(l);
+        }
         self.meta.flush_all()?;
         Ok(())
     }
@@ -3751,17 +4107,31 @@ impl HistCol {
     /// sync する DB の列: identity `eid` (場所 `slot`) の鎖の、 削除の entry の (時刻, 書き手の peer) (「遅くとも」 と外した entry は除く)。
     /// 削除より前の書き込みが削除の後に届いた時に、 削除の集まりを他の列からも引く (`Engine::hist_note_unapplied`)。
     pub fn delete_keys(&self, slot: u32, eid: u32) -> Vec<(u64, u32)> {
-        self.identity_entries(slot, eid).into_iter().filter(|e| e.3 & flag::DELETE != 0 && e.3 & flag::OBSERVED == 0).map(|e| (e.0, e.1)).collect()
+        self.delete_orders(slot, eid).into_iter().map(|(t, order)| (t, order as u32)).collect()
+    }
+
+    pub(crate) fn delete_orders(&self, slot: u32, eid: u32) -> Vec<(u64, u64)> {
+        self.ordered_entries(slot, eid).into_iter().filter(|e| e.3 & flag::DELETE != 0 && e.3 & flag::OBSERVED == 0).map(|e| (e.0, e.1)).collect()
     }
 
     /// identity `eid` (場所 `slot`) の、 鎖に繋いだ entry の (時刻, 書き手の peer, 値, 印)、 新しい方から。 外した entry は除く。
     pub fn identity_entries(&self, slot: u32, eid: u32) -> Vec<(u64, u32, Option<u64>, u32)> {
+        self.ordered_entries(slot, eid).into_iter().map(|(t, order, v, f)| (t, order as u32, v, f)).collect()
+    }
+
+    pub(crate) fn ordered_entries(&self, slot: u32, eid: u32) -> Vec<(u64, u64, Option<u64>, u32)> {
         self.drain();
         let mut out = Vec::new();
         let mut cur = self.latest_of(slot, eid);
-        while let Some((_, e)) = cur {
+        while let Some((i, e)) = cur {
             if e.flags & flag::VOID == 0 {
-                out.push((e.time, e.peer, (e.value != ABSENT).then_some(e.value), e.flags));
+                let author = if e.flags & flag::OBSERVED != 0 && e.order == 0 {
+                    // SAFETY: 鎖から読めた entry。公開後は書き換えず、呼び手は列を掴んでいる。
+                    u64::from(unsafe { std::ptr::read(self.ptr(i).add(E_AUTHOR) as *const u32) })
+                } else {
+                    e.order
+                };
+                out.push((e.time, author, (e.value != ABSENT).then_some(e.value), e.flags));
             }
             if e.depth == 0 {
                 break;
@@ -3804,12 +4174,16 @@ impl HistCol {
     /// 違って確定済みの線以下の時刻も寄せない (束ねは新しい書き込みではなく、 2 つの identity が同じ行だと知った事: 束ねを知る時は
     /// peer ごとに違うので、 線で切ると peer で割れる)。 始まり以下は入れない。 足したら true。
     pub fn note_copy(&self, slot: u32, eid: u32, value: Option<u64>, time: u64, extra: u32, peer: u32) -> io::Result<bool> {
+        self.copy_ordered(slot, eid, value, time, extra, packed_order(time, peer))
+    }
+
+    pub(crate) fn copy_ordered(&self, slot: u32, eid: u32, value: Option<u64>, time: u64, extra: u32, order: u64) -> io::Result<bool> {
         if !self.is_sync() || time <= self.horizon() {
             return Ok(false);
         }
         let idx = self.alloc()?;
         let v = value.unwrap_or(ABSENT);
-        self.write_body(idx, &Entry { flags: flag::VALID | flag::LAZY | extra, depth: 0, eid, prev: NONE, jump: u64::from(slot), time, value: v, peer });
+        self.write_body(idx, &Entry { flags: flag::VALID | flag::LAZY | extra, depth: 0, eid, prev: NONE, jump: u64::from(slot), time, value: v, order }, 0);
         Ok(true)
     }
 
@@ -3980,8 +4354,8 @@ impl HistCol {
         }
         // sync する DB の列: identity の中の順は (時刻, peer) (届いた順 = 位置で決めない)
         let sync = self.is_sync();
-        let peer_of = |idx: u64| if sync { self.valid(idx).map_or(0, |e| e.peer) } else { 0 };
-        items.sort_by_cached_key(|&(eid, t, idx)| (keep_last == Some(eid), first_time[&eid], eid, t, peer_of(idx), idx));
+        let order_of = |idx: u64| if sync { self.valid(idx).map_or(0, |e| e.order) } else { 0 };
+        items.sort_by_cached_key(|&(eid, t, idx)| (keep_last == Some(eid), first_time[&eid], eid, t, order_of(idx), idx));
         let mut rewritten = 0;
         let mut resident_last = NONE;
         let mut last_entry: Option<Entry> = None;
@@ -3996,7 +4370,7 @@ impl HistCol {
             let depth0 = base.map_or(0, |b| (b.fd & DEPTH_MASK) + 1);
             let mut last_time: Option<u64> = base.map(|b| b.time);
             let mut last_value: Option<u64> = base.map(|b| b.value);
-            let mut last_peer: Option<u32> = None;
+            let mut last_order: Option<u64> = None;
             while i < items.len() && items[i].0 == eid {
                 let (_, t, idx) = items[i];
                 i += 1;
@@ -4006,7 +4380,7 @@ impl HistCol {
                 // 変更ではない。 sync する DB の列は同じ (時刻, peer, 値) だけを落とす (値の変わらない書き込みも書き込みの集まりに残す:
                 // 後から間に届く書き込みで変更になる)
                 let dup = if sync {
-                    last_time == Some(t) && last_peer == Some(e.peer) && Some(e.value) == last_value && e.flags & flag::OBSERVED == 0
+                    last_time == Some(t) && last_order == Some(e.order) && Some(e.value) == last_value && e.flags & flag::OBSERVED == 0
                 } else {
                     (last_time == Some(t) && Some(e.value) == last_value)
                         || (e.flags & flag::BASE == 0 && (Some(e.value) == last_value || (last_value.is_none() && e.value == ABSENT)))
@@ -4023,7 +4397,7 @@ impl HistCol {
                 }
                 last_time = Some(t);
                 last_value = Some(e.value);
-                last_peer = Some(e.peer);
+                last_order = (e.flags & flag::OBSERVED == 0).then_some(e.order);
                 let depth = depth0 + chain.len() as u64;
                 let (prev, jump) = match chain.last() {
                     // 土台から続ける最初の entry: 前は捨てた区間 (糸なし、 読みは土台へ)
@@ -4146,13 +4520,13 @@ impl HistCol {
         if he.eid != x.eid {
             return Ok(false);
         }
-        let xk = (x.time, x.peer);
+        let xk = (x.time, x.order);
         // 頭から後ろへ: X より後の entry (後で順に書き直す) と、 X の前 P
         let mut later: Vec<(u64, Entry)> = Vec::new();
         let mut cur = self.at(hi + 1);
         let p = loop {
             let Some((ci, ce)) = cur else { return Ok(false) };
-            if (ce.time, ce.peer) <= xk {
+            if (ce.time, ce.order) <= xk {
                 break (ci, ce);
             }
             if ce.depth == 0 {
@@ -4197,7 +4571,7 @@ impl HistCol {
         let mut later = Vec::new();
         let mut cur = self.latest_of(slot, x.eid);
         while let Some((ci, ce)) = cur {
-            if (ce.time, ce.peer) <= (x.time, x.peer) {
+            if (ce.time, ce.order) <= (x.time, x.order) {
                 break;
             }
             if ci != idx && ce.flags & flag::DELETE == 0 {
@@ -4267,7 +4641,7 @@ impl HistCol {
             [(before, false), (e.value, true)]
                 .into_iter()
                 .filter(|&(v, _)| v != ABSENT)
-                .map(|(v, inn)| (v, Diff { time: e.time, idx_in: (at << 1) | u64::from(inn), eid: e.eid, peer: e.peer }))
+                .map(|(v, inn)| (v, Diff { time: e.time, idx_in: (at << 1) | u64::from(inn), eid: e.eid, peer: e.order as u32 }))
                 .collect()
         };
         let mut old: Vec<(u64, Diff)> = Vec::new();
@@ -4292,13 +4666,13 @@ impl HistCol {
         let mut pend = self.deck_pending.lock().unwrap_or_else(|p| p.into_inner());
         for (v, d) in removes {
             if let Some(dk) = decks.get_mut(&v) {
-                dk.remove(d);
+                dk.remove_in(d, Some(self));
                 pend.push(DeckOp::Undiff(v, d));
             }
         }
         for (v, d) in adds {
             if let Some(dk) = decks.get_mut(&v) {
-                dk.push(d, kmin);
+                dk.push_in(d, kmin, Some(self));
                 pend.push(DeckOp::Diff(v, d));
             }
         }
@@ -4364,7 +4738,7 @@ impl HistCol {
         let b0 = cur.map_or(0, |c| c.boundary >> self.shift);
         let mut h = self.horizon();
         // identity ごとの捨てる中の最新: 鎖の順 ((時刻, peer, 位置)。 sync しない列の peer は 0)
-        type ChainKey = (u64, u32, u64);
+        type ChainKey = (u64, u64, u64);
         let mut latest: HashMap<u32, (ChainKey, BaseRec), std::hash::BuildHasherDefault<U64Hash>> = HashMap::default();
         let mut k = b0;
         let mut dropped_entries = 0u64;
@@ -4372,7 +4746,7 @@ impl HistCol {
             let lo = k << self.shift;
             let hi = lo + (1 << self.shift);
             let mut sec_max = 0u64;
-            let mut recs: Vec<(u64, u32, BaseRec)> = Vec::new();
+            let mut recs: Vec<(u64, u64, BaseRec)> = Vec::new();
             // 係が entry を書き換える間に読まないよう、 繋ぐ lock の下で 4096 件ずつ
             let mut i = lo;
             while i < hi {
@@ -4383,7 +4757,7 @@ impl HistCol {
                         && e.flags & flag::VOID == 0
                     {
                         sec_max = sec_max.max(e.time);
-                        recs.push((i, e.peer, BaseRec { eid: e.eid, fd: fd_of(e.flags, e.depth), time: e.time, value: e.value }));
+                        recs.push((i, e.order, BaseRec { eid: e.eid, fd: fd_of(e.flags, e.depth), time: e.time, value: e.value }));
                     }
                     i += 1;
                 }
@@ -5236,6 +5610,138 @@ mod tests {
         p
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_later_collision_with_a_legacy_last_tick_is_not_guessed() {
+        let d = tmp("legacy-last-tick");
+        let t = (4 << 20) - 1;
+        {
+            let c = HistCol::create(&d, 1, 10, 64).unwrap();
+            c.set_sync(true);
+            // 旧版の形式。時刻と peer はあるが、logical の上位が落ちているか分からない。
+            c.note_ordered(4, 4, Some(1), t, 0, 7).unwrap();
+            c.note_ordered(5, 5, Some(2), t, 0, 3).unwrap();
+            c.persist_heads().unwrap();
+            c.put_meta_u64(H_ORDER_THROUGH, 0);
+            c.meta.flush_all().unwrap();
+        }
+        {
+            let c = HistCol::open(&d, 1, 64, false).unwrap();
+            c.set_sync(true);
+            c.restore_sync_order(|eid| eid).unwrap();
+            c.finish_open(|eid| eid).unwrap();
+            assert!(!c.ambiguous_order());
+            assert_eq!(c.value_at(4, 4, t).unwrap().value, Some(1));
+            c.note_raw_by(6, 6, Some(1), t, 0, 8).unwrap();
+            assert!(!c.ambiguous_order());
+            c.note_raw_by(4, 4, Some(3), t, 0, 9).unwrap();
+            assert!(c.ambiguous_order());
+            c.persist_heads().unwrap();
+        }
+        for readonly in [true, false] {
+            let c = HistCol::open(&d, 1, 64, readonly).unwrap();
+            c.set_sync(true);
+            c.restore_sync_order(|eid| eid).unwrap();
+            assert!(c.ambiguous_order());
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn delayed_changes_keep_their_authors_and_recover_both_indexes() {
+        for interrupted in [false, true] {
+            let d = tmp("old_delayed");
+            {
+                let c = HistCol::create(&d, 1, 10, 64).unwrap();
+                c.set_sync(true);
+                // 0.42 の形。違う時刻から 11 に寄せた 2 件が peer の順で逆になり、索引にも載っている。
+                for (v, peer) in [(1, 7), (2, 3)] {
+                    c.note_raw_by(4, 4, Some(v), 11, flag::OBSERVED, peer).unwrap();
+                }
+                c.drain();
+                assert_eq!(c.value_at(4, 4, 11).unwrap().value, Some(1));
+                assert_eq!(c.pull_at_e(1, 11).unwrap(), vec![4]);
+                assert!(c.pull_at_e(2, 11).unwrap().is_empty());
+                c.persist_heads().unwrap();
+                if interrupted {
+                    // 順序欄は直したが、古い鎖と索引が残っている状態。
+                    c.put_meta_u64(H_ORDER_THROUGH, u64::MAX);
+                    for i in 0..2 {
+                        let e = c.valid(i).unwrap();
+                        c.write_body(i, &Entry { order: 0, ..e }, e.order as u32);
+                    }
+                    c.flush_sections(true).unwrap();
+                } else {
+                    c.put_meta_u64(H_ORDER_THROUGH, 0);
+                }
+                c.meta.flush_all().unwrap();
+            }
+            {
+                let ro = HistCol::open(&d, 1, 64, true).unwrap();
+                ro.set_sync(true);
+                ro.restore_sync_order(|e| e).unwrap();
+                assert!(ro.heads_stale());
+            }
+            let verify = |c: &HistCol| {
+                assert!(!c.heads_stale());
+                assert_eq!(c.history(4, 4).iter().map(|x| x.value).collect::<Vec<_>>(), [Some(1), Some(2)]);
+                assert_eq!(c.identity_entries(4, 4).iter().map(|x| x.1).collect::<Vec<_>>(), [3, 7]);
+                assert_eq!(c.value_at(4, 4, 11).unwrap().value, Some(2));
+                assert_eq!(c.pull_at_e(2, 11).unwrap(), vec![4]);
+                assert!(c.pull_at_e(1, 11).unwrap().is_empty());
+            };
+            {
+                let c = HistCol::open(&d, 1, 64, false).unwrap();
+                c.set_sync(true);
+                c.restore_sync_order(|e| e).unwrap();
+                c.finish_open(|e| e).unwrap();
+                verify(&c);
+                c.advance_line(12);
+                c.note_raw_by(4, 4, Some(3), 10, 0, 9).unwrap();
+                c.note_raw_by(4, 4, Some(4), 13, 0, 1).unwrap();
+                c.persist_heads().unwrap();
+            }
+            let c = HistCol::open(&d, 1, 64, true).unwrap();
+            c.set_sync(true);
+            c.restore_sync_order(|_| panic!("readonly must not relink")).unwrap();
+            assert!(!c.heads_stale());
+            assert_eq!(c.identity_entries(4, 4).iter().map(|x| x.1).collect::<Vec<_>>(), [1, 9, 3, 7]);
+            assert_eq!(c.value_at(4, 4, 11).unwrap().value, Some(2));
+            assert_eq!(c.value_at(4, 4, 13).unwrap().value, Some(4));
+            assert_eq!(c.pull_at_e(4, 13).unwrap(), vec![4]);
+            drop(c);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    #[test]
+    fn heads_keep_their_full_length_and_zero_fill_unused_slots() {
+        let d = tmp("padded_heads");
+        let path = head_path(&d, 1);
+        let chunk = CHUNK_SLOTS as u32;
+        for last in [0, chunk - 1, chunk, 2 * chunk + 123] {
+            let c = HistCol::create(&d, 1, 10, 4 * chunk).unwrap();
+            c.note_raw(last, last, Some(42), 11, 0).unwrap();
+            c.drain();
+            // 直前の試みが残した中身が 0 埋めの範囲に見えないこと。
+            std::fs::write(crate::db_files::tmp_path_for(&path), vec![0xaa; HEADS_HEADER + 3 * CHUNK_BYTES]).unwrap();
+            c.persist_heads().unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            assert_eq!(bytes.len(), HEADS_HEADER + (last / chunk + 1) as usize * CHUNK_BYTES);
+            let pos = HEADS_HEADER + last as usize * HEAD;
+            assert!(bytes[HEADS_HEADER..pos].iter().all(|&b| b == 0));
+            assert!(bytes[pos + HEAD..].iter().all(|&b| b == 0));
+            drop(c);
+            let ro = HistCol::open(&d, 1, 4 * chunk, true).unwrap();
+            assert!(ro.heads_loaded());
+            assert_eq!(ro.value_at(last, last, 11).unwrap().value, Some(42));
+            drop(ro);
+            HistCol::remove_files(&d, 1);
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// 列が素直な模型と同じ答えを返す: 書き込み 15 万回 (場所の使い回し・消すを混ぜる)。 係の代わりに時々繋ぎ (末尾の長さを変える)、
     /// 半分書いた所で値の半分を 1 つずつ、 残りをまとめて見る (以後は係が差分の並びと控えを保つ)。 控えの間隔の下限 K は小さく
     /// (控えの道を何度も通す)。
@@ -5399,13 +5905,21 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(300));
         c.catch_up_behind(0, 0, false);
         assert_eq!(c.linked_upto.load(Ordering::Acquire), hole, "時間が経っても書きかけを飛ばさない");
+        let (ready, wait) = std::sync::mpsc::channel();
         let w = {
             let c = c.clone();
             std::thread::spawn(move || {
+                let before = wait.recv_timeout(std::time::Duration::from_secs(10));
                 std::thread::sleep(std::time::Duration::from_millis(100));
-                c.write(hole, &Entry { flags: flag::VALID | flag::LAZY, depth: 0, eid: 1, prev: NONE, jump: 1, time: 21, value: 2, peer: 0 });
+                c.write(hole, &Entry { flags: flag::VALID | flag::LAZY, depth: 0, eid: 1, prev: NONE, jump: 1, time: 21, value: 2, order: 0 });
+                before.unwrap();
             })
         };
+        // 時点を控えた 20 までの照合を終えた読み手は、次の書き込みを待たずに読める。
+        assert_eq!(c.value_linked(1, 1, 20).unwrap().value, Some(1));
+        assert_eq!(c.count_linked(1, 20).unwrap(), 1);
+        assert_eq!(c.pull_linked(1, 20).unwrap(), vec![1]);
+        ready.send(()).unwrap();
         // 読み手は書き終わるのを待つ
         assert_eq!(c.value_at(1, 1, 21).unwrap().value, Some(2), "後で書かれた entry も繋がる");
         w.join().unwrap();
@@ -6328,5 +6842,96 @@ mod history_log_recovery {
         fs::write(&p, del_record((1, 1), B)).unwrap();
         h.try_gone_attach(&t.0).unwrap();
         assert_eq!(h.del_times((1, 1)), vec![B]);
+    }
+}
+
+#[cfg(test)]
+mod deck_count_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn verify(d: &EDeck, start: &[u32], events: &[Diff], floor: u64) {
+        let mut truth: BTreeSet<u32> = start.iter().copied().collect();
+        let mut i = 0;
+        for t in 0..=97 {
+            while i < events.len() && events[i].time <= t {
+                let change = events[i];
+                if change.idx_in & 1 == 1 {
+                    truth.insert(change.eid);
+                } else {
+                    truth.remove(&change.eid);
+                }
+                i += 1;
+            }
+            if t >= floor {
+                let ids = d.at(t);
+                assert_eq!(d.count_at(t), truth.len(), "時刻 {t}");
+                assert_eq!(ids.len(), truth.len());
+                assert!(ids.iter().all(|e| truth.contains(e)));
+            }
+        }
+        assert_eq!(d.count_at(u64::MAX), truth.len());
+    }
+
+    #[test]
+    fn repeated_states_and_late_events() {
+        for ids in [0, 1, 8, 63, 64, 65, 257, 2001] {
+            for shape in 0..4u32 {
+                let id = |j: u32| match shape {
+                    0 => j,
+                    1 => u32::MAX - j,
+                    2 => j.wrapping_mul(0x9e37_79b9),
+                    _ => j * 4 + 19,
+                };
+                let row = |j: u32| id(j % ids.max(1));
+                let initial: Vec<_> = (0..ids).filter(|j| j % 3 != 1).map(id).collect();
+                let mut state = 2026u64 + ids as u64 + shape as u64;
+                let mut next = || {
+                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    (state >> 32) as u32
+                };
+                let raw: Vec<_> = (0..1536u64).map(|i| Diff {
+                    time: 1 + u64::from(next() % 96),
+                    eid: row(next()),
+                    peer: next() % 3,
+                    idx_in: 2 * i + u64::from(next() & 1),
+                }).collect();
+                let mut all = raw.clone();
+                all.sort_unstable_by_key(Diff::key);
+                for kmin in [1, 128, 4096] {
+                    let mut d = EDeck::from_sorted_with(initial.clone(), all.clone(), kmin);
+                    verify(&d, &initial, &all, 0);
+                    d.compact(39, kmin);
+                    verify(&d, &initial, &all, 39);
+                    // 39 以前の記録は最初の控えにある。繋ぎ直しと、まだ残っている差分の取り消しを混ぜる。
+                    for &x in raw.iter().step_by(11) { d.remove(x); }
+                    let mut kept: Vec<_> = all.iter().copied().filter(|x| x.time <= 39 || (x.idx_in >> 1) % 11 != 0).collect();
+                    verify(&d, &initial, &kept, 39);
+                    for &x in raw.iter().step_by(11) {
+                        d.push(x, kmin);
+                        d.push(x, kmin);
+                        if x.time > 39 { kept.push(x); }
+                    }
+                    kept.sort_unstable_by_key(Diff::key);
+                    verify(&d, &initial, &kept, 39);
+                    d.compact(97, kmin);
+                    verify(&d, &initial, &kept, 97);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn snapshot_and_tail_round_trip() {
+        for n in [0, 1, 7, 8, 9, 63, 64, 65, 127, 128, 129, 4096] {
+            let mut d = EDeck::default();
+            for i in 0..n {
+                d.push(Diff { time: i / 13, idx_in: 2 * i + (i % 2), eid: (i % 127) as u32, peer: 0 }, 1024);
+            }
+            let (_, after) = read_observe(&observe_payload(3, &d)).unwrap();
+            for t in 0..=n / 13 + 1 {
+                assert_eq!(after.count_at(t), d.at(t).len());
+            }
+        }
     }
 }

@@ -260,6 +260,12 @@ pub fn write_atomic_if_changed(sidecar: &Path, bytes: &[u8]) -> io::Result<bool>
 /// しない (いつも書く)。
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn write_atomic_parts(sidecar: &Path, parts: &[&[u8]]) -> io::Result<()> {
+    write_atomic_padded(sidecar, parts, 0)
+}
+
+/// 末尾に `zeros` 個の 0 を足す。 必ず truncate した tmp を伸ばしてから、 ふだん通りに sync して rename する。
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn write_atomic_padded(sidecar: &Path, parts: &[&[u8]], zeros: u64) -> io::Result<()> {
     use std::io::Write;
     let tmp_path = tmp_path_for(sidecar);
     {
@@ -267,6 +273,19 @@ pub(crate) fn write_atomic_parts(sidecar: &Path, parts: &[&[u8]]) -> io::Result<
         let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&tmp_path)?;
         for part in parts {
             f.write_all(part)?;
+        }
+        if zeros != 0 {
+            let written = f.metadata()?.len();
+            let len = written.checked_add(zeros).ok_or(io::ErrorKind::InvalidInput)?;
+            f.set_len(len)?;
+            // APFS では短い空きにも block が割り当たる。 末尾の未使用の完全な block だけを穴に戻す。
+            #[cfg(target_os = "macos")]
+            {
+                let start = written.saturating_add(4095) & !4095;
+                if start < len {
+                    crate::engine::punch_holes(&f, &[(start, len - start)])?;
+                }
+            }
         }
         enchudb_oplog::io_point("sidecar.sync")?;
         sync_file(&f, SyncKind::Durable)?;

@@ -94,6 +94,50 @@ fn reopen(db: &Path) -> Arc<Engine> {
     Engine::open_concurrent_with_oplog(db.to_str().unwrap(), CAP).unwrap()
 }
 
+/// 既に使っている WAL の採番が履歴の 20 bit の末尾を越える時も、確定時点を保つ。
+#[test]
+fn wal_clock_crosses_history_logical_boundary() {
+    check_wal_clock_boundary(false);
+    check_wal_clock_boundary(true);
+}
+
+fn check_wal_clock_boundary(commit_between: bool) {
+    let tmp = Scratch::new("logical-carry");
+    let path = tmp.db();
+    let e = create(&path, false);
+    let row = e.entity_in("t").unwrap();
+    // 周期の Commit も時計を 1 つ使う。自動の分を止め、間に入る場合もここで順を決める。
+    let hold = e.hold_consumer();
+    let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64 + 60_000;
+    let before = enchudb_oplog::Hlc { wall, logical: (1 << 20) - 2, peer: 0 };
+    e.oplog().unwrap().observe_hlc(before);
+    e.tie_to(row, V, 1u32);
+    let cut = e.history_clock(V).unwrap();
+    assert_eq!(cut, enchudb_engine::history::pack(before) + 1);
+    assert_eq!(e.value_at(row, V, cut).unwrap().value, Some(1));
+    if commit_between {
+        let (_, stamp) = e.oplog().unwrap().append_with_hlc(enchudb_oplog::oplog::Op::Commit).unwrap();
+        assert_eq!(enchudb_engine::history::pack(stamp), cut + 1);
+    }
+    e.tie_to(row, V, 2u32);
+    drop(hold);
+    let second = cut + 1 + u64::from(commit_between);
+    let check = |eng: &Engine| {
+        assert_eq!(eng.value_at(row, V, cut).unwrap().value, Some(1));
+        assert_eq!(eng.pull_at(V, 1, cut).unwrap(), vec![row]);
+        let h = eng.history(row, V).unwrap();
+        assert_eq!(h.len(), 2);
+        assert_eq!(h[0].time, cut);
+        assert_eq!(h[1].time, second);
+        assert_eq!(eng.value_at(row, V, second - 1).unwrap().value, Some(1));
+        assert_eq!(eng.value_at(row, V, second).unwrap().value, Some(2));
+    };
+    check(&e);
+    e.oplog_sync().unwrap();
+    drop(e);
+    check(&reopen(&path));
+}
+
 /// 模型: identity ごとの (時刻, 値) の並び (時刻の順)。 始まり = 宣言の時刻。
 #[derive(Default, Clone)]
 struct Model {
@@ -203,6 +247,7 @@ fn check(eng: &Engine, m: &Model, rng: &mut Rng) {
     for t in ts {
         for v in 0..VALUES {
             let got: BTreeSet<EntityId> = eng.pull_at(V, v, t).unwrap().into_iter().collect();
+            assert_eq!(eng.count_at(V, v, t).unwrap(), got.len());
             assert_eq!(got, m.deck(v, t), "時点 {t} に v = {v} だった行");
         }
     }
@@ -995,6 +1040,7 @@ mod power_loss {
         for t in ts {
             for v in 0..VALUES {
                 let got: BTreeSet<EntityId> = eng.pull_at(V, v, t).unwrap().into_iter().collect();
+                assert_eq!(eng.count_at(V, v, t).unwrap(), got.len());
                 let want: BTreeSet<EntityId> =
                     m.cards.keys().copied().filter(|&e| eng.value_at(e, V, t).unwrap().value == Some(v)).collect();
                 if got != want {

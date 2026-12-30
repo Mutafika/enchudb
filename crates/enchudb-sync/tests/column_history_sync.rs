@@ -184,6 +184,7 @@ fn peers_that_receive_the_writes_in_a_different_order_answer_the_same() {
         for d in [0, 10, 15, 20, 22, 25, 30] {
             for v in [10, 20, 30, 40, 50] {
                 let got = peer.eng.pull_at(COL, v, p(base + d)).unwrap().len();
+                assert_eq!(peer.eng.count_at(COL, v, p(base + d)).unwrap(), got);
                 let want = usize::from(peer.at(world, p(base + d)).value == Some(v));
                 assert_eq!(got, want, "pull_at({v}, +{d}) が値の答えと合わない");
             }
@@ -414,11 +415,14 @@ fn the_answers_survive_a_reopen() {
     }
 }
 
-/// `Syncer` の取り直し (書き手の state) を受けた peer は、 宣言した列の始まりを state の `as_of` へ進める。
+/// 取り直した state の `as_of` が今の始まりより後なら、そこまで進める。
 #[test]
 fn a_bootstrap_restarts_the_history_at_its_as_of() {
     let a = Peer::new("boot-a", 1);
     let b = Peer::new("boot-b", 2);
+    // 宣言は ms の末尾。速い環境では送る側がその ms の途中にいるので、先へ進む場合を明示する。
+    let mark = b.eng.history_starts_at(COL).unwrap();
+    a.eng.oplog().unwrap().observe_hlc(enchudb_engine::history::unpack(mark + 1));
     a.syncer.serve_state();
     let e = a.eng.entity_in("notes").unwrap();
     a.eng.tie_to(e, COL, 5u32);
@@ -432,6 +436,32 @@ fn a_bootstrap_restarts_the_history_at_its_as_of() {
     assert_eq!(start, pack(out.as_of));
     let row = b.row(e);
     assert_eq!(b.eng.value_at(row, COL, start).unwrap().value, Some(5), "始まりの値は state の値");
+}
+
+/// 書き手の時刻が受け手の始まりより前なら、確定した時点を変えない。
+#[test]
+fn bootstrap_before_the_current_horizon_preserves_it() {
+    let a = Peer::new("boot-a-old", 1);
+    let b = Peer::new("boot-b-ahead", 2);
+    b.eng.history_restart_at(Hlc { wall: now_ms() + 60_000, logical: 0, peer: 0 });
+    let before = b.eng.history_starts_at(COL).unwrap();
+    a.syncer.serve_state();
+    let e = a.eng.entity_in("notes").unwrap();
+    a.eng.tie_to(e, COL, 5u32);
+    a.eng.oplog_commit();
+    a.eng.oplog_sync().unwrap();
+    let sb = Syncer::new(b.eng.clone(), a.transport.clone());
+    let out = sb.bootstrap_pull(1).unwrap();
+    assert!(pack(out.as_of) < before);
+    assert_eq!(b.eng.history_starts_at(COL).unwrap(), before);
+    let row = b.row(e);
+    assert_eq!(b.eng.get(row, COL), Some(5));
+    assert_eq!(b.eng.value_at(row, COL, before).unwrap().value, None);
+    let versions = b.eng.history(row, COL).unwrap();
+    assert_eq!(versions.len(), 1);
+    assert!(versions[0].observed);
+    assert_eq!(versions[0].time, before + 1);
+    assert_eq!(b.eng.value_at(row, COL, before + 1).unwrap().value, Some(5));
 }
 
 /// 場所の使い回し: 消えた行 (書き手 1 の行) の場所を新しい行が使った後に、 前の住人宛ての遅い書き込みが届いても、 新しい行の履歴には
@@ -561,6 +591,8 @@ fn assert_same_everywhere(a: &Peer, b: &Peer, world: EntityId, times: &[u64], va
         assert_eq!((x.value, x.seq), (y.value, y.seq), "{what}: 時点 {t} の答えが peer で割れた ({:?} vs {:?})", a.versions(world), b.versions(world));
         for &v in values {
             let (pa, pb) = (a.eng.pull_at(COL, v, t).unwrap(), b.eng.pull_at(COL, v, t).unwrap());
+            assert_eq!(a.eng.count_at(COL, v, t).unwrap(), pa.len());
+            assert_eq!(b.eng.count_at(COL, v, t).unwrap(), pb.len());
             assert_eq!(
                 (pa.len(), pa.contains(&ra)),
                 (pb.len(), pb.contains(&rb)),
@@ -1409,5 +1441,133 @@ fn a_delayed_leaf_is_redelivered_after_an_archive_error() {
         let eng = Engine::open_concurrent_with_oplog(&path, CAP).unwrap();
         eng.set_peer_id(2);
         assert_eq!(bodies(&eng, row), expected, "{late:?}: 開き直した後");
+    }
+}
+
+// These examples require no clock manipulation or sleeps. At declaration,
+// the history starts at the last packed tick of a millisecond.
+fn received_case(tag: &str) -> (Peer, EntityId, u64, u64) {
+    let c = Peer::new(tag, 19);
+    let world = enchudb_oplog::make_eid(7, 17);
+    let start = c.eng.history_starts_at(COL).unwrap();
+    let ms = start >> 20;
+    assert_eq!(start + 1, pack(h(ms + 1, 0, 0)));
+    c.receive(7, &[tie(h(ms - 3, 0, 7), 7, world, c.hid(), 1)]);
+    assert_eq!(c.at(world, start).value, None);
+    assert!(c.at(world, start).uncertain);
+    assert_eq!(c.at(world, start + 1).value, Some(1));
+    assert_eq!(
+        c.eng.pull_at(COL, 1, start + 1).unwrap(),
+        vec![c.row(world)]
+    );
+    (c, world, start, ms)
+}
+
+fn assert_received(c: &Peer, world: EntityId, start: u64, answer: Option<u64>) {
+    let row = c.row(world);
+    assert_eq!(c.eng.get(row, COL), answer);
+    c.eng.set_history_received_line(h((start >> 20) + 1, 2, 19));
+    assert!(c.eng.history_clock(COL).unwrap() >= start + 1);
+    assert_eq!(c.at(world, start).value, None);
+    assert!(c.at(world, start).uncertain);
+    for at in [start + 1, u64::MAX] {
+        assert_eq!(c.at(world, at).value, answer);
+        for val in 1..=4 {
+            let ids = c.eng.pull_at(COL, val, at).unwrap();
+            assert_eq!(
+                ids,
+                if answer == Some(val) {
+                    vec![row]
+                } else {
+                    vec![]
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn receipt_two_earlier_winners() {
+    let (c, world, start, ms) = received_case("older-wins");
+    c.receive(3, &[tie(h(ms - 1, 0, 3), 3, world, c.hid(), 2)]);
+    assert_received(&c, world, start, Some(2));
+}
+
+#[test]
+fn receipt_earlier_clear() {
+    let (c, world, start, ms) = received_case("older-clear");
+    c.receive(3, &[untie(h(ms - 1, 0, 3), 3, world, c.hid())]);
+    assert_received(&c, world, start, None);
+}
+
+#[test]
+fn receipt_first_exact_tick_follows_earlier_value() {
+    let (c, world, start, ms) = received_case("next-exact");
+    c.receive(3, &[tie(h(ms + 1, 0, 3), 3, world, c.hid(), 2)]);
+    assert_received(&c, world, start, Some(2));
+}
+
+#[test]
+fn receipt_equal_exact_ticks_still_use_peer() {
+    let (c, world, start, ms) = received_case("equal-real");
+    c.receive(5, &[tie(h(ms + 1, 0, 5), 5, world, c.hid(), 3)]);
+    c.receive(3, &[tie(h(ms + 1, 0, 3), 3, world, c.hid(), 2)]);
+    assert_received(&c, world, start, Some(3));
+    let values: Vec<_> = c.versions(world).into_iter().map(|x| x.1).collect();
+    assert_eq!(values, [Some(1), Some(2), Some(3)]);
+}
+
+#[test]
+fn receipt_same_value_after_two_changes() {
+    let (c, world, start, ms) = received_case("same-again");
+    c.receive(3, &[tie(h(ms - 2, 0, 3), 3, world, c.hid(), 4)]);
+    c.receive(2, &[tie(h(ms - 1, 0, 2), 2, world, c.hid(), 1)]);
+    assert_received(&c, world, start, Some(1));
+    let values: Vec<_> = c.versions(world).into_iter().map(|x| x.1).collect();
+    assert_eq!(values, [Some(1), Some(4), Some(1)]);
+}
+
+// 従来の書き手からは上位 12 bit の立った logical も来る。packed 時刻が同じでも
+// logical → peer の順に入れ、初めから見ていた値の索引も同じ順に保つ。
+#[test]
+fn received_last_tick_preserves_the_full_logical_clock() {
+    for order in [[0, 1, 2, 3], [3, 2, 1, 0], [0, 3, 1, 2]] {
+        let path = tmp_path("last-tick");
+        let c = Peer::create(path.clone(), 19);
+        let world = enchudb_oplog::make_eid(7, 17);
+        let wall = (c.eng.history_starts_at(COL).unwrap() >> 20) + 500;
+        let last = (1 << 20) - 1;
+        let changes = [(last, 7, 1), (last, 9, 2), (last + 1, 5, 1), (u32::MAX, 3, 3)];
+        let t = pack(h(wall, last, 0));
+        let check = |c: &Peer, received: &[usize]| {
+            let row = c.row(world);
+            let mut want = received.to_vec();
+            want.sort_unstable();
+            let value = changes[*want.last().unwrap()].2;
+            assert_eq!(c.eng.get(row, COL), Some(value));
+            assert_eq!(c.at(world, t - 1).value, None);
+            assert_eq!(c.at(world, t).value, Some(value));
+            assert_eq!(c.versions(world), want.iter().map(|&i| (t, Some(changes[i].2), false)).collect::<Vec<_>>());
+            for (seq, &i) in want.iter().enumerate() {
+                assert_eq!(c.eng.value_at_seq(row, COL, seq as u64).unwrap().unwrap().value, Some(changes[i].2));
+            }
+            for v in 1..=3 {
+                let ids = if v == value { vec![row] } else { vec![] };
+                assert_eq!(c.eng.pull_at(COL, v, t).unwrap(), ids);
+                assert_eq!(c.eng.count_at(COL, v, t).unwrap(), ids.len());
+            }
+        };
+        for (n, &i) in order.iter().enumerate() {
+            let (logical, author, v) = changes[i];
+            c.receive(author, &[tie(h(wall, logical, author), author, world, c.hid(), v)]);
+            check(&c, &order[..=n]);
+        }
+        c.eng.set_history_received_line(h(wall + 1, 0, 19));
+        c.eng.oplog_sync().unwrap();
+        let Peer { eng, syncer, _dir, .. } = c;
+        drop((eng, syncer));
+        let reopened = Peer::open(path, 19);
+        check(&reopened, &order);
+        drop((reopened, _dir));
     }
 }

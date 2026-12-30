@@ -13975,7 +13975,7 @@ fn column_cells_offset(f: &mut std::fs::File) -> io::Result<usize> {
 /// 対応しない FS (HFS+ 等) では実体化したままにする = 失敗ではない。 他 OS では seek で
 /// 飛ばした範囲が既に穴なので no-op。 4 KB 未満の端数は punch できないので残す。
 #[cfg(target_os = "macos")]
-fn punch_holes(f: &std::fs::File, runs: &[(u64, u64)]) -> io::Result<()> {
+pub(crate) fn punch_holes(f: &std::fs::File, runs: &[(u64, u64)]) -> io::Result<()> {
     use std::os::unix::io::AsRawFd;
     #[repr(C)]
     struct FPunchHole {
@@ -26903,7 +26903,9 @@ impl Engine {
             // 宣言が書き手を止めている間に 「履歴なし」 を見た書き込み: cell を書いた後に見直して足す (`declare_history`)。 WAL に積む
             // 書き手は門 (`IntentGate`) の中に居るので、 宣言は出るのを待ってから列を入れる (見直しは要らない)。 見直すのは WAL の無い
             // 書き手 (門は cell の書き込みの所: 宣言はその前に入れうる) だけ
+            h.begin_write();
             self.hist_note(&h, local, Some(value), hlc, false);
+            h.end_write();
         }
         if ok {
             // 並びの索引の置き直しは印の前 (印を受けた poll が索引を読む時には、 もう置き直してある)
@@ -27216,7 +27218,9 @@ impl Engine {
             self.himos[hid].remove(local);
             // 宣言が書き手を止めている間に 「宣言なし」 を見た WAL の無い書き手: cell の後に見直す (`live_set` と同じ)
             if self.oplog.is_none() && let Some(h) = self.hist.pin(hid) {
+                h.begin_write();
                 self.hist_note(&h, local, None, hlc, deleting);
+                h.end_write();
             }
         }
         self.order_note(hid as u16, local);
@@ -27247,7 +27251,9 @@ impl Engine {
                 h.end_write();
             }
         } else if count_here && let Some(h) = self.hist.pin(hid) {
+            h.begin_write();
             self.hist_note(&h, local, None, hlc, deleting);
+            h.end_write();
         }
     }
 
@@ -39475,7 +39481,16 @@ impl Engine {
 
     /// `query_by_id` の 64 bit 値版 (64 bit 列の等値を含む AND)。
     pub fn query_by_id64(&self, conds: &[(u16, u64)]) -> Vec<enchudb_oplog::EntityId> {
-        if conds.is_empty() { return Vec::new(); }
+        self.query_limit_by_id64(conds, usize::MAX)
+    }
+
+    fn rebuild_query_deltas(&self) {
+        for h in &self.himos {
+            if h.delta_needs_rebuild() { h.rebuild_cylinder(); }
+        }
+    }
+
+    fn resolve_ids(&self, conds: &[(u16, u64)]) -> Vec<(usize, u64)> {
         let himo_count = self.himos.len();
         let mut idx_conds: Vec<(usize, u64)> = Vec::with_capacity(conds.len());
         for &(hid, val) in conds {
@@ -39483,10 +39498,70 @@ impl Engine {
             if idx >= himo_count { return Vec::new(); }
             idx_conds.push((idx, val));
         }
-        // 0.8.4 issue #32: 旧 `e as EntityId` は u32 → u64 widen で peer prefix が
-        // 0 のまま残り、 schema 層の `where_eq().find_one()` 等が壊れた eid を返してた。
-        // `entities_with_himo` と同じ make_eid(peer, e) で peer prefix を付ける。
-        self.eids_of_slots_in(idx_conds.first().map(|c| c.0), self.query_resolved(&idx_conds)) // #731: 今の世代を付ける
+        idx_conds
+    }
+
+    /// schema 用。等値の AND を `query_by_id64` の順に limit 件まで。
+    #[doc(hidden)]
+    pub fn query_limit_by_id64(&self, conds: &[(u16, u64)], limit: usize) -> Vec<enchudb_oplog::EntityId> {
+        if limit == 0 { return Vec::new(); }
+        let conds = self.resolve_ids(conds);
+        let Some(&(h, v)) = conds.first() else { return Vec::new() };
+        self.rebuild_query_deltas();
+        // #32 / #731: どの道も同じ出口で peer と今の世代を付ける。1 条件なら場所の中間コピーを省ける。
+        if conds.len() == 1 {
+            return self.himos[h].with_equal_prefix(v, limit, |slots| {
+                self.eids_of_slots_in(Some(h), slots.iter().copied())
+            });
+        }
+        let slots = self.query_column_filter(&conds, limit);
+        self.eids_of_slots_in(Some(h), slots)
+    }
+
+    /// schema 用。等値の AND の件数だけを limit 件まで。結果の一覧を作らない。
+    #[doc(hidden)]
+    pub fn query_count_by_id64(&self, conds: &[(u16, u64)], limit: usize) -> usize {
+        if limit == 0 { return 0; }
+        let conds = self.resolve_ids(conds);
+        if conds.is_empty() { return 0; }
+        self.rebuild_query_deltas();
+        if let [(h, v)] = *conds {
+            return self.himos[h].slice_len(v).min(limit);
+        }
+        self.visit_and(&conds, limit, None)
+    }
+
+    fn visit_and(&self, conds: &[(usize, u64)], limit: usize, mut out: Option<&mut Vec<u32>>) -> usize {
+        debug_assert!(conds.len() >= 2);
+        let pairs: Vec<_> = conds.iter().map(|&(i, v)| (&self.himos[i], v)).collect();
+        let mut n = 0;
+        if crate::himo_store::scan_and_cold_while(&pairs, |slot| {
+            if let Some(buf) = out.as_deref_mut() { buf.push(slot); }
+            n += 1;
+            n < limit
+        }).is_some() {
+            return n;
+        }
+        let (best, pass) = self.indexed_filter(conds);
+        let (h, v) = conds[best];
+        self.himos[h].with_equal_rows(v, |rows| {
+            if let Some(buf) = out.as_deref_mut() {
+                if limit >= rows.len() {
+                    // 全候補を照らす時は、何度も伸ばさずに書けるようにする。
+                    buf.reserve(rows.len());
+                    for &slot in rows {
+                        if pass(slot) { buf.push(slot); }
+                    }
+                } else {
+                    buf.reserve(limit.min(64));
+                    buf.extend(rows.iter().copied().filter(|&slot| pass(slot)).take(limit));
+                }
+                buf.len()
+            } else {
+                let hits = rows.iter().copied().filter(|&slot| pass(slot));
+                if limit >= rows.len() { hits.count() } else { hits.take(limit).count() }
+            }
+        })
     }
 
     /// 内部版: u32 eid の Vec を返す。互換性のため残す。
@@ -39505,10 +39580,7 @@ impl Engine {
 
     /// resolved conds (himo_index, value) に対する query 本体。 strategy 自動選択。
     fn query_resolved(&self, conds: &[(usize, u64)]) -> Vec<u32> {
-        // delta が溢れた himo があれば rebuild
-        for hs in &self.himos {
-            if hs.delta_needs_rebuild() { hs.rebuild_cylinder(); }
-        }
+        self.rebuild_query_deltas();
         if conds.is_empty() { return vec![]; }
 
         if conds.len() == 1 {
@@ -39520,17 +39592,17 @@ impl Engine {
         // 旧版は 「全条件 bitmap なら AND」 fast path を持っていたが、
         // `HimoStore::has_bitmaps()` が常に false で到達不能だったため issue #5
         // で撤去した。 0.5+ 系で bitmap を本気で持つなら、 ここで戦略選択を復活させる。
-        self.query_column_filter(&conds)
+        self.query_column_filter(conds, usize::MAX)
     }
 
-    /// Column直読みフィルタ（delta 補正付き）
-    fn query_column_filter(&self, conds: &[(usize, u64)]) -> Vec<u32> {
-        // #1076: 円柱を組んだ紐が条件に無ければ、 全条件の列を 1 回のなめで同時に見る (条件ごとに slice_len を引くと、 組んで
-        // いない紐はそれぞれ列をなめる)。 組んだ紐 (と、 ここで組む時に届いた紐) があれば、 その中で最小の件数の値を軸にする
-        let pairs: Vec<(&HimoStore, u64)> = conds.iter().map(|&(idx, val)| (&self.himos[idx], val)).collect();
-        if let Some(out) = crate::himo_store::scan_and_cold(&pairs) {
-            return out;
-        }
+    fn query_column_filter(&self, conds: &[(usize, u64)], limit: usize) -> Vec<u32> {
+        let mut slots = Vec::new();
+        self.visit_and(conds, limit, Some(&mut slots));
+        slots
+    }
+
+    /// 全件、件数だけ、上限付きで同じ軸と照合条件を使う。
+    fn indexed_filter<'a>(&'a self, conds: &'a [(usize, u64)]) -> (usize, impl Fn(u32) -> bool + 'a) {
         let total = self.entities.next_eid() as usize;
         // 各 cond の slice_len を事前計算 (per-eid 呼ばないように外出し)。 組んでいない紐は軸にしない (数えるとなめる。 残りの
         // 条件として cell を読むだけ)
@@ -39561,24 +39633,14 @@ impl Engine {
             best = pick(&slice_lens).0;
         }
 
-        let (pivot_idx, pivot_val) = conds[best];
-        let hs = &self.himos[pivot_idx];
-
-        let candidates = hs.pull(pivot_val);
-
-        // 残りの条件を Column 直読みでフィルタ（Column は常に最新）。
-        // 全件相当の cond (e.g. schema layer の table marker) は always-true として skip。
-        let mut result = Vec::with_capacity(candidates.len());
-        for &eid in &candidates {
-            let mut pass = true;
-            for (i, &(idx, val)) in conds.iter().enumerate() {
-                if i == best { continue; }
-                if slice_lens[i].is_some_and(|n| n >= total) { continue; } // 全件 → 確実に true
-                if !self.himos[idx].value_eq(eid, val) { pass = false; break; }
-            }
-            if pass { result.push(eid); }
-        }
-        result
+        // 軸以外の照合は列の幅と値を一度だけ解決。2 条件の AND は照合が 1 つで追加の確保なし。
+        let mut checks = conds.iter().enumerate().filter_map(|(i, &(idx, val))| {
+            if i == best || slice_lens[i].is_some_and(|n| n >= total) { return None; }
+            Some(self.himos[idx].check_equal(val))
+        });
+        let first = checks.next();
+        let rest: Vec<_> = checks.collect();
+        (best, move |slot| first.as_ref().is_none_or(|test| test(slot)) && rest.iter().all(|test| test(slot)))
     }
 
     #[allow(dead_code)]

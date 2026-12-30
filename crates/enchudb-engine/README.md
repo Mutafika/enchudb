@@ -49,6 +49,21 @@ db.distinct("city", &db.entities());
 db.flush()?;
 ```
 
+## 列の履歴を控える
+
+`declare_history` で宣言した列を `engine.history_point(&["items.qty", "items.price"])` に渡すと、
+同じ時点を示す `enchudb_engine::history::HistoryPoint` を受け取れる。
+`value_at_point(eid, himo, &point)`、`pull_at_point(himo, value, &point)`、`count_at_point(himo, value, &point)`
+は、控えた位置まで繋がった履歴を読む。列を横断する取引の境界は設けない。
+同期を使わない DB の書き手で作成し、書き出しが成功してから保存する。
+詳しくは [使い方と保持条件](../enchudb-schema/README.md#更新の直後を控えて読み直す) を参照。
+
+1 件の長さは `22 + 26 × 列数` バイト。複数の控えを `HistoryPoint::encode_series` に渡すと、
+2 件目からは列ごとに位置と時刻の差を記録する。変化なしと前回と同じ進み幅は各 1 バイトで、
+3〜6 個続いたものを 2 バイトにまとめる。列や控えの境を越えてまとめられる。
+予測に使う進み幅は最後に動いた時のもので、変化なしの回では更新しない。
+検査値は破損を見つけるためのもの。信頼する保管場所から読む。
+
 ## create 系統
 
 | メソッド | apparent size | 用途 |

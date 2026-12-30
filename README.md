@@ -171,31 +171,41 @@ Use `EntityUpdate::commit_if_eq` to claim a row under the writer's row lock. Use
 
 ### Column history (system-versioned columns)
 
-Declare `.history(col)` on a column and every change to it is kept: what the column held at a past time, which rows had a value at that time, and the list of versions of a row. The reads follow SQL:2011's system-versioned tables; times are UNIX epoch milliseconds.
+Choose the columns to keep with `.history(col)`. You can read one row, list or count the rows that had a value, or list the versions of a row. For a known UNIX epoch millisecond, use `for_system_time_as_of(ms)`. To include a just-completed write on a local database, capture a history point.
 
 ```rust
+use enchudb::schema::{Database, HistoryPoint, Value};
+
 let mut db = Database::create("/tmp/app.db")?;
 db.table("ticket").number("id").tag("status").number("prio").primary_key("id")
     .history("id").history("status").build()?;
 let t = db.get_table("ticket").unwrap();
 let a = t.insert().set("id", 1).set("status", "open").set("prio", 3).commit()?;
-let before = t.history_now_ms("status")?;
+let before = t.history_point(&["id", "status"])?;
 t.entity(a).set("status", "closed").commit()?;
 
-// SELECT status FROM ticket FOR SYSTEM_TIME AS OF before WHERE eid = a
-t.for_system_time_as_of(before).get(a, "status")?;               // Some(Text("open"))
-// ... WHERE status = 'open'  (rows deleted since are included)
-t.for_system_time_as_of(before).where_eq("status", "open")?;      // [a]
-// FOR SYSTEM_TIME ALL / BETWEEN t1 AND t2 / FROM t1 TO t2: the versions (value, sys_start_ms, sys_end_ms, deleted)
-t.for_system_time_all().versions(a, "status")?;
-// DELETE HISTORY FROM ticket BEFORE SYSTEM_TIME cutoff (MariaDB)
-t.delete_history_before(cutoff_ms)?;
+let at = t.at_history_point(&before);
+assert_eq!(at.get(a, "status")?, Some(Value::Text("open".into())));
+assert_eq!(at.where_eq("status", "open")?, vec![a]);
+assert_eq!(at.count_eq("status", "open")?, 1);
+
+db.engine().flush_clean()?; // use oplog_sync() with a WAL
+let bytes = before.to_bytes();
+let saved = HistoryPoint::from_bytes(&bytes)?;
+assert_eq!(t.at_history_point(&saved).get(a, "id")?, Some(Value::Number(1)));
 ```
 
+A point records the positions of the selected histories at one instant. You can request one during concurrent writes. Retry `TemporalError::Point(HistoryPointError::Busy)` if the positions could not be confirmed together. A point can fall between updates to different cells, including updates made by one call. It provides no transaction boundary.
+
+- Capture on the local writer with peer sync disabled. After a clean close, a read-only process can use the saved points. Retain the DB, the original history declarations and the row IDs, or find past IDs with `where_eq`. A point neither copies values nor prevents trimming. Independently modified copies of the same database can share declaration IDs.
+- Before exporting a point, persist the database and check the result. For a sequence of points over the same columns, use `HistoryPoint::encode_series(&points)` and `HistoryPoint::decode_series(&bytes)`. The checksum detects accidental damage. Only load points you trust.
+- [The inventory example](crates/enchudb-schema/examples/history_point.rs) recalculates seven totals after reopening, including deletion and reuse of a product code. Run `cargo run --locked -p enchudb-schema --example history_point`.
+- For a version list use `t.for_system_time_all().versions(a, "status")?`. Use `t.for_system_time_between(from_ms, to_ms)` for an inclusive time range.
 - History starts when the column is declared (rows that already have a value start from it); asking for an earlier time is `TemporalError::BeforeHistoryStart`. A WAL is not needed: writes without one are timed by the engine clock.
 - Versions are per column (SQL:2011 versions whole rows; a row's version at time t is its columns' versions at t). A version carries no "who"; keep a `changed_by` column with history if you need one.
 - How long history is kept is the app's decision: the DB only drops history older than a time when asked (`delete_history_before`, whole sections of about a million changes at a time, so slightly older versions can remain; `history_starts_at` tells where history now starts). Writers are not stopped while it runs.
-- `history_now_ms(col)` is the latest time whose answers will not change any more; a time taken from the wall clock can be a few ms ahead of it while writes are in flight. In the writer process it moves the clocks to the next ms, so a change written in the same ms right after it is stamped with the next ms (up to 1 ms ahead of the wall clock): to read your own write, take the time with `history_now_ms` after writing, not from `SystemTime::now()`.
+- `history_now_ms(col)` reports the last fully settled millisecond. A just-completed write can be more recent. In a local writer the call advances the clocks to the start of the next millisecond. To include a particular version in a time-based query, check that the settled time has reached that version's `sys_start_ms`. With sync enabled the received line also limits the settled time.
+- A late change can be recorded just after the settled time. Peers can then disagree about the preceding interval even when it has settled. Use `t.for_system_time_as_of(ms).get_with_status(eid, "status")?` to read both `value` and `uncertain`. If the flag is set, the next change may already have happened by the time you asked about, even if the value is `None`. Ordinary reads, lists and counts return the recorded answers without this flag.
 - Cost for non-Leaf columns (single writer, x86 VM, 1 M rows): a change to a declared column costs about 80–110 ns more than to an undeclared one (about 700–770 more instructions, background linking included), 64 bytes on disk per change and 48 bytes per row for the latest change of each row; reading one row at a past time takes about 0.4 µs with about ten changes per row (more changes per row is slower); the rows that had a value at a time take about 25–35 µs per thousand rows, after a first read of that value that builds an index (about 80 ms for 1 M rows). DBs without a declaration cost about the same as before (0–4% more instructions per write).
 - Leaf history stores one immutable file per distinct payload per column. New payloads require durable writes. Trimming versions keeps the payload files until the column history is dropped.
 - Leaf payload files are checked when they are read: if a past text is missing or its contents changed (an incomplete backup, disk damage), `get`, `versions` and `where_eq` / `count_eq` return an error whenever the answer depends on that text, and other reads answer as usual. Missing files are looked for once per open, so a file removed while the DB is open may go unnoticed by `where_eq` until the next open. The check finds damage, not deliberate edits. Writing the same text again stores it again.
@@ -203,6 +213,12 @@ t.delete_history_before(cutoff_ms)?;
 - A declaration that cannot be used when the DB is opened (its files are missing or damaged, e.g. a backup without `hist/`, or the column no longer allows history) is kept: history reads of that column return an error and `drop_history` removes it (declare again to start a new history). Opening for writing is refused only when the files exist but cannot be opened (file descriptor limit, memory, disk errors); fix the cause and open again.
 - A DB without a WAL that declared history does not mark itself clean on `flush` / `flush_clean`, only when the engine is dropped: a process that ends after `flush_clean` without dropping the engine pays a check of every row of the declared columns on the next open.
 - History uses format v16, or v17 with peer sync. Declaring Leaf history upgrades the database to v18, which 0.41.3 and older cannot open. Dropping the last Leaf history while other columns keep theirs puts it back to v16 / v17, and dropping every declaration (`Engine::drop_history`) and closing puts the DB back to its previous format (if the format could not be written back at that moment, the next writer open of this version does it).
+
+#### Upgrading a database with synchronized history to 0.43
+
+Keep a backup of the entire closed database, including `hist/` and the WAL. Upgrade the writers together. Open with a 0.43 writer before starting read-only processes. The first open inspects retained entries and can rebuild both history indexes to put delayed changes back into the order applied to the cell. Allow time and room for that rebuild. After an interruption, use a 0.43 writer to resume.
+
+The format versions and WAL wire records are unchanged. The last tick of each millisecond now retains the full logical order for synchronized writes. Earlier writers could lose that order. If two retained changes of the same row and column share that tick and the original order is unknown, the affected column reports unavailable history and rejects trimming. Current values remain accessible. Check the open warnings and keep the original files for recovery. Previously discarded changes cannot be recovered from a point. Avoid switching back to an older binary on an upgraded database. For rollback restore the pre-upgrade backup.
 
 ### Engine layer (for graph ops / custom dispatch)
 
@@ -276,8 +292,8 @@ Header: `crates/enchudb-ffi/include/enchudb.h`; demo: `crates/enchudb-ffi/exampl
 A `sqlite3`-style REPL that drives the engine directly. It speaks `query_lang` syntax (`age:30 city:"Tokyo" | group dept | sum salary`) and dot commands (`.himos` / `.entity <eid>` / `.dump` …). It does **not** go through SQL.
 
 ```bash
-cargo install --path crates/enchudb-cli
-# the binary is named `enchu`
+cargo install --locked --path crates/enchudb-cli
+enchu --version                             # check the writer before opening a DB
 
 enchu --create --tiny /tmp/state.db          # new DB (1024-row preset)
 enchu /tmp/state.db                          # enter the REPL
