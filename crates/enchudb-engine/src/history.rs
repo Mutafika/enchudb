@@ -1798,10 +1798,13 @@ impl HistCol {
             let sz = std::fs::metadata(deck_path(dir, hid)).map(|m| m.len()).unwrap_or(0);
             eprintln!("[hist timing] load decks: {:.0} ms ({} decks, file {:.1} MB)", a.elapsed().as_secs_f64() * 1e3, c.edecks.read().unwrap_or_else(|p| p.into_inner()).len(), sz as f64 / 1e6);
         }
-        // 時計は最後の entry まで (readonly でも読む)
-        let n = c.len.load(Ordering::Relaxed);
+        // 時計は最後の entry まで (readonly でも読む)。 heads の差分は header より先に届く: 戻した印 M が header の len より後なら、 そこまでの
+        // entry はもう繋いであって `finish_open` は見ない。 ここで読まないと、 時計と控えの時刻が最後の entry より前に戻る (#1135)
+        let len = c.len.load(Ordering::Relaxed);
+        let mark = c.restored_mark.load(Ordering::Relaxed);
+        let end = if mark == u64::MAX { len } else { len.max(mark) };
         let mut top = c.horizon().max(c.meta_u64(H_POINT_TOP));
-        for i in n.saturating_sub(4096).max(c.boundary())..n {
+        for i in len.saturating_sub(4096).max(c.boundary())..end {
             if let Some(e) = c.valid(i) {
                 top = top.max(e.time);
             }
