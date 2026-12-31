@@ -33,6 +33,11 @@
 - 残す長さは DB が持たない。 DB は 「t より古い履歴を区間ごと捨てる」 だけ、 いつ・どれだけはアプリ
 - 版に 「誰が」 は持たせない (アプリの列に履歴を付ければ足りる)
 - 鎖・行ごとの最新・値の並びは 「ここまで作った」 印つきで file に置き、 開く時 / 落ちた後は印より後だけを足す
+- 値の並びの log (`NNNN.byval`) は 件 … 印 件 … 印 の書き足し。 閉じた log は **同じ位置の印が 2 つ** 続いて終わる (#1132)。 2 つ目
+  (閉じの印) は、 その前の全部の fsync が返った後にだけ足し、 それ自身は fsync しない。 開く時の確かめは最後から 2 つ目の印から後だけ
+  なので、 閉じた log は並びの中身を読まずに開く。 足すのは閉じる時と、 閉じの印の無い log (落ちた後・0.43 以前) を書き手が開いた時
+  (確かめて、 fsync してから: 前の書き手が fsync の前に落ちた log は、 今読めた中身が disk に届いているとは限らない)。 書き出しごとには
+  足さない (件が増え、 開く時に拾う頭が増える)。 書き直した log は付け替えの前に全体を fsync するので始めから 2 つ
 - 書き手 8 本の上乗せ (entry の場所を取る `len` の fetch_add の取り合い) は線にしない (既知の値段)。 直すなら WAL に積む所で
   場所を決める形 (WAL は 1 列 = #506 の決定)
 - 断る: Leaf の列、 語を回収する DB の Tag の列、 packed / memory の DB、 replica、 wasm。 readonly の process は、 書き手が
@@ -65,6 +70,11 @@
 - `bench.sh [runs]`: 宣言の無い DB の書き込み・読み・円柱・開くを前の版 (既定 v0.38.2 の worktree、 無ければ作る) と交互に、
   宣言した列の数を 3 回。 `ALIGN=1` で関数の置き場所を揃えた組み
 - `local.sh`: 手元の機械で 1 回 (書き手 1 本 → 書き手 8 本 → bench.sh)。 出力は `local-<日時>/` (push しない)
+- `open.sh [runs]`: 開く時間・開く時の fsync の回数・値の並びの log から読む byte 数を、 引いた過去の値の数 (0〜1000) ・宣言した列の数・
+  小さい書き出しの回数を変えて前の版 (既定 v0.43.0) と比べる (#1132)。 `ROWS=` `REWRITES=` `SMALL=` で大きさを変える
+- `mutations-open.json`: 閉じの印と開く時の確かめの変異。 `python3 scripts/mutate.py scripts/column-history/mutations-open.json
+  --timeout 150 -- cargo test --release -q -p enchudb-engine --features crashsim --lib --test column_history -- deck opening a_failed
+  torn power_loss_images`
 - `mutations.json`: 変異の並び。 `python3 scripts/mutate.py scripts/column-history/mutations.json -- scripts/column-history/run_mut.sh`
   (`run_mut.sh` = history.rs の単体試験・engine の結合試験 (電源断の模擬つき)・schema の時点の読み)
   (87 件で約 3.5 時間 (x86 VM)。 長いので並びを分けて回してよい)

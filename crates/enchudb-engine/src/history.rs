@@ -6745,6 +6745,43 @@ mod tests {
         }
     }
 
+    /// 閉じた log の途中が 0 (fsync していない写しの page が届かなかった像): 0 を長さ 0 の件と読んで飛び越えず、 そこで止まって前の印から
+    /// 差分を足し直す (飛び越えると、 後ろの印が見えるので差分が欠けたまま答える)。
+    #[test]
+    fn a_hole_in_a_sealed_deck_log_is_not_skipped() {
+        let (mut w, c) = DeckBench::new("deck_hole", 12, 3);
+        w.write(&c, 30);
+        c.observe_e(&[0, 1, 2]);
+        c.write_out(false).unwrap();
+        for _ in 0..12 {
+            w.write(&c, 1);
+            c.write_out(false).unwrap();
+        }
+        c.seal_decks();
+        drop(c);
+        let good = w.log();
+        let recs = read_records(&good, DECK_HEADER);
+        // 小さい書き出しの件 [i, j) を 0 に: 長さが 16 の倍数なら、 0 の並びを 「長さ 0 の件」 と読んだ先がちょうど次の件の頭になる
+        let ends: Vec<usize> = recs.iter().map(|r| r.2).collect();
+        let first = recs.iter().position(|r| r.0 == DECK_DIFFS).unwrap();
+        let mut holes = 0;
+        for i in first..recs.len() - 2 {
+            for j in i + 1..recs.len() - 2 {
+                let (lo, hi) = (ends[i - 1], ends[j - 1]);
+                if (hi - lo) % 16 != 0 || holes >= 40 {
+                    continue;
+                }
+                holes += 1;
+                let mut b = good.clone();
+                b[lo..hi].fill(0);
+                std::fs::write(deck_path(&w.d, 1), &b).unwrap();
+                w.check(&w.open(), &format!("{lo}..{hi} が 0"));
+            }
+        }
+        assert!(holes > 5, "前提: 16 の倍数の穴を作れた ({holes})");
+        let _ = std::fs::remove_dir_all(&w.d);
+    }
+
     /// 書き足しに失敗した log には、 書き直すまで閉じの印を足さない (失敗した分が届いたか分からない: #1132)。
     #[test]
     fn a_failed_append_is_not_sealed() {

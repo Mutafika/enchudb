@@ -1611,7 +1611,9 @@ mod power_loss {
         let len = std::fs::metadata(&log).unwrap().len();
         assert!(len > 8 * 4096, "前提: 並びが何 page もある ({len} B)");
         std::fs::OpenOptions::new().write(true).open(&log).unwrap().set_len(len - 24).unwrap();
-        for seed in 1..=8u64 {
+        // seed 0 は届いた分だけの像
+        for seed in 0..=4u64 {
+            let mode = if seed == 0 { Mode::Lost } else { Mode::Mixed { seed } };
             let (one, img) = (s.0.join("one"), s.0.join("img"));
             let _ = std::fs::remove_dir_all(&one);
             let _ = std::fs::remove_dir_all(&img);
@@ -1626,7 +1628,7 @@ mod power_loss {
                 write_out_hook::set(Some(Arc::new(move |p: Phase| {
                     let mut done = shot.lock().unwrap();
                     if p == Phase::HistoryDeck("sealed") && !*done {
-                        crashsim::capture(&live, &img, Mode::Mixed { seed }).unwrap();
+                        crashsim::capture(&live, &img, mode).unwrap();
                         *done = true;
                     }
                 })));
@@ -1636,6 +1638,12 @@ mod power_loss {
             crashsim::stop();
             drop(eng);
             assert!(*shot.lock().unwrap(), "前提: 開いた時に閉じの印を足した");
+            if seed == 0 {
+                // 閉じの印を足した時、 その前の byte は全部届いている
+                let (now, then) = (std::fs::read(&log).unwrap(), std::fs::read(img.join("hist").join("0000.byval")).unwrap());
+                assert_eq!(then.len(), len as usize);
+                assert!(now[..] == then[..now.len()], "閉じの印より前に届いていない byte がある");
+            }
             sealed_means_durable(&img, &format!("seed {seed}"));
             check_image(&img, &m, &m);
         }

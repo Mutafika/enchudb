@@ -1,6 +1,6 @@
 //! 履歴を宣言した DB を開く時間の測り (`open.sh` が前の版とこの tree に組む、 #1132)。
 //!
-//!   open_hist build DIR 行数 変更の回数 宣言する列の数 引く値の数 後の書き出しの回数 [後の回で値を読まない (lazy)]
+//!   open_hist build DIR 行数 変更の回数 宣言する列の数 引く値の数 後の書き出しの回数 [lazy]
 //!   open_hist open  DIR 回数          … 開いて閉じるを繰り返し、 開く時間 (ms) の最初・中央値・最小・最大
 //!   open_hist write DIR 行数 回数     … 値を引いた列の書き換えと `oplog_sync` の値段
 //!
