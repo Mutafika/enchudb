@@ -3098,6 +3098,10 @@ pub mod write_out_hook {
         WrittenOut,
         /// 列の履歴: 本体の書き出しの最後、 tomb.seg の後・履歴の置き場 (`hist/`) を書き出す前
         BeforeHistory,
+        /// 列の履歴: 値の並びの log (`hist/NNNN.byval`) の書き出しの段 (#1132): `appended` 件と印を書き足した後・fsync の前、 `synced`
+        /// その fsync の後、 `sealed` 閉じの印を足した後 (fsync しない)、 `rewritten` 書き直しの一時の file を fsync した後・付け替えの
+        /// 前、 `replaced` 付け替えの後
+        HistoryDeck(&'static str),
         /// 列の履歴 (sync する DB): 消えた行の表 (`hist/gone.log`) と削除の時刻の表 (`hist/dels.log`) を書き出す前 (宣言のある DB で、
         /// tomb.seg を書き出す前に使い回しの門を閉じた後)
         BeforeGoneRows,

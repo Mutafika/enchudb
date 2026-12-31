@@ -1,0 +1,80 @@
+[
+ {
+  "name": "閉じの印: 足す印を fsync の前に書く",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        f.write_all(&b)?;\n        deck_step(\"appended\");\n        f.sync_data()?;",
+  "replace": "        f.write_all(&b)?;\n        let mut twice = Vec::new();\n        put_record(&mut twice, DECK_MARK, &l.to_le_bytes());\n        f.write_all(&twice)?;\n        deck_step(\"appended\");\n        f.sync_data()?;"
+ },
+ {
+  "name": "閉じの印: 開いた時に fsync せずに足す",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "                w.sync_all()?;\n                #[cfg(all(feature = \"crashsim\", unix))]\n                enchudb_oplog::crashsim::file_synced(&path);\n                Ok(())",
+  "replace": "                Ok(())"
+ },
+ {
+  "name": "閉じの印: 切れた末尾を切らない",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "                if end < flen {\n                    w.set_len(end)?;\n                }\n",
+  "replace": ""
+ },
+ {
+  "name": "閉じの印: 開く時の確かめを丸ごと飛ばす",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        for i in vstart..recs.len() {\n            let (_, o, n, _) = recs[i];",
+  "replace": "        for i in recs.len()..recs.len() {\n            let (_, o, n, _) = recs[i];"
+ },
+ {
+  "name": "閉じの印: 最後の印だけを確かめる (書き出しの中身を見ない)",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": ".nth(1).map_or(0, |(i, _)| i);",
+  "replace": ".next().map_or(0, |(i, _)| i);"
+ },
+ {
+  "name": "閉じの印: 印の位置を後ろにずらす",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        let mut b = Vec::with_capacity(24);\n        put_record(&mut b, DECK_MARK, &l.to_le_bytes());",
+  "replace": "        let mut b = Vec::with_capacity(24);\n        put_record(&mut b, DECK_MARK, &(l + 1).to_le_bytes());"
+ },
+ {
+  "name": "閉じの印: 印の位置を前にずらす",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        let mut b = Vec::with_capacity(24);\n        put_record(&mut b, DECK_MARK, &l.to_le_bytes());",
+  "replace": "        let mut b = Vec::with_capacity(24);\n        put_record(&mut b, DECK_MARK, &(l - 1).to_le_bytes());"
+ },
+ {
+  "name": "閉じの印: 閉じる時に足さない (直しを外す)",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        self.seal_decks();\n        Ok(())\n    }\n\n    /// 場所 `slot` の鎖で",
+  "replace": "        Ok(())\n    }\n\n    /// 場所 `slot` の鎖で"
+ },
+ {
+  "name": "閉じの印: 印の無い log を開いた時に足さない (直しを外す)",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "                self.seal_decks();\n            } else {",
+  "replace": "            } else {"
+ },
+ {
+  "name": "閉じの印: 書き直した log に印を 1 つだけ書く",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        put_record(&mut b, DECK_MARK, &l.to_le_bytes());\n        put_record(&mut b, DECK_MARK, &l.to_le_bytes());\n        let tmp",
+  "replace": "        put_record(&mut b, DECK_MARK, &l.to_le_bytes());\n        let tmp"
+ },
+ {
+  "name": "閉じの印: 書き足しに失敗した log にも足す",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "        if before != DECK_TAIL_UNSURE {\n",
+  "replace": "        if before <= DECK_TAIL_UNSURE {\n"
+ },
+ {
+  "name": "件の頭: 1 件ずつ読む",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "    const MAX: usize = 64 * 1024;\n    const NEAR",
+  "replace": "    const MAX: usize = 16;\n    const NEAR"
+ },
+ {
+  "name": "件の頭: 知らない種類を読み飛ばす",
+  "file": "crates/enchudb-engine/src/history.rs",
+  "find": "if end > flen || !(DECK_OBSERVE..=DECK_UNDIFFS).contains(&kind) {",
+  "replace": "if end > flen {"
+ }
+]
