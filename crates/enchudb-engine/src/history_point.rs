@@ -39,7 +39,9 @@ pub enum HistoryPointError {
     Invalid,
     /// まとめる控えが空、列の宣言が違う、または時刻・位置が戻っている。
     Sequence,
-    /// 履歴の識別番号を作れない、または書き込みに失敗した。
+    /// 選んだ列の履歴に、入らなかった変更がある (空き不足など)。空きが戻った後にもう一度控えれば、
+    /// 開き直さなくても足りない所を今の値に揃えて控える。次に書き手で開く時にも揃える。
+    /// 履歴の識別番号を作れない時もこれを返す。
     Unavailable,
     /// 履歴を宣言していない、古い履歴を捨てた、または履歴を読めない。
     History(HistError),
@@ -61,7 +63,7 @@ impl std::fmt::Display for HistoryPointError {
                 f.write_str("expected one or more ordered points for the same history columns")
             }
             Self::Unavailable => {
-                f.write_str("cannot capture a history point, check database write faults")
+                f.write_str("a change is missing from the history of a selected column, free disk space and retry")
             }
             Self::History(e) => write!(f, "history error: {e:?}"),
         }
@@ -109,6 +111,15 @@ impl Drop for Pause<'_> {
 
 impl HistoryPoint {
     pub(crate) fn capture(cols: &[HistPin<'_>]) -> Result<Self, HistoryPointError> {
+        let point = Self::positions(cols)?;
+        // 書き手の居ない事を見た後に読む。書き手は出る前に印を立てるので、控えた位置までの抜けは必ず見える。
+        if cols.iter().any(|h| h.gap_since() != 0) {
+            return Err(HistoryPointError::Unavailable);
+        }
+        Ok(point)
+    }
+
+    fn positions(cols: &[HistPin<'_>]) -> Result<Self, HistoryPointError> {
         if cols.is_empty()
             || cols.len() > u16::MAX as usize
             || cols.windows(2).any(|w| w[0].hid >= w[1].hid)
@@ -208,8 +219,10 @@ impl HistoryPoint {
                     p.time = p.time.max(h.top.load(Ordering::Acquire));
                 } else {
                     for idx in from..p.end {
-                        let e = h.valid(idx).ok_or(HistoryPointError::Unavailable)?;
-                        p.time = p.time.max(e.time);
+                        // 繋ぎ終えた所の読めない位置は、足せなかった穴。cell も変わっていれば列の印で断る
+                        if let Some(e) = h.valid(idx) {
+                            p.time = p.time.max(e.time);
+                        }
                     }
                 }
             }
