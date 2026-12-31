@@ -1472,6 +1472,206 @@ mod power_loss {
         assert!(observed > 0, "前提: 食い違いのある像を作れていない");
     }
 
+    /// 値の並びの log の件: (種類, 中身, 確かめが合う)。 長さが読めなくなった所で止まる。
+    fn deck_log(db: &Path) -> Vec<(u32, Vec<u8>, bool)> {
+        let b = std::fs::read(db.join("hist").join("0000.byval")).unwrap();
+        let mut out = Vec::new();
+        let mut off = 32;
+        while off + 16 <= b.len() {
+            let n = u32::from_le_bytes(b[off + 4..off + 8].try_into().unwrap()) as usize;
+            let end = off + 16 + n;
+            if end > b.len() {
+                break;
+            }
+            let sum = b[off..off + 8 + n].iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ u64::from(x)).wrapping_mul(0x0000_0100_0000_01b3));
+            out.push((u32::from_le_bytes(b[off..off + 4].try_into().unwrap()), b[off + 8..off + 8 + n].to_vec(), sum.to_le_bytes() == b[end - 8..end]));
+            off = end;
+        }
+        out
+    }
+
+    /// 閉じの印の決まり (#1132): 印の次に印が在れば、 その前の件は全部届いている (開く時に確かめない)。 並びの無い間の
+    /// 書き出しは印だけを足すので、 位置の違う印が続くこともある (前の書き出しの fsync の後なので同じ決まり)。 続く印が在ったら true。
+    fn sealed_means_durable(db: &Path, what: &str) -> bool {
+        const MARK: u32 = 3;
+        let recs = deck_log(db);
+        let mut sealed = false;
+        for i in 1..recs.len() {
+            if recs[i].0 == MARK && recs[i].2 && recs[i - 1].0 == MARK {
+                assert!(recs[..i].iter().all(|r| r.2), "{what}: 閉じの印より前に届いていない件がある");
+                sealed = true;
+            }
+        }
+        sealed
+    }
+
+    /// 値の並びの log の書き出しの段ごとの像 (#1132): 書き足した後・fsync の後・閉じの印の後・書き直しの付け替えの前後。 閉じの印が届いて
+    /// いれば前の件は全部届いていて、 開き直した答え (時点の値の行集合) は 1 行ごとの履歴・模型と合う。
+    #[test]
+    fn deck_log_images_at_every_step() {
+        if alone("power_loss::deck_log_images_at_every_step") {
+            return;
+        }
+        let mut seen: BTreeMap<&'static str, u32> = BTreeMap::new();
+        let mut with_seal = 0;
+        for seed in 1..=3u64 {
+            let s = Scratch::new(&format!("pl_deck{seed}"));
+            let db = s.db();
+            crashsim::start();
+            let _stop = Stop;
+            let mut eng = create(&db, false);
+            let mut m = Model { horizon: eng.history_clock(V).unwrap(), ..Default::default() };
+            let rows: Vec<EntityId> = (0..ROWS).map(|_| eng.entity_in("t").unwrap()).collect();
+            m.live.extend(rows.iter().copied());
+            let mut rng = Rng(seed | 1);
+            // 試験の thread の書き出しだけを撮る (consumer の周期の書き出しは、 模型を控える間と重なる)
+            let me = std::thread::current().id();
+            let shots: Arc<Mutex<Vec<(&'static str, PathBuf)>>> = Arc::default();
+            {
+                let (shots, live, out) = (shots.clone(), db.clone(), s.0.clone());
+                let next = std::sync::atomic::AtomicU32::new(0);
+                write_out_hook::set(Some(Arc::new(move |p: Phase| {
+                    let Phase::HistoryDeck(step) = p else { return };
+                    if std::thread::current().id() != me {
+                        return;
+                    }
+                    let mut v = shots.lock().unwrap();
+                    for mode in [Mode::Lost, Mode::Mixed { seed }, Mode::Mixed { seed: seed + 100 }] {
+                        let img = out.join(format!("img{}", next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))).join("db");
+                        crashsim::capture(&live, &img, mode).unwrap();
+                        v.push((step, img));
+                    }
+                })));
+            }
+            // 直前の回までに oplog を書き出した変更は、 像に全部ある
+            let mut sure = m.clone();
+            let mut images: Vec<(&'static str, PathBuf, Model, Model)> = Vec::new();
+            for round in 0..4 {
+                for _ in 0..250 {
+                    let e = rows[rng.below(rows.len() as u64) as usize];
+                    let v = rng.below(VALUES);
+                    eng.tie_to(e, V, v as u32);
+                    record(&eng, &mut m, e, Some(v));
+                }
+                if round == 0 {
+                    eng.history_observe(V, &(0..VALUES).collect::<Vec<_>>()).unwrap();
+                }
+                if round == 1 {
+                    // 並びを捨てて作り直す: 閉じる時に log を書き直す
+                    eng.history_forget_value_index(V).unwrap();
+                }
+                eng.oplog_sync().unwrap();
+                eng.history_checkpoint(V).unwrap();
+                drop(eng);
+                images.extend(shots.lock().unwrap().drain(..).map(|(step, p)| (step, p, m.clone(), sure.clone())));
+                sure = m.clone();
+                eng = reopen(&db);
+            }
+            write_out_hook::set(None);
+            crashsim::stop();
+            drop(eng);
+            for (step, img, m, sure) in images {
+                *seen.entry(step).or_default() += 1;
+                with_seal += u32::from(sealed_means_durable(&img, &format!("seed {seed} 段 {step}")));
+                check_image(&img, &m, &sure);
+                std::fs::remove_dir_all(img.parent().unwrap()).unwrap();
+            }
+        }
+        for step in ["appended", "synced", "sealed", "rewritten", "replaced"] {
+            assert!(seen.contains_key(step), "前提: 段 {step} の像を撮れた ({seen:?})");
+        }
+        assert!(with_seal > 0, "前提: 閉じの印の在る像があった");
+    }
+
+    /// 閉じの印の無い log は、 前の書き手が fsync の前に落ちた物かもしれない (今読める中身は page cache だけに在る)。 書き手が開いて
+    /// 閉じの印を足した直後の電源断で、 印だけ届いて中身の無い log にならない (#1132)。
+    #[test]
+    fn opening_syncs_the_deck_log_before_sealing_it() {
+        if alone("power_loss::opening_syncs_the_deck_log_before_sealing_it") {
+            return;
+        }
+        let s = Scratch::new("pl_deck_open");
+        let db = s.db();
+        let eng = create(&db, false);
+        let mut m = Model { horizon: eng.history_clock(V).unwrap(), ..Default::default() };
+        let rows: Vec<EntityId> = (0..ROWS).map(|_| eng.entity_in("t").unwrap()).collect();
+        m.live.extend(rows.iter().copied());
+        let mut rng = Rng(9);
+        for _ in 0..3000 {
+            let e = rows[rng.below(rows.len() as u64) as usize];
+            let v = rng.below(VALUES);
+            eng.tie_to(e, V, v as u32);
+            record(&eng, &mut m, e, Some(v));
+        }
+        eng.history_observe(V, &(0..VALUES).collect::<Vec<_>>()).unwrap();
+        drop(eng);
+        // 閉じの印を外す = 件と印を書いて、 fsync の前に落ちた process が残した file
+        let log = db.join("hist").join("0000.byval");
+        assert!(sealed_means_durable(&db, "閉じた後"), "前提: 閉じの印がある");
+        let len = std::fs::metadata(&log).unwrap().len();
+        assert!(len > 8 * 4096, "前提: 並びが何 page もある ({len} B)");
+        std::fs::OpenOptions::new().write(true).open(&log).unwrap().set_len(len - 24).unwrap();
+        // seed 0 は届いた分だけの像
+        for seed in 0..=4u64 {
+            let mode = if seed == 0 { Mode::Lost } else { Mode::Mixed { seed } };
+            let (one, img) = (s.0.join("one"), s.0.join("img"));
+            let _ = std::fs::remove_dir_all(&one);
+            let _ = std::fs::remove_dir_all(&img);
+            copy_all(&db, &one);
+            crashsim::start();
+            let _stop = Stop;
+            // 他の file は全部届いている。 並びの log だけ、 何も届いていない
+            sync_all_but(&one, "0000.byval");
+            let shot = Arc::new(Mutex::new(false));
+            {
+                let (shot, live, img) = (shot.clone(), one.clone(), img.clone());
+                write_out_hook::set(Some(Arc::new(move |p: Phase| {
+                    let mut done = shot.lock().unwrap();
+                    if p == Phase::HistoryDeck("sealed") && !*done {
+                        crashsim::capture(&live, &img, mode).unwrap();
+                        *done = true;
+                    }
+                })));
+            }
+            let eng = reopen(&one);
+            write_out_hook::set(None);
+            crashsim::stop();
+            drop(eng);
+            assert!(*shot.lock().unwrap(), "前提: 開いた時に閉じの印を足した");
+            if seed == 0 {
+                // 閉じの印を足した時、 その前の byte は全部届いている
+                let (now, then) = (std::fs::read(&log).unwrap(), std::fs::read(img.join("hist").join("0000.byval")).unwrap());
+                assert_eq!(then.len(), len as usize);
+                assert!(now[..] == then[..now.len()], "閉じの印より前に届いていない byte がある");
+            }
+            sealed_means_durable(&img, &format!("seed {seed}"));
+            check_image(&img, &m, &m);
+        }
+    }
+
+    fn copy_all(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap() {
+            let e = e.unwrap();
+            if e.file_type().unwrap().is_dir() {
+                copy_all(&e.path(), &to.join(e.file_name()));
+            } else {
+                std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+            }
+        }
+    }
+
+    fn sync_all_but(dir: &Path, name: &str) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let e = e.unwrap();
+            if e.file_type().unwrap().is_dir() {
+                sync_all_but(&e.path(), name);
+            } else if e.file_name() != name {
+                crashsim::file_synced(&e.path());
+            }
+        }
+    }
+
     #[test]
     fn power_loss_images_reconcile() {
         if alone("power_loss::power_loss_images_reconcile") {

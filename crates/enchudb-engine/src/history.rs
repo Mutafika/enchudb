@@ -577,6 +577,15 @@ impl Drop for Heads {
     }
 }
 
+/// 試験用 (crashsim の build だけ): 値の並びの log の書き出しの段 (`Phase::HistoryDeck`)。 他の build では何もしない。
+#[inline(always)]
+fn deck_step(step: &'static str) {
+    #[cfg(feature = "crashsim")]
+    crate::engine::write_out_hook::call(crate::engine::write_out_hook::Phase::HistoryDeck(step));
+    #[cfg(not(feature = "crashsim"))]
+    let _ = step;
+}
+
 /// file を消す。 電源断の模擬 (feature `crashsim`) では消す file の控えを捨てる (Linux は空いた inode の番号をすぐ次に作った file に
 /// 渡すので、 捨てないと次の file の page に古い控えが写る。 engine の `remove_sidecar` と同じ)。
 fn remove_released(p: &Path) -> io::Result<()> {
@@ -602,9 +611,17 @@ fn rename_released(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// この thread の [`read_at`] の (回数, byte 数)
+    static READS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 /// `f` の `off` から `buf` を埋める (unix の `read_exact_at`、 Windows の `seek_read` を繰り返す)。
 #[cfg(not(target_arch = "wasm32"))]
 fn read_at(f: &std::fs::File, buf: &mut [u8], off: u64) -> io::Result<()> {
+    #[cfg(test)]
+    READS.with(|c| c.set((c.get().0 + 1, c.get().1 + buf.len() as u64)));
     #[cfg(unix)]
     {
         std::os::unix::fs::FileExt::read_exact_at(f, buf, off)
@@ -627,6 +644,46 @@ fn read_at(f: &std::fs::File, buf: &mut [u8], off: u64) -> io::Result<()> {
 #[cfg(target_arch = "wasm32")]
 fn read_at(_f: &std::fs::File, _buf: &mut [u8], _off: u64) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
+}
+
+/// 書き足す file の件の頭 (16 B: kind・長さ・中身の頭の 8 B) を前から順に読む。 小さい件が続く所は、 続くほど大きい窓 (最大 64 KB) で
+/// まとめて読み (件ごとに読むと、 小さい書き出しの溜まった log で開く時間が読みの回数になる: #1132)、 大きい件を飛び越えた先は頭の
+/// 16 B だけを読む (並びの中身は読まない)。
+struct RecordHeads<'a> {
+    f: &'a std::fs::File,
+    flen: u64,
+    /// 窓の始まりと、 読んだ所
+    at: u64,
+    buf: Vec<u8>,
+    want: usize,
+}
+
+impl<'a> RecordHeads<'a> {
+    const HEAD: usize = 16;
+    const MAX: usize = 64 * 1024;
+    const NEAR: u64 = 512;
+
+    fn new(f: &'a std::fs::File, flen: u64) -> Self {
+        RecordHeads { f, flen, at: 0, buf: Vec::new(), want: Self::HEAD }
+    }
+
+    /// `off` の件の頭 (`off + 16 <= flen`、 `off` は前の呼びより後)。
+    fn at(&mut self, off: u64) -> io::Result<[u8; 16]> {
+        let end = self.at + self.buf.len() as u64;
+        if off < self.at || off + Self::HEAD as u64 > end {
+            // 前の窓のすぐ先 (間は小さい件 1 つ) なら窓を 4 倍に、 離れていれば頭だけに戻す
+            self.want = if off <= end + Self::NEAR { (self.want * 4).min(Self::MAX) } else { Self::HEAD };
+            let n = (self.want as u64).min(self.flen - off) as usize;
+            self.buf.resize(n, 0);
+            self.at = off;
+            if let Err(e) = read_at(self.f, &mut self.buf, off) {
+                self.buf.clear();
+                return Err(e);
+            }
+        }
+        let o = (off - self.at) as usize;
+        Ok(self.buf[o..o + Self::HEAD].try_into().unwrap())
+    }
 }
 
 /// file の disk の上の大きさ (unix は割り当てた block、 他は長さ)。
@@ -919,6 +976,8 @@ pub struct HistCol {
     mark: AtomicU64,
     /// 値の行集合の log の印 (None = log が無い / 読めなかった)
     deck_mark: Mutex<Option<u64>>,
+    /// 値の行集合の log の末尾 (`DECK_TAIL_*`)
+    deck_tail: std::sync::atomic::AtomicU8,
     /// 開く時に log から読んでいない並び (値 → log の件の (offset, 長さ))。 最初に問われた時に読む (開く時に全部を読まない)
     deck_lazy: Mutex<HashMap<u64, Vec<(u64, u32)>>>,
     /// 読んでいない並びに、 開いた後に繋いだ差分 (読む時に足す)
@@ -1344,6 +1403,13 @@ const DECK_MARK: u32 = 3;
 const DECK_RESET: u32 = 4;
 /// 差分を外す (sync する DB の列だけ: 時刻の戻る entry が後ろの entry の 「前の値」 を変えた。 0.40.0 は sync する列の log を読まない)
 const DECK_UNDIFFS: u32 = 5;
+/// log の末尾: 書き出した件と印は fsync したが、 閉じの印 (その後に足す、 同じ位置の印。 [`HistCol::seal_decks`]) はまだ無い。
+const DECK_TAIL_OPEN: u8 = 0;
+/// log の末尾は印が 2 つ続く: 後の印は、 その前の全部の fsync が返った後に書いた。 開く時に中身を確かめない。
+const DECK_TAIL_SEALED: u8 = 1;
+/// 書き足し / fsync に失敗した: どこまで届いたか分からない (次の fsync が返っても、 失敗した分が届いたとは言えない)。 書き直すまで
+/// 閉じの印を足さない。
+const DECK_TAIL_UNSURE: u8 = 2;
 /// log の差分 1 件 (時刻 8 B・位置 << 1 | 入った 8 B・eid 4 B)。
 const DIFF_REC: usize = 20;
 
@@ -1831,6 +1897,7 @@ impl HistCol {
             deck_pending: Mutex::new(Vec::new()),
             mark: AtomicU64::new(0),
             deck_mark: Mutex::new(None),
+            deck_tail: std::sync::atomic::AtomicU8::new(DECK_TAIL_OPEN),
             deck_lazy: Mutex::new(HashMap::new()),
             deck_lazy_tail: Mutex::new(HashMap::new()),
             restored_mark: AtomicU64::new(u64::MAX),
@@ -2552,6 +2619,8 @@ impl HistCol {
         if size > 2 * live as u64 + 4096 && self.deck_lazy.lock().unwrap_or_else(|p| p.into_inner()).is_empty() {
             self.rewrite_decks(l)?;
         }
+        // 次に開く時に、 最後の書き出しの中身 (値を多く引いた後は並びの全部) を読み直さないように
+        self.seal_decks();
         Ok(())
     }
 
@@ -3503,8 +3572,9 @@ impl HistCol {
     }
 
     /// 開く時: 値の行集合の log の件の頭だけを最後の印までなめて、 値ごとの件の場所を覚える (中身は最初に問われた時に読む:
-    /// [`Self::load_lazy`])。 確かめは最後から 2 つ目の印より後の件だけ (それより前は書き足した時に fsync した)。 印より後の切れた /
-    /// 壊れた書き足しは捨てる。
+    /// [`Self::load_lazy`])。 確かめは最後から 2 つ目の印から後の件だけ: 印の次に何かを書くのは、 その印までの fsync が返った後だけ
+    /// (書き出しは 1 回ごとに、 開いた時は下の `seal_decks` の前に)。 きれいに閉じた log は印が 2 つ続いて終わるので、 並びの中身を
+    /// 読まない (#1132)。 2 つ目の印は fsync していないことがあるので、 印そのものも確かめる。 印より後の切れた / 壊れた書き足しは捨てる。
     fn load_decks(&self) {
         let path = deck_path(&self.dir, self.hid);
         let Ok(f) = std::fs::File::open(&path) else { return };
@@ -3513,26 +3583,26 @@ impl HistCol {
         if flen < DECK_HEADER as u64 || read_at(&f, &mut h, 0).is_err() || &h[0..4] != DECK_MAGIC || u32::from_le_bytes(h[4..8].try_into().unwrap()) != u32::from(self.hid) {
             return;
         }
-        // 件の頭: (kind, offset, 長さ)
-        let mut recs: Vec<(u32, u64, u32)> = Vec::new();
+        // 件の頭: (kind, offset, 長さ, 中身の頭の 8 B = 値 / 印)
+        let mut recs: Vec<(u32, u64, u32, u64)> = Vec::new();
+        let mut heads = RecordHeads::new(&f, flen);
         let mut off = DECK_HEADER as u64;
-        while off + 8 <= flen {
-            if read_at(&f, &mut h, off).is_err() {
-                break;
-            }
+        while off + 16 <= flen {
+            let Ok(h) = heads.at(off) else { break };
             let kind = u32::from_le_bytes(h[0..4].try_into().unwrap());
             let n = u32::from_le_bytes(h[4..8].try_into().unwrap());
             let end = off + 8 + u64::from(n) + 8;
-            if end > flen {
+            // 知らない種類 (届いていない page の 0): ここまで。 後ろに印が見えても、 間の差分が欠けている
+            if end > flen || !(DECK_OBSERVE..=DECK_UNDIFFS).contains(&kind) {
                 break;
             }
-            recs.push((kind, off, n));
+            recs.push((kind, off, n, u64::from_le_bytes(h[8..16].try_into().unwrap())));
             off = end;
         }
-        let marks: Vec<usize> = recs.iter().enumerate().filter(|(_, r)| r.0 == DECK_MARK).map(|(i, _)| i).collect();
-        let vstart = if marks.len() >= 2 { marks[marks.len() - 2] + 1 } else { 0 };
+        let is_mark = |r: &(u32, u64, u32, u64)| r.0 == DECK_MARK && r.2 == 8;
+        let vstart = recs.iter().enumerate().rev().filter(|(_, r)| is_mark(r)).nth(1).map_or(0, |(i, _)| i);
         for i in vstart..recs.len() {
-            let (_, o, n) = recs[i];
+            let (_, o, n, _) = recs[i];
             let mut buf = vec![0u8; 8 + n as usize + 8];
             let good = read_at(&f, &mut buf, o).is_ok() && sum64(&buf[..8 + n as usize]) == u64::from_le_bytes(buf[8 + n as usize..].try_into().unwrap());
             if !good {
@@ -3540,44 +3610,97 @@ impl HistCol {
                 break;
             }
         }
-        let Some(last) = recs.iter().rposition(|r| r.0 == DECK_MARK) else { return };
+        let Some(last) = recs.iter().rposition(is_mark) else { return };
         recs.truncate(last + 1);
         let mut index: HashMap<u64, Vec<(u64, u32)>> = HashMap::new();
-        let mut mark = 0u64;
-        for &(kind, o, n) in &recs {
-            let mut v8 = [0u8; 8];
+        for &(kind, o, n, v) in &recs {
             match kind {
-                DECK_OBSERVE if read_at(&f, &mut v8, o + 8).is_ok() => {
-                    index.insert(u64::from_le_bytes(v8), vec![(o, n)]);
+                DECK_OBSERVE => {
+                    index.insert(v, vec![(o, n)]);
                 }
-                DECK_DIFFS | DECK_UNDIFFS if read_at(&f, &mut v8, o + 8).is_ok() => {
-                    if let Some(x) = index.get_mut(&u64::from_le_bytes(v8)) {
+                DECK_DIFFS | DECK_UNDIFFS => {
+                    if let Some(x) = index.get_mut(&v) {
                         x.push((o, n));
-                    }
-                }
-                DECK_MARK => {
-                    let mut m8 = [0u8; 8];
-                    if read_at(&f, &mut m8, o + 8).is_ok() {
-                        mark = u64::from_le_bytes(m8);
                     }
                 }
                 DECK_RESET => index.clear(),
                 _ => {}
             }
         }
-        let (lo, ln) = (recs[last].1, recs[last].2);
-        if !self.readonly
-            && let Ok(w) = std::fs::OpenOptions::new().write(true).open(&path)
-        {
-            // 最後の印より後 (書き足しの途中で落ちた) を切る
-            let _ = w.set_len(lo + 8 + u64::from(ln) + 8);
-            let _ = w.sync_all();
+        let (_, lo, ln, mark) = recs[last];
+        let end = lo + 8 + u64::from(ln) + 8;
+        // 印が 2 つ続いて終わる: 後の印の前は fsync が返っている
+        let sealed = last > 0 && is_mark(&recs[last - 1]);
+        *self.deck_mark.lock().unwrap_or_else(|p| p.into_inner()) = Some(mark);
+        if !self.readonly && (end < flen || !sealed) {
+            // 最後の印より後 (書き足しの途中で落ちた) を切る。 閉じの印の無い log は、 前の書き手が fsync の前に落ちた物かもしれない
+            // (今読めた中身は page cache だけに在る): ここで fsync してから閉じの印を足す
+            let cut = std::fs::OpenOptions::new().write(true).open(&path).and_then(|w| {
+                if end < flen {
+                    w.set_len(end)?;
+                }
+                w.sync_all()?;
+                #[cfg(all(feature = "crashsim", unix))]
+                enchudb_oplog::crashsim::file_synced(&path);
+                Ok(())
+            });
+            if cut.is_ok() {
+                self.deck_tail.store(if sealed { DECK_TAIL_SEALED } else { DECK_TAIL_OPEN }, Ordering::Release);
+                self.seal_decks();
+            } else {
+                self.deck_tail.store(DECK_TAIL_UNSURE, Ordering::Release);
+            }
+        } else {
+            self.deck_tail.store(DECK_TAIL_SEALED, Ordering::Release);
         }
         if !index.is_empty() {
             self.e_observed.store(true, Ordering::SeqCst);
         }
         *self.deck_lazy.lock().unwrap_or_else(|p| p.into_inner()) = index;
-        *self.deck_mark.lock().unwrap_or_else(|p| p.into_inner()) = Some(mark);
+    }
+
+    /// 値の行集合の log の末尾に、 今の印と同じ位置の印をもう 1 つ足す (閉じの印)。 前の印までの fsync が返った後だけ呼ぶ: この印が disk に
+    /// あれば、 その前は全部届いている (開く時は、 その前の中身を読まない)。 この印は fsync しない: 届かなければ、 次に開く時に最後の
+    /// 書き出しの中身を確かめるだけ。 書けなくても同じなので、 失敗は返さない。 呼び手は log に書き足す他の者が居ない所 (開く時 / 書き出しの
+    /// lock の下)。
+    fn seal_decks(&self) {
+        if self.readonly || self.deck_tail.load(Ordering::Acquire) != DECK_TAIL_OPEN {
+            return;
+        }
+        let Some(l) = *self.deck_mark.lock().unwrap_or_else(|p| p.into_inner()) else { return };
+        use std::io::Write;
+        let mut b = Vec::with_capacity(24);
+        put_record(&mut b, DECK_MARK, &l.to_le_bytes());
+        let wrote = std::fs::OpenOptions::new().append(true).open(deck_path(&self.dir, self.hid)).and_then(|mut f| {
+            let len = f.metadata()?.len();
+            // 途中まで書けた印を残さない (後の書き足しがその後ろに続くと、 次に開く時に読めない)
+            f.write_all(&b).inspect_err(|_| drop(f.set_len(len)))
+        });
+        self.deck_tail.store(if wrote.is_ok() { DECK_TAIL_SEALED } else { DECK_TAIL_UNSURE }, Ordering::Release);
+        deck_step("sealed");
+    }
+
+    /// 値の行集合の log に件と印 `l` を書き足して fsync する (呼び手が書き出しの lock を持つ)。
+    fn append_decks(&self, ops: &[DeckOp], l: u64) -> io::Result<()> {
+        use std::io::Write;
+        let mut b = Vec::new();
+        encode_deck_ops(ops, &mut b);
+        put_record(&mut b, DECK_MARK, &l.to_le_bytes());
+        // 前に失敗した log は、 この書き足しが通っても 「どこまで届いたか分からない」 のまま
+        let before = self.deck_tail.swap(DECK_TAIL_UNSURE, Ordering::AcqRel);
+        let path = deck_path(&self.dir, self.hid);
+        let mut f = std::fs::OpenOptions::new().append(true).open(&path)?;
+        f.write_all(&b)?;
+        deck_step("appended");
+        f.sync_data()?;
+        #[cfg(all(feature = "crashsim", unix))]
+        enchudb_oplog::crashsim::file_synced(&path);
+        deck_step("synced");
+        if before != DECK_TAIL_UNSURE {
+            self.deck_tail.store(DECK_TAIL_OPEN, Ordering::Release);
+        }
+        *self.deck_mark.lock().unwrap_or_else(|p| p.into_inner()) = Some(l);
+        Ok(())
     }
 
     /// まだ log から読んでいない値 `v` の並びを読む (呼び手が繋ぐ lock を持つ)。 読んだら true。
@@ -3677,6 +3800,8 @@ impl HistCol {
                 put_record(&mut b, DECK_OBSERVE, &observe_payload(*v, d));
             }
         }
+        // 印と閉じの印: 付け替えの前に全体を fsync するので、 始めから 2 つ書いてよい (次に開く時に中身を読まない)
+        put_record(&mut b, DECK_MARK, &l.to_le_bytes());
         put_record(&mut b, DECK_MARK, &l.to_le_bytes());
         let tmp = deck_tmp_path(&self.dir, self.hid);
         {
@@ -3684,13 +3809,18 @@ impl HistCol {
             let mut f = std::fs::File::create(&tmp)?;
             f.write_all(&b)?;
             f.sync_all()?;
+            #[cfg(all(feature = "crashsim", unix))]
+            enchudb_oplog::crashsim::file_synced(&tmp);
         }
+        deck_step("rewritten");
         rename_released(&tmp, &deck_path(&self.dir, self.hid))?;
+        deck_step("replaced");
         if let Ok(d) = std::fs::File::open(self.dir.join("hist")) {
             let _ = d.sync_all();
         }
         self.deck_pending.lock().unwrap_or_else(|p| p.into_inner()).clear();
         *self.deck_mark.lock().unwrap_or_else(|p| p.into_inner()) = Some(l);
+        self.deck_tail.store(DECK_TAIL_SEALED, Ordering::Release);
         Ok(b.len() as u64)
     }
 
@@ -3974,17 +4104,7 @@ impl HistCol {
         self.mark.store(l, Ordering::Release);
         // 値の行集合の log の印が l より前なら、 書き足し待ちを書いて印を l に (heads と揃える)
         let ops = std::mem::take(&mut *self.deck_pending.lock().unwrap_or_else(|p| p.into_inner()));
-        let mut b = Vec::new();
-        encode_deck_ops(&ops, &mut b);
-        put_record(&mut b, DECK_MARK, &l.to_le_bytes());
-        {
-            use std::io::Write;
-            let mut f = std::fs::OpenOptions::new().append(true).open(deck_path(&self.dir, self.hid))?;
-            f.write_all(&b)?;
-            f.sync_data()?;
-        }
-        *self.deck_mark.lock().unwrap_or_else(|p| p.into_inner()) = Some(l);
-        Ok(())
+        self.append_decks(&ops, l)
     }
 
     /// 書き出した印 (この位置より前の entry の糸・heads・値の行集合は file にある)。
@@ -4086,13 +4206,7 @@ impl HistCol {
         // 2. 値の行集合の書き足しと印
         let dm = *self.deck_mark.lock().unwrap_or_else(|p| p.into_inner());
         if !ops.is_empty() || dm != Some(l) {
-            let mut b = Vec::new();
-            encode_deck_ops(ops, &mut b);
-            put_record(&mut b, DECK_MARK, &l.to_le_bytes());
-            let mut f = std::fs::OpenOptions::new().append(true).open(deck_path(&self.dir, self.hid))?;
-            f.write_all(&b)?;
-            f.sync_data()?;
-            *self.deck_mark.lock().unwrap_or_else(|p| p.into_inner()) = Some(l);
+            self.append_decks(ops, l)?;
         }
         // 3. heads の差分 (前の印 → L)
         let m = self.mark.load(Ordering::Acquire);
@@ -4103,9 +4217,12 @@ impl HistCol {
             pay.extend_from_slice(recs);
             let mut b = Vec::new();
             put_record(&mut b, HLOG_DELTA, &pay);
-            let mut f = std::fs::OpenOptions::new().append(true).open(hlog_path(&self.dir, self.hid))?;
+            let path = hlog_path(&self.dir, self.hid);
+            let mut f = std::fs::OpenOptions::new().append(true).open(&path)?;
             f.write_all(&b)?;
             f.sync_data()?;
+            #[cfg(all(feature = "crashsim", unix))]
+            enchudb_oplog::crashsim::file_synced(&path);
             self.mark.store(l, Ordering::Release);
         }
         // 4. header (len)
@@ -4803,9 +4920,12 @@ impl HistCol {
         use std::io::Write;
         let mut b = Vec::new();
         put_record(&mut b, HLOG_RELINK, &idx.to_le_bytes());
-        let mut f = std::fs::OpenOptions::new().append(true).open(hlog_path(&self.dir, self.hid))?;
+        let path = hlog_path(&self.dir, self.hid);
+        let mut f = std::fs::OpenOptions::new().append(true).open(&path)?;
         f.write_all(&b)?;
         f.sync_data()?;
+        #[cfg(all(feature = "crashsim", unix))]
+        enchudb_oplog::crashsim::file_synced(&path);
         self.relink_noted.store(true, Ordering::Release);
         Ok(())
     }
@@ -6559,6 +6679,269 @@ mod tests {
         assert_eq!(got.value, Some(6), "途中の糸を混ぜた: {got:?}");
         assert_eq!(c.value_at(0, 0, 104).unwrap().value, Some(99));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 値の並びの log の試験の台: 場所 `slots` 個、 値 `vals` 種を順に書き、 全部の書き込みを控える (素朴な模型)。
+    struct DeckBench {
+        d: PathBuf,
+        slots: u32,
+        vals: u64,
+        /// (時刻, 場所, 値)
+        writes: Vec<(u64, u32, u64)>,
+    }
+
+    impl DeckBench {
+        fn new(tag: &str, slots: u32, vals: u64) -> (Self, HistCol) {
+            let d = tmp(tag);
+            let c = HistCol::create_with(&d, 1, 10, slots, 10).unwrap();
+            (DeckBench { d, slots, vals, writes: Vec::new() }, c)
+        }
+
+        fn write(&mut self, c: &HistCol, n: u32) {
+            for _ in 0..n {
+                let k = self.writes.len() as u64;
+                let (t, s, v) = (100 + k, (k * 7 % u64::from(self.slots)) as u32, (k * 5 + k / 11) % self.vals);
+                c.note_raw(s, s, Some(v), t, 0).unwrap();
+                self.writes.push((t, s, v));
+            }
+            c.catch_up();
+        }
+
+        fn open(&self) -> HistCol {
+            let c = HistCol::open(&self.d, 1, self.slots, false).unwrap();
+            c.finish_open(|e| e).unwrap();
+            c
+        }
+
+        /// 開く時に並びの log から読んだ (回数, byte 数)
+        fn open_reads(&self) -> (u64, u64) {
+            READS.with(|c| c.set((0, 0)));
+            let c = HistCol::open(&self.d, 1, self.slots, false).unwrap();
+            assert_eq!(c.deck_count(), self.vals as usize, "並びが log から戻る");
+            READS.with(|c| c.get())
+        }
+
+        /// 時点ごとの値の行集合が、 全部の書き込みから数えた物と同じ
+        fn check(&self, c: &HistCol, what: &str) {
+            let mut cell = vec![None::<u64>; self.slots as usize];
+            for (i, &(t, s, v)) in self.writes.iter().enumerate() {
+                cell[s as usize] = Some(v);
+                if i % 5 != 0 && i + 1 != self.writes.len() {
+                    continue;
+                }
+                for v in 0..self.vals {
+                    let mut got = c.pull_at_e(v, t).unwrap();
+                    got.sort_unstable();
+                    let want: Vec<u32> = (0..self.slots).filter(|&s| cell[s as usize] == Some(v)).collect();
+                    assert_eq!(got, want, "{what}: 時点 {t} の値 {v}");
+                }
+            }
+        }
+
+        fn log(&self) -> Vec<u8> {
+            std::fs::read(deck_path(&self.d, 1)).unwrap()
+        }
+
+        /// log が最後まで読めて、 同じ位置の印 2 つで終わる
+        fn assert_sealed(&self, what: &str) {
+            let b = self.log();
+            let r = read_records(&b, DECK_HEADER);
+            assert_eq!(r.last().map(|x| x.2), Some(b.len()), "{what}: 読めない末尾が残った");
+            let tail: Vec<_> = r.iter().rev().take(2).map(|x| (x.0, x.1)).collect();
+            assert!(tail.len() == 2 && tail[0].0 == DECK_MARK && tail[0] == tail[1], "{what}: 同じ位置の印 2 つで終わらない {tail:?}");
+        }
+    }
+
+    /// 開く時に並びの中身を読まない (#1132): きれいに閉じた後・書き直した後・印が 1 つの log (0.43 以前) を書き手が 1 度開いた後の
+    /// どれも、 読むのは値ごとの件の頭 (16 B) と印だけで、 並びの大きさによらない。
+    #[test]
+    fn opening_reads_only_the_heads_of_the_decks() {
+        let vals = 8u64;
+        // 値ごとに件の頭 1 つ + header と印
+        let limit = 16 * vals + 256;
+        for n in [2_000u32, 20_000] {
+            let (mut w, c) = DeckBench::new(&format!("open_reads{n}"), 64, vals);
+            w.write(&c, n);
+            assert_eq!(c.observe_e(&(0..vals).collect::<Vec<_>>()), vals as usize);
+            c.persist_heads().unwrap();
+            drop(c);
+            let size = w.log().len() as u64;
+            assert!(size > u64::from(n) * 20, "前提: 並びの中身が log に在る ({size} B)");
+            w.assert_sealed("閉じた後");
+            let (_, got) = w.open_reads();
+            assert!(got <= limit, "閉じた後: {size} B の log を開くのに {got} B 読んだ");
+
+            // 0.43 以前の形 (閉じの印が無い): 1 度目は中身を確かめて閉じの印を足し、 2 度目から読まない。 readonly は書かない
+            let old = w.log()[..size as usize - 24].to_vec();
+            std::fs::write(deck_path(&w.d, 1), &old).unwrap();
+            drop(HistCol::open(&w.d, 1, 64, true).unwrap());
+            assert_eq!(w.log(), old, "readonly の open が log を書いた");
+            let (_, first) = w.open_reads();
+            assert!(first > size / 2, "前提: 閉じの印の無い log は中身を確かめる ({first} B)");
+            w.assert_sealed("前の形を開いた後");
+            let after = w.log();
+            let (_, got) = w.open_reads();
+            assert!(got <= limit, "前の形の 2 度目: {got} B 読んだ");
+            assert_eq!(w.log(), after, "閉じた log を開くだけで書き足した");
+
+            // 書き直した直後
+            let c = w.open();
+            c.rebase().unwrap();
+            drop(c);
+            w.assert_sealed("書き直した後");
+            let (_, got) = w.open_reads();
+            assert!(got <= limit, "書き直した後: {got} B 読んだ");
+            w.check(&w.open(), "開き直した後");
+            let _ = std::fs::remove_dir_all(&w.d);
+        }
+    }
+
+    /// 小さい書き出しが続いて件の増えた log は、 件ごとにでなくまとめて読む (#1132)。
+    #[test]
+    fn opening_reads_small_records_in_bulk() {
+        let (mut w, c) = DeckBench::new("open_small", 64, 8);
+        w.write(&c, 200);
+        c.observe_e(&(0..8).collect::<Vec<_>>());
+        for _ in 0..1_500 {
+            w.write(&c, 1);
+            c.write_out(false).unwrap();
+        }
+        c.write_out(false).unwrap();
+        drop(c);
+        // 閉じずに落ちた後 (最後の書き出しだけを確かめる)
+        let recs = read_records(&w.log(), DECK_HEADER).len() as u64;
+        assert!(recs > 3_000, "前提: 件が多い ({recs})");
+        let (calls, _) = w.open_reads();
+        assert!(calls < recs / 50, "件 {recs} の log を開くのに {calls} 回読んだ");
+        w.check(&w.open(), "件の多い log");
+        let _ = std::fs::remove_dir_all(&w.d);
+    }
+
+    /// 書き足しの途中で落ちた・壊れた末尾 (#1132): 最後の書き出しと閉じの印を、 どの byte で切っても / どの byte を壊しても / 途中から
+    /// 0 (長さだけ届いた) でも / 印だけ届いて中身が 0 でも、 開き直した答えは全部の書き込みから数えた物と同じ。 書き手が開いた後の log は
+    /// 最後まで読めて、 その後の書き出しも次に開く時に読める。
+    #[test]
+    fn a_torn_deck_tail_answers_like_the_writes() {
+        for sealed in [false, true] {
+            let (mut w, c) = DeckBench::new(&format!("torn_tail{sealed}"), 12, 3);
+            w.write(&c, 30);
+            c.observe_e(&[0, 1, 2]);
+            c.persist_heads().unwrap();
+            drop(c);
+            w.assert_sealed("前の回");
+            let start = w.log().len();
+            let c = w.open();
+            w.write(&c, 9);
+            c.write_out(false).unwrap();
+            if sealed {
+                c.seal_decks();
+            }
+            drop(c);
+            let good = w.log();
+            assert_eq!(good.len() - start, read_records(&good, start).last().unwrap().2 - start);
+            let last_mark = good.len() - if sealed { 48 } else { 24 };
+            // 開く側の書き換え (印・heads) が次の像に残らないように、 像ごとに directory を写す
+            let keep = w.d.with_extension("keep");
+            let _ = std::fs::remove_dir_all(&keep);
+            crate::engine::copy_db_dir(&w.d, &keep).unwrap();
+            let mut images: Vec<(String, Vec<u8>)> = vec![("そのまま".into(), good.clone())];
+            for i in start - 24..good.len() {
+                images.push((format!("{i} で切れた"), good[..i].to_vec()));
+                let mut b = good.clone();
+                b[i] ^= 0x15;
+                // 中身を確かめない所 (閉じの印より前) は、 印が届いていれば fsync が返っている: 壊れるのは最後の書き出しだけの形で見る
+                if !sealed || i >= last_mark + 24 {
+                    images.push((format!("{i} を壊した"), b));
+                }
+                let mut b = good.clone();
+                b[i..].fill(0);
+                images.push((format!("{i} から 0"), b));
+                if !sealed && i >= start && i < last_mark {
+                    let mut b = good.clone();
+                    b[i..last_mark].fill(0);
+                    images.push((format!("{i} から印の前まで 0"), b));
+                }
+            }
+            let n = w.writes.len();
+            for (what, b) in images {
+                let what = format!("閉じの印 {sealed}、 {what}");
+                std::fs::remove_dir_all(&w.d).unwrap();
+                crate::engine::copy_db_dir(&keep, &w.d).unwrap();
+                std::fs::write(deck_path(&w.d, 1), &b).unwrap();
+                let c = w.open();
+                w.assert_sealed(&what);
+                w.check(&c, &what);
+                // 続けて書き出し、 閉じずに落ちる
+                w.write(&c, 4);
+                c.write_out(false).unwrap();
+                drop(c);
+                let log = w.log();
+                assert_eq!(read_records(&log, DECK_HEADER).last().unwrap().2, log.len(), "{what}: 後の書き出しが読めない");
+                w.check(&w.open(), &format!("{what}、 続けて書いた後"));
+                w.writes.truncate(n);
+            }
+            let _ = std::fs::remove_dir_all(&keep);
+            let _ = std::fs::remove_dir_all(&w.d);
+        }
+    }
+
+    /// 閉じた log の途中が 0 (fsync していない写しの page が届かなかった像): 0 を長さ 0 の件と読んで飛び越えず、 そこで止まって前の印から
+    /// 差分を足し直す (飛び越えると、 後ろの印が見えるので差分が欠けたまま答える)。
+    #[test]
+    fn a_hole_in_a_sealed_deck_log_is_not_skipped() {
+        let (mut w, c) = DeckBench::new("deck_hole", 12, 3);
+        w.write(&c, 30);
+        c.observe_e(&[0, 1, 2]);
+        c.write_out(false).unwrap();
+        for _ in 0..12 {
+            w.write(&c, 1);
+            c.write_out(false).unwrap();
+        }
+        c.seal_decks();
+        drop(c);
+        let good = w.log();
+        let recs = read_records(&good, DECK_HEADER);
+        // 小さい書き出しの件 [i, j) を 0 に: 長さが 16 の倍数なら、 0 の並びを 「長さ 0 の件」 と読んだ先がちょうど次の件の頭になる
+        let ends: Vec<usize> = recs.iter().map(|r| r.2).collect();
+        let first = recs.iter().position(|r| r.0 == DECK_DIFFS).unwrap();
+        let mut holes = 0;
+        for i in first..recs.len() - 2 {
+            for j in i + 1..recs.len() - 2 {
+                let (lo, hi) = (ends[i - 1], ends[j - 1]);
+                if (hi - lo) % 16 != 0 || holes >= 40 {
+                    continue;
+                }
+                holes += 1;
+                let mut b = good.clone();
+                b[lo..hi].fill(0);
+                std::fs::write(deck_path(&w.d, 1), &b).unwrap();
+                w.check(&w.open(), &format!("{lo}..{hi} が 0"));
+            }
+        }
+        assert!(holes > 5, "前提: 16 の倍数の穴を作れた ({holes})");
+        let _ = std::fs::remove_dir_all(&w.d);
+    }
+
+    /// 書き足しに失敗した log には、 書き直すまで閉じの印を足さない (失敗した分が届いたか分からない: #1132)。
+    #[test]
+    fn a_failed_append_is_not_sealed() {
+        let (mut w, c) = DeckBench::new("failed_append", 12, 3);
+        w.write(&c, 30);
+        c.observe_e(&[0, 1, 2]);
+        // log を開けない: 書き出しが失敗する
+        let (p, aside) = (deck_path(&w.d, 1), w.d.join("aside"));
+        std::fs::rename(&p, &aside).unwrap();
+        assert!(c.write_out(false).is_err());
+        std::fs::rename(&aside, &p).unwrap();
+        c.write_out(false).unwrap();
+        c.seal_decks();
+        let marks = |b: &[u8]| read_records(b, DECK_HEADER).iter().rev().take_while(|r| r.0 == DECK_MARK).count();
+        assert_eq!(marks(&w.log()), 1, "失敗の後の log に閉じの印を足した");
+        c.rebase().unwrap();
+        w.assert_sealed("書き直した後");
+        drop(c);
+        w.check(&w.open(), "失敗の後");
+        let _ = std::fs::remove_dir_all(&w.d);
     }
 
     /// 印より前の entry をその場で繋ぎ直した後、 次の印の前に落ちて印より後の entry の page が届かなかった像でも、 開いた後の鎖は
