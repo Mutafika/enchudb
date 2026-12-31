@@ -1645,6 +1645,27 @@ mod gap_tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    /// #1131: 印だけが変わっても、 次の書き出しがその列を飛ばさない (`write_out_history` は `has_dirty` の列だけを書く)。
+    #[test]
+    fn a_mark_alone_makes_the_column_dirty() {
+        let dir = std::env::temp_dir().join(format!("enchu-gap-dirty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut e = Engine::create_with_capacity(dir.to_str().unwrap(), 4096).unwrap();
+        e.define_table("t", 8).unwrap();
+        e.define_himo_in("t", "x", ValueType::Number, 0).unwrap();
+        e.persist_tables().unwrap();
+        e.declare_history("t.x").unwrap();
+        e.flush_clean().unwrap();
+        drop(e);
+        let e = Engine::open(dir.to_str().unwrap()).unwrap();
+        let h = e.hist.get(e.himo_id("t.x").unwrap()).unwrap();
+        assert!(!h.has_dirty(), "前提: 開き直した直後は書き出すものが無い");
+        h.note_gap(0, 7);
+        assert!(h.has_dirty());
+        drop(e);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// #1131: 書き手が inflight から出た時には、 抜けの印がもう立っている (控える側は、 書き手の居ない事を見た後に印を読む)。
     #[test]
     fn a_gap_is_marked_before_the_writer_leaves() {

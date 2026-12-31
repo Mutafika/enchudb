@@ -659,7 +659,9 @@ fn power_loss_and_errors_around_a_gap() {
             rows.iter().for_each(|&r| e.tie_to(r, X, i));
         }
         let sync = |e: &Engine| if mode == "wal" { e.oplog_sync() } else { e.flush_clean() };
-        sync(&e).unwrap();
+        if sync(&e).is_err() {
+            std::process::exit(0); // 背景の書き出しの分だけ点がずれ、抜けを作る前に当たった回
+        }
         let block = Block::new("db", &e, X, 1..2);
         std::fs::write("gap_at", enchudb_oplog::fault::count().to_string()).unwrap();
         e.tie_to(rows[0], X, 41u32);

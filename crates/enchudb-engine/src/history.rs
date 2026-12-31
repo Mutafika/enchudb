@@ -2969,8 +2969,9 @@ impl HistCol {
                     return done;
                 }
                 // lock の外で書き終わるのを待つ (書き手は場所を取ってから cell を書くまでの間に lock を取らない)
+                // 待つ間に別の者がこの穴を繋ぎ越えると、 穴の控えも捨てられる ([`Self::forget_holes`]): 繋いだ所も見る
                 let mut spins = 0u32;
-                while self.valid(i).is_none() && !self.is_hole(i) {
+                while self.valid(i).is_none() && !self.is_hole(i) && self.linked_upto.load(Ordering::Acquire) <= i {
                     spins += 1;
                     if spins < 64 {
                         std::hint::spin_loop();
@@ -5716,6 +5717,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    /// 書き終わりを待っている間に、 別の者がその場所を穴として繋ぎ越えても (控えも捨てられる) 待ち続けない。
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_waiting_linker_notices_a_hole_someone_else_passed() {
+        let d = tmp("passed-hole");
+        let c = std::sync::Arc::new(HistCol::create(&d, 1, 10, 64).unwrap());
+        c.note_raw(0, 0, Some(1), 11, 0).unwrap();
+        let idx = c.len.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiting = c.clone();
+        std::thread::spawn(move || {
+            waiting.catch_up();
+            let _ = tx.send(());
+        });
+        // 書きかけの手前まで繋いで待ちに入った
+        while c.linked_upto() < idx {
+            std::thread::yield_now();
+        }
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(50)).is_err(), "前提: 待っている");
+        {
+            // 穴の控えを見せずに、 控えて繋ぎ越えた後の形にする
+            let _one = c.apply_lock.lock().unwrap();
+            c.linked_upto.store(idx + 1, Ordering::Release);
+        }
+        rx.recv_timeout(std::time::Duration::from_secs(10)).expect("繋ぎ越えた場所を待ち続けた");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
