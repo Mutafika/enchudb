@@ -204,6 +204,41 @@ fn trimming_checks_each_column_and_keeps_the_boundary() {
     }
 }
 
+/// 電源断で、履歴の書き出しの最後 (header) だけが届かなかった像 (#1135): 行ごとの最新は log から header の件数より先まで戻るので、
+/// 控えと列の時計もそこまで進んでいること。前は 1 つ前の書き出しの時刻のままで、控えが最後の変更より前の時点を Ok で返した。
+/// 多い方は、header の件数から先が末尾の 4096 件に入らない。
+#[test]
+fn a_point_covers_changes_newer_than_the_stored_length() {
+    for late in [1u32, 5000] {
+        let (d, e) = create("old-header", false, false);
+        let rows = [e.entity_in("t").unwrap(), e.entity_in("t").unwrap()];
+        for i in 0..8u32 {
+            rows.iter().for_each(|&r| e.tie_to(r, X, i));
+        }
+        e.history_point(&[X]).unwrap();
+        e.flush_clean().unwrap();
+        let header = format!("{}/hist/{:04}.seg", d.0, e.himo_id(X).unwrap());
+        let old = std::fs::read(&header).unwrap();
+        for i in 0..late {
+            e.tie_to(rows[0], X, 100 + i);
+        }
+        let last = e.history(rows[0], X).unwrap().last().unwrap().time; // 読むと末尾まで繋がる
+        e.flush_clean().unwrap();
+        drop(e);
+        std::fs::write(&header, old).unwrap();
+
+        let e = Engine::open_concurrent_with_oplog(&d.0, WAL).unwrap();
+        assert_eq!(e.history(rows[0], X).unwrap().last().unwrap().time, last);
+        assert!(e.history_clock(X).unwrap() >= last);
+        let p = e.history_point(&[X]).unwrap();
+        for (r, v) in [(rows[0], 99 + u64::from(late)), (rows[1], 7)] {
+            assert_eq!(e.get(r, X), Some(v));
+            assert_eq!(e.value_at_point(r, X, &p).unwrap().value, Some(v));
+            assert_eq!(e.pull_at_point(X, v, &p).unwrap(), vec![r]);
+        }
+    }
+}
+
 #[test]
 fn no_unconfirmed_point_for_sync() {
     let (_d, e) = create("sync", true, true);
