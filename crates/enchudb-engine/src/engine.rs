@@ -26875,11 +26875,13 @@ impl Engine {
         let count_here = self.oplog.is_none();
         let pin = if count_here { self.hist.pin(hid) } else { None };
         let hist = if count_here { pin.as_deref() } else { self.hist.get(hid) };
+        // 履歴に足せなかった時刻 (cell が変わったら抜け)
+        let mut missed = None;
         if let Some(h) = hist {
             if count_here {
                 h.begin_write();
             }
-            self.hist_note(h, local, Some(value), hlc, false);
+            missed = self.hist_note(h, local, Some(value), hlc, false).err().and_then(|t| self.hist_missed(hid, local, Some(value), t));
         }
         #[cfg(feature = "crashsim")]
         let fail = hist.is_some_and(|h| h.test_take_fail_cell_write());
@@ -26896,9 +26898,13 @@ impl Engine {
             self.himos[hid].set(local, value)
         };
         if let Some(h) = hist {
-            if !ok {
-                // cell を書けなかった (cell は前の値のまま): 履歴を cell の値に戻す (「遅くとも」)
-                self.hist_note(h, local, self.himos[hid].get_value(local), HIST_NO_TIME, false);
+            // cell を書けなかった (cell は前の値のまま): 履歴を cell の値に戻す (「遅くとも」)。 履歴にも足せていなければ揃ったまま
+            if !ok && missed.take().is_none() {
+                missed = self.hist_note(h, local, self.himos[hid].get_value(local), HIST_NO_TIME, false).err();
+            }
+            // #1131: 印は inflight から出る前に (WAL の書き手が出るのは `LocalApply` を落とす時)
+            if let Some(t) = missed {
+                self.hist_gap(h, local, t);
             }
             if count_here {
                 h.end_write();
@@ -26908,7 +26914,9 @@ impl Engine {
             // 書き手は門 (`IntentGate`) の中に居るので、 宣言は出るのを待ってから列を入れる (見直しは要らない)。 見直すのは WAL の無い
             // 書き手 (門は cell の書き込みの所: 宣言はその前に入れうる) だけ
             h.begin_write();
-            self.hist_note(&h, local, Some(value), hlc, false);
+            if let Err(t) = self.hist_note(&h, local, Some(value), hlc, false) {
+                self.hist_gap(&h, local, t);
+            }
             h.end_write();
         }
         if ok {
@@ -27223,7 +27231,9 @@ impl Engine {
             // 宣言が書き手を止めている間に 「宣言なし」 を見た WAL の無い書き手: cell の後に見直す (`live_set` と同じ)
             if self.oplog.is_none() && let Some(h) = self.hist.pin(hid) {
                 h.begin_write();
-                self.hist_note(&h, local, None, hlc, deleting);
+                if let Err(t) = self.hist_note(&h, local, None, hlc, deleting) {
+                    self.hist_gap(&h, local, t);
+                }
                 h.end_write();
             }
         }
@@ -27247,7 +27257,10 @@ impl Engine {
             if count_here {
                 h.begin_write();
             }
-            self.hist_note(h, local, None, hlc, deleting);
+            // #1131: 抜けの印は inflight から出る前に。 外すのは断られないので cell の前に立ててよい
+            if let Some(t) = self.hist_note(h, local, None, hlc, deleting).err().and_then(|t| self.hist_missed(hid, local, None, t)) {
+                self.hist_gap(h, local, t);
+            }
         }
         self.himos[hid].remove(local);
         if let Some(h) = hist {
@@ -27256,7 +27269,9 @@ impl Engine {
             }
         } else if count_here && let Some(h) = self.hist.pin(hid) {
             h.begin_write();
-            self.hist_note(&h, local, None, hlc, deleting);
+            if let Err(t) = self.hist_note(&h, local, None, hlc, deleting) {
+                self.hist_gap(&h, local, t);
+            }
             h.end_write();
         }
     }

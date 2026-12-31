@@ -35,14 +35,20 @@ const OBSERVED_AT: u64 = 1 << 63;
 /// 時刻を運べない engine の中の道が履歴に渡す印 (`ZERO` は WAL の無い session のユーザの書き込み = engine の時計)。
 pub(super) const HIST_NO_TIME: Hlc = Hlc { wall: 0, logical: 1, peer: u32::MAX };
 
+/// 突き合わせで足す entry: (場所, eid, 値, 時刻 (None = 遅くとも), 削除)
+type HistAppend = (u32, u32, Option<u64>, Option<u64>, bool);
+
 impl Engine {
     /// 書き手の道 (`live_set` / `live_remove`、 行の lock の下) から: 列 `h` の場所 `slot` の identity に 1 件足す。 `hlc` が `ZERO`
     /// (時刻を運べない道) なら 「遅くとも」 の印を付けて列の時計で置く。 書き手は糸なしで足すだけ (裏の係と読み手が繋ぐ)。
-    pub(super) fn hist_note(&self, h: &HistCol, slot: u32, value: Option<u64>, hlc: Hlc, deleting: bool) {
+    ///
+    /// 足せなければ Err (足せなかった時刻)。 cell も変わったら、 呼び手は inflight から出る前に [`Self::hist_gap`] で印を立てる。
+    #[must_use = "a change that is not in the history must be marked with hist_gap"]
+    pub(super) fn hist_note(&self, h: &HistCol, slot: u32, value: Option<u64>, hlc: Hlc, deleting: bool) -> Result<(), u64> {
         // 行の削除は場所の世代を上げる前に cell を落とす (今の住人)。 開く時の後始末 (死んだ場所の残りの cell) は最後の行
         let Ok(value) = value.map(|raw| self.history_cell(h.hid, raw)).transpose() else {
             self.record_fault(FaultKind::DiskSpace, "history: cannot archive Leaf");
-            return;
+            return Err(if hlc == Hlc::ZERO || hlc == HIST_NO_TIME { h.clock() } else { history::pack(hlc) });
         };
         let eid = if deleting { self.last_local_of_slot(slot) } else { self.generations().local(slot) };
         let (time, mut extra) = if hlc == Hlc::ZERO {
@@ -71,21 +77,37 @@ impl Engine {
             // 受け取り済みの線) 以下の時刻なら、 確定した区間は変えずに線の直後に 「遅くとも」 で置く (cell = 履歴の最新を保つ。
             // 寄せるのは `note_raw_by`)
             let order = if hlc == Hlc::ZERO || hlc == HIST_NO_TIME { 0 } else { history::clock_order(hlc) };
-            if h.note_ordered(slot, eid, value, time, extra, order).is_err() {
-                self.record_fault(FaultKind::DiskSpace, "history: cannot grow the history segment — the change is not in the history");
-            }
-            return;
+            return h.note_ordered(slot, eid, value, time, extra, order).map(|_| ()).map_err(|_| self.hist_not_added(time));
         }
         // 詰め直した列の始まり以前の時刻の書き込み (WAL の再生): 土台に入っている (詰め直しは確定の線以下で切る: 生きた書き手の時刻は
         // 始まりより後)
         if h.trimmed() && extra & flag::OBSERVED == 0 && time <= h.horizon() {
-            return;
+            return Ok(());
         }
         // 宣言より前の時刻 (宣言が書き手を止めた時に、 WAL に積んで待っていた書き込み): 始まりに寄せて 「遅くとも」 (宣言の時の値の後に並ぶ)
         let (time, extra) = if time <= h.horizon() { (h.horizon(), extra | flag::OBSERVED) } else { (time, extra) };
-        if h.note_raw(slot, eid, value, time, extra).is_err() {
-            self.record_fault(FaultKind::DiskSpace, "history: cannot grow the history segment — the change is not in the history");
+        h.note_raw(slot, eid, value, time, extra).map(|_| ()).map_err(|_| self.hist_not_added(time))
+    }
+
+    #[cold]
+    fn hist_not_added(&self, time: u64) -> u64 {
+        self.record_fault(FaultKind::DiskSpace, "history: cannot grow the history segment — the change is not in the history");
+        time
+    }
+
+    /// 列 `h` の場所 `slot` の cell は変わったのに、 時刻 `time` の変更が履歴に入らなかった (#1131): 列に抜けの印を立てる。 書き手は
+    /// inflight から出る前に呼ぶ。 sync する DB の列は控えを取れない (`history_point`) ので立てない。
+    #[cold]
+    pub(super) fn hist_gap(&self, h: &HistCol, slot: u32, time: u64) {
+        if !h.is_sync() {
+            h.note_gap(slot, time);
         }
+    }
+
+    /// 紐 `hid` の cell を `value` に変える前に足せなかった (`time`): cell がもう同じ値なら変更ではない (抜けない) ので None。
+    #[cold]
+    pub(super) fn hist_missed(&self, hid: usize, slot: u32, value: Option<u64>, time: u64) -> Option<u64> {
+        (self.himos[hid].get_value(slot) != value).then_some(time)
     }
 
     /// sync する DB の受信から (行の lock の下): LWW で負けた書き込み (cell は変えない) を履歴にだけ足す。 履歴は書き込みの集まりで、
@@ -435,7 +457,7 @@ impl Engine {
             h.void_at(slot, eid, history::pack(hlc), old);
         }
         if h.note_ordered(slot, eid, value, history::pack(hlc), if deleting { flag::DELETE } else { 0 }, history::clock_order(hlc)).is_err() {
-            self.record_fault(FaultKind::DiskSpace, "history: cannot grow the history segment — the change is not in the history");
+            self.hist_gap(h, slot, self.hist_not_added(history::pack(hlc)));
         }
     }
 
@@ -860,6 +882,7 @@ impl Engine {
 
     /// 開く道の終わり (WAL の再生と後始末の後、 書き出しの前): きれいに閉じなかった後なら、 宣言した列ごとに cell と集まりの最新を
     /// 突き合わせて揃える ([`Self::reconcile_history`])。 再生や突き合わせが鎖に時刻の戻る entry を足したら繋ぎ直す。
+    /// 抜けの印のある列 (#1131) は、 きれいに閉じた後でも揃え、 書き出してから印を下ろす。
     pub(super) fn settle_history_at_open(&self) {
         self.settle_history_version();
         if !self.hist.any() || self.is_readonly() {
@@ -872,7 +895,7 @@ impl Engine {
             let a = std::time::Instant::now();
             h.catch_up();
             let b = std::time::Instant::now();
-            if repair {
+            if repair || h.gap_since() != 0 {
                 self.reconcile_history(&h);
             }
             let c = std::time::Instant::now();
@@ -883,6 +906,9 @@ impl Engine {
                 } else if let Err(e) = h.rebase() {
                     eprintln!("warning: history of himo {}: heads not stored after relink: {e}", h.hid);
                 }
+            }
+            if let Err(e) = h.close_gap() {
+                eprintln!("warning: history of himo {}: changes missing from the history could not be settled ({e}); history points are refused until they are", h.hid);
             }
             if timing {
                 let ms = |x: std::time::Instant, y: std::time::Instant| (y - x).as_secs_f64() * 1e3;
@@ -899,58 +925,24 @@ impl Engine {
     /// - 死んだ場所: 最後の行の最新の entry に値が残っていれば、 削除の 「遅くとも」 の entry を足す (時刻は tombstone の版数があれば
     ///   それ)
     fn reconcile_history(&self, h: &HistCol) {
-        let hid = h.hid as usize;
         let Some(t) = self.hist_table_of(h.hid) else { return };
-        let has_ver = self.has_cell_version();
-        // (場所, eid, 値, 時刻 (None = 遅くとも), 削除)
-        type Append = (u32, u32, Option<u64>, Option<u64>, bool);
-        let mut appends: Vec<Append> = Vec::new();
-        for slot in 0..self.max_entities() {
-            if !t.contains(slot) {
-                continue;
-            }
-            let live = self.entities.is_live(slot);
-            let eid = if live { self.generations().local(slot) } else { self.last_local_of_slot(slot) };
-            // 前の住人 (今 / 最後の行より前) は消えている: 最新に値が残っていれば削除の 「遅くとも」 を足す (削除の record が再生で
-            // 当たらない像: 場所の使い回しまで届いた本体に、 前の住人の削除の entry だけ届かなかった)。 時刻は次の住人の最初の時刻
-            let res = h.residents(slot);
-            for (i, &(r, v, last, _)) in res.iter().enumerate() {
-                if r == eid || v.is_none() {
-                    continue;
-                }
-                let next_first = i.checked_sub(1).map(|j| res[j].3).filter(|&nf| nf > last);
-                appends.push((slot, r, None, next_first.map(|nf| nf | OBSERVED_AT), true));
-            }
-            let want = if live { self.himos[hid].get_value(slot) } else { None };
-            let Ok(want) = want.map(|raw| self.history_cell(h.hid, raw)).transpose() else {
-                self.record_fault(FaultKind::DiskSpace, "history: cannot reconcile Leaf");
-                continue;
-            };
-            let top = h.latest_value(slot, eid);
-            match top {
-                Some((v, _)) if v == want => continue,
-                None if want.is_none() => continue,
-                _ => {}
-            }
-            if !live {
-                let tomb = self.tombstone_version_of(slot);
-                let at = (tomb != Hlc::ZERO).then(|| history::pack(tomb) | OBSERVED_AT).filter(|&x| top.is_some_and(|(_, tt)| x & !OBSERVED_AT > tt));
-                appends.push((slot, eid, None, at, true));
-                continue;
-            }
-            // 外さずに足すだけ: entry だけ届いた書き込みも手元で在った書き込み。 cell の値を 「遅くとも」 で足す (時刻は cell の版数が
-            // 最新の entry より後ならそれ、 でなければ時計)。 前は cell の版数より新しい entry / cell と同じ値より新しい entry を外していたが、
-            // 書き出しをしない像では cell の版数や値が別の書き込み (使い回しで消した版数・別の住人の値) を指すことがあり、 書き出しの済んだ
-            // entry まで外した
-            let ver = if has_ver { self.version_of(slot, h.hid) } else { Hlc::ZERO };
-            let at = (ver != Hlc::ZERO)
-                .then(|| history::pack(ver))
-                .filter(|&vt| top.is_none_or(|(_, tt)| vt > tt))
-                .map(|vt| vt | OBSERVED_AT);
-            appends.push((slot, eid, want, at, false));
-        }
-        if appends.is_empty() && !h.needs_relink() {
+        // 全部の行を見る: 抜けの印は、 ここで揃えられなかった行だけに残す (途中で抜けたら印は残る)
+        h.begin_heal();
+        if !h.is_sync() && let Err(e) = self.hist_open_column(h.hid) {
+            self.record_fault(FaultKind::SegmentIo, &format!("history: cannot compare the column with its history ({e})"));
+            h.note_gap(0, h.clock()); // どの行かは分からない (`end_heal` を呼ばないので、 次は全部の行を見る)
             return;
+        }
+        let mut left = Vec::new();
+        let mut appends: Vec<HistAppend> = Vec::new();
+        for slot in 0..self.max_entities() {
+            if t.contains(slot) && self.hist_differences(h, slot, &mut appends).is_err() {
+                self.record_fault(FaultKind::DiskSpace, "history: cannot reconcile Leaf");
+                left.push(slot);
+            }
+        }
+        for slot in left {
+            self.hist_gap(h, slot, h.clock());
         }
         if h.needs_relink() {
             if let Err(e) = h.relink(|eid| self.generations().split(eid).0) {
@@ -971,9 +963,120 @@ impl Engine {
             if deleting {
                 extra |= flag::DELETE;
             }
-            let _ = h.note_raw(slot, eid, value, time, extra);
+            if h.note_raw(slot, eid, value, time, extra).is_err() {
+                self.hist_gap(h, slot, self.hist_not_added(time));
+            }
         }
         h.catch_up();
+        h.end_heal(&[]);
+    }
+
+    /// 紐 `hid` の列を開く: 初めて触る読みは開けないと panic する (#534) ので、 揃える前に開いてみる。
+    fn hist_open_column(&self, hid: u16) -> io::Result<()> {
+        self.himos[hid as usize].ensure_loaded()?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Backing::Segments(set) = &self.backing {
+            set.try_segment(crate::segments::SegmentKind::Ver(u32::from(hid)))?;
+        }
+        Ok(())
+    }
+
+    /// 場所 `slot` の cell と履歴の最新の違いを、 足す entry にして `appends` に積む ([`Self::reconcile_history`] の 1 行分)。
+    fn hist_differences(&self, h: &HistCol, slot: u32, appends: &mut Vec<HistAppend>) -> io::Result<()> {
+        let hid = h.hid as usize;
+        let has_ver = self.has_cell_version();
+        let live = self.entities.is_live(slot);
+        let eid = if live { self.generations().local(slot) } else { self.last_local_of_slot(slot) };
+        // 前の住人 (今 / 最後の行より前) は消えている: 最新に値が残っていれば削除の 「遅くとも」 を足す (削除の record が再生で
+        // 当たらない像: 場所の使い回しまで届いた本体に、 前の住人の削除の entry だけ届かなかった)。 時刻は次の住人の最初の時刻
+        let res = h.residents(slot);
+        for (i, &(r, v, last, _)) in res.iter().enumerate() {
+            if r == eid || v.is_none() {
+                continue;
+            }
+            let next_first = i.checked_sub(1).map(|j| res[j].3).filter(|&nf| nf > last);
+            appends.push((slot, r, None, next_first.map(|nf| nf | OBSERVED_AT), true));
+        }
+        let want = if live { self.himos[hid].get_value(slot) } else { None };
+        let want = want.map(|raw| self.history_cell(h.hid, raw)).transpose()?;
+        let top = h.latest_value(slot, eid);
+        match top {
+            Some((v, _)) if v == want => return Ok(()),
+            None if want.is_none() => return Ok(()),
+            _ => {}
+        }
+        if !live {
+            let tomb = self.tombstone_version_of(slot);
+            let at = (tomb != Hlc::ZERO).then(|| history::pack(tomb) | OBSERVED_AT).filter(|&x| top.is_some_and(|(_, tt)| x & !OBSERVED_AT > tt));
+            appends.push((slot, eid, None, at, true));
+            return Ok(());
+        }
+        // 外さずに足すだけ: entry だけ届いた書き込みも手元で在った書き込み。 cell の値を 「遅くとも」 で足す (時刻は cell の版数が
+        // 最新の entry より後ならそれ、 でなければ時計)。 前は cell の版数より新しい entry / cell と同じ値より新しい entry を外していたが、
+        // 書き出しをしない像では cell の版数や値が別の書き込み (使い回しで消した版数・別の住人の値) を指すことがあり、 書き出しの済んだ
+        // entry まで外した
+        let ver = if has_ver { self.version_of(slot, h.hid) } else { Hlc::ZERO };
+        let at = (ver != Hlc::ZERO)
+            .then(|| history::pack(ver))
+            .filter(|&vt| top.is_none_or(|(_, tt)| vt > tt))
+            .map(|vt| vt | OBSERVED_AT);
+        appends.push((slot, eid, want, at, false));
+        Ok(())
+    }
+
+    /// 抜けの印のある列 (#1131) を開き直さずに揃える ([`Self::history_point`] から、 宣言の lock の下)。 書き手は止めない: 抜けた行を
+    /// 1 つずつ、 待たずに握れた時だけ握り、 cell と違えば今の値を 「遅くとも」 で足す (時刻は今: 確定の線より前の答えを変えない)。
+    /// 全部揃ったら書き出して印を下ろす。
+    fn heal_history(&self, h: &HistCol) -> Result<(), HistoryPointError> {
+        let Some(t) = self.hist_table_of(h.hid) else { return Err(HistoryPointError::Unavailable) };
+        self.hist_open_column(h.hid).map_err(|_| HistoryPointError::Unavailable)?;
+        let slots = h.begin_heal().unwrap_or_else(|| (0..self.max_entities()).filter(|&s| t.contains(s)).collect());
+        let mut left = Vec::new();
+        let mut result = Ok(());
+        for (i, &slot) in slots.iter().enumerate() {
+            let Some(_row) = (0..64).find_map(|_| {
+                let row = self.row_locks.try_write(slot);
+                if row.is_none() {
+                    std::thread::yield_now();
+                }
+                row
+            }) else {
+                left.push(slot);
+                result = Err(HistoryPointError::Busy);
+                continue;
+            };
+            h.begin_write();
+            let healed = self.heal_history_slot(h, slot);
+            h.end_write();
+            if healed.is_err() {
+                // まだ空きが無い: 残りも試さない
+                left.extend_from_slice(&slots[i..]);
+                result = Err(HistoryPointError::Unavailable);
+                break;
+            }
+        }
+        h.end_heal(&left);
+        result?;
+        match h.close_gap() {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(HistoryPointError::Busy),
+            Err(_) => Err(HistoryPointError::Unavailable),
+        }
+    }
+
+    fn heal_history_slot(&self, h: &HistCol, slot: u32) -> io::Result<()> {
+        let mut appends = Vec::new();
+        self.hist_differences(h, slot, &mut appends)?;
+        for (slot, eid, value, _, deleting) in appends {
+            let time = h.tick().max(history::pack(Hlc { wall: now_ms(), logical: 0, peer: 0 }));
+            // 後の本当の書き込みの時刻がこれより前にならないように (`hist_note` と同じ)
+            h.advance_clock(time);
+            if let Some(w) = self.oplog.as_ref() {
+                w.observe_hlc(history::unpack(time));
+            }
+            h.note_raw(slot, eid, value, time, flag::OBSERVED | if deleting { flag::DELETE } else { 0 })?;
+        }
+        Ok(())
     }
 
     /// WAL を付ける時 (`spawn_consumer_with_oplog`): WAL の時計を、 宣言した列の時計 (見た最大の時刻) より先へ進める。
@@ -1139,6 +1242,13 @@ impl Engine {
         Ok((h.section_entries(), h.boundary()))
     }
 
+    /// 列 `himo` の抜け (試験・調べ用): (まだ揃えていない抜けの一番早い時刻 (0 = 無い), 揃え終えた抜けの区間)。
+    #[doc(hidden)]
+    pub fn history_gap(&self, himo: &str) -> Result<(u64, Option<(u64, u64)>), HistError> {
+        let h = self.hist_col(himo)?;
+        Ok((h.gap_since(), h.healed_gap()))
+    }
+
     /// heads に予約した場所の数 (2^32 = 全部。 小さければ OS が大きな予約を断って予約し直した)。
     #[doc(hidden)]
     pub fn history_heads_reserved(&self, himo: &str) -> Result<u64, HistError> {
@@ -1182,6 +1292,12 @@ impl Engine {
     ///
     /// 控えを外に渡す前に DB を書き出すこと。控えは DB の書き出しも履歴の保護もしない。
     /// 同じ宣言のまま履歴を残し、元の行番号を使う。同期する DB は別の時刻の変更が後から入るので対象外。
+    ///
+    /// 空き不足などで、cell は書けたのに履歴に入らなかった変更がある列を選ぶと、まず抜けた行の今の値を
+    /// 「遅くともこの時刻」の変更として足し、書き出してから控える (書き手は止めない)。まだ足せなければ
+    /// [`HistoryPointError::Unavailable`]。印は DB に残るので開き直しても忘れず、書き手で開く時にも揃える。
+    /// 他の列や表の書き込みの失敗では断らない。揃えた後も、抜けていた間の時刻の読みは入らなかった変更を含まない。
+    /// 0.43 以前の書き手が抜かした変更には印が無く、分からない。
     pub fn history_point(&self, himos: &[&str]) -> Result<HistoryPoint, HistoryPointError> {
         if self.is_readonly() || self.is_replica() || self.hist_sync() {
             return Err(HistoryPointError::Unsupported);
@@ -1189,11 +1305,10 @@ impl Engine {
         let _decl = self.hist.decl_lock.lock().unwrap_or_else(|p| p.into_inner());
         let mut cols = himos.iter().map(|name| self.hist_col(name)).collect::<Result<Vec<_>, _>>()?;
         cols.sort_unstable_by_key(|h| h.hid);
-        let point = HistoryPoint::capture(&cols)?;
-        if self.fault_count(FaultKind::DiskSpace) != 0 {
-            return Err(HistoryPointError::Unavailable);
+        for h in cols.iter().filter(|h| h.gap_since() != 0) {
+            self.heal_history(h)?;
         }
-        Ok(point)
+        HistoryPoint::capture(&cols)
     }
 
     /// [`Self::history_point`] で控えた時点の値。削除前の行も元の eid で読める。
@@ -1522,5 +1637,70 @@ mod wal_history_boundary {
     #[test]
     fn ordinary_tick_does_not_advance_to_another_millisecond() {
         check_boundary("middle", false);
+    }
+}
+
+#[cfg(test)]
+mod gap_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// #1131: 印だけが変わっても、 次の書き出しがその列を飛ばさない (`write_out_history` は `has_dirty` の列だけを書く)。
+    #[test]
+    fn a_mark_alone_makes_the_column_dirty() {
+        let dir = std::env::temp_dir().join(format!("enchu-gap-dirty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut e = Engine::create_with_capacity(dir.to_str().unwrap(), 4096).unwrap();
+        e.define_table("t", 8).unwrap();
+        e.define_himo_in("t", "x", ValueType::Number, 0).unwrap();
+        e.persist_tables().unwrap();
+        e.declare_history("t.x").unwrap();
+        e.flush_clean().unwrap();
+        drop(e);
+        let e = Engine::open(dir.to_str().unwrap()).unwrap();
+        let h = e.hist.get(e.himo_id("t.x").unwrap()).unwrap();
+        assert!(!h.has_dirty(), "前提: 開き直した直後は書き出すものが無い");
+        h.note_gap(0, 7);
+        assert!(h.has_dirty());
+        drop(e);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #1131: 書き手が inflight から出た時には、 抜けの印がもう立っている (控える側は、 書き手の居ない事を見た後に印を読む)。
+    #[test]
+    fn a_gap_is_marked_before_the_writer_leaves() {
+        for wal in [false, true] {
+            let dir = std::env::temp_dir().join(format!("enchu-gap-order-{wal}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut e = Engine::create_with_capacity(dir.to_str().unwrap(), 4096).unwrap();
+            e.define_table("t", 8).unwrap();
+            e.define_himo_in("t", "x", ValueType::Number, 0).unwrap();
+            e.persist_tables().unwrap();
+            e.declare_history_with_sections("t.x", 4).unwrap();
+            let e = if wal { Engine::concurrentize_with_oplog(e, 1 << 20).unwrap() } else { Engine::concurrentize(e) };
+            let r = e.entity_in("t").unwrap();
+            let id = e.himo_id("t.x").unwrap();
+            for i in 0..16u32 {
+                e.tie_to(r, "t.x", i);
+            }
+            std::fs::create_dir(dir.join(format!("hist/{id:04}.000001.sec"))).unwrap();
+            let h = e.hist.get(id).unwrap();
+            let seen = std::sync::Arc::new(AtomicU64::new(u64::MAX));
+            let s = seen.clone();
+            *h.test_after_write.lock().unwrap() = Some(Box::new(move |h: &HistCol| s.store(h.gap_since(), Ordering::SeqCst)));
+            e.tie_to(r, "t.x", 16u32);
+            assert_eq!(e.history(r, "t.x").unwrap().len(), 16, "前提: 本当に抜けた");
+            let marked = seen.swap(u64::MAX, Ordering::SeqCst);
+            assert!(marked != 0 && marked != u64::MAX, "書き込み: 出た後に印が無い (wal {wal})");
+            // 外す道も同じ: 印を下ろした所から
+            h.put_gap_for_test(0);
+            e.untie(r, "t.x");
+            let marked = seen.swap(u64::MAX, Ordering::SeqCst);
+            assert!(marked != 0 && marked != u64::MAX, "外し: 出た後に印が無い (wal {wal})");
+            *h.test_after_write.lock().unwrap() = None;
+            std::fs::remove_dir(dir.join(format!("hist/{id:04}.000001.sec"))).unwrap();
+            drop(e);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
