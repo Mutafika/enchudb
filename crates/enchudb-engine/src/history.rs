@@ -946,6 +946,11 @@ pub struct HistCol {
     trim_done: AtomicU64,
     /// 古い区間を捨てる走査が止まった区間 (残した最初の区間) の時刻の最大。 線がそこへ届くまで捨て直さない (区間を毎回なめない)
     trim_block: AtomicU64,
+    /// 抜けた行。 印 (`H_GAP`) を立てる / 下ろすのもこの lock の下 (揃えている間に立った印を消さない)
+    gap: Mutex<GapSlots>,
+    /// 試験用: 書き手が inflight から出た直後に呼ぶ
+    #[cfg(test)]
+    pub(crate) test_after_write: TestHook,
 }
 
 /// header の欄 (0.40.0 では 0): 全 peer が受け取り済みの線 / 古い履歴を捨てる求め / 取り直しで進めた始まり (どれも `pack` した時刻)。
@@ -958,6 +963,20 @@ const H_ORDER_THROUGH: usize = 152;
 // ローカルの履歴の控え。初めて控えた時にだけ宣言を識別する番号を作る。
 const H_POINT_ID: usize = 160;
 const H_POINT_TOP: usize = 168;
+// ローカルの列の抜け (#1131): cell は変わったのに履歴に足せなかった一番早い時刻。 0 = 抜けていない (0.43 以前も 0。 0.40〜0.43 の
+// 書き手はこの先を読み書きしないので、 立てた印は残る)。
+const H_GAP: usize = 176;
+// 揃え終えた抜けの区間 [最初に抜けた時刻, 揃えた時刻]。 何度も抜けたら全部を覆う 1 つの区間。 今は読みの答えに使わない。
+const H_GAP_FROM: usize = 184;
+const H_GAP_TO: usize = 192;
+
+/// 抜けた行 ([`HistCol::note_gap`]): 開き直さずに揃える時に見る場所。
+#[derive(Default)]
+struct GapSlots {
+    slots: DirtySlots,
+    /// どの行が抜けたか分からない (前の session の印 / 揃えている途中): 表の全部の行を見る
+    all: bool,
+}
 
 impl Drop for HistCol {
     fn drop(&mut self) {
@@ -1671,6 +1690,8 @@ impl HistCol {
         }
         let trim = Trimmed::load(&base_path(dir, hid), hid)?;
         let c = HistCol::new(dir, hid, meta, shift, heads, horizon, readonly);
+        // 前の session の抜け: どの行かは残していない
+        c.gap.lock().unwrap_or_else(|p| p.into_inner()).all = c.gap_since() != 0;
         // 0.40.0 の header では 0 (sync しない列の欄)
         let restart = c.meta_u64(H_RESTART);
         c.line.store(c.meta_u64(H_LINE), Ordering::Relaxed);
@@ -1823,6 +1844,9 @@ impl HistCol {
             trim_req: AtomicU64::new(0),
             trim_done: AtomicU64::new(0),
             trim_block: AtomicU64::new(0),
+            gap: Mutex::new(GapSlots::default()),
+            #[cfg(test)]
+            test_after_write: Mutex::new(None),
         }
     }
 
@@ -2028,6 +2052,84 @@ impl HistCol {
     /// 書きかけを終える (cell を書いた後)。 確定の線は動かさない (読み手が [`Self::settled`] で進める)。
     pub fn end_write(&self) {
         self.inflight[stripe()].fetch_sub(1, Ordering::AcqRel);
+        #[cfg(test)]
+        if let Some(f) = self.test_after_write.lock().unwrap().as_ref() {
+            f(self);
+        }
+    }
+
+    /// 履歴に抜けがあれば、 一番早い抜けの時刻 (0 = 無い)。 書き手の居ない事 (`inflight`) を見た後に読めば、 出た書き手の抜けは必ず見える。
+    pub fn gap_since(&self) -> u64 {
+        self.meta_u64(H_GAP)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn put_gap_for_test(&self, time: u64) {
+        self.put_meta_u64(H_GAP, time);
+    }
+
+    /// 揃え終えた抜けの区間 (最初に抜けた時刻, 揃えた時刻)。 無ければ None。
+    pub fn healed_gap(&self) -> Option<(u64, u64)> {
+        let to = self.meta_u64(H_GAP_TO);
+        (to != 0).then(|| (self.meta_u64(H_GAP_FROM), to))
+    }
+
+    /// 場所 `slot` の cell は変わったのに、 時刻 `time` の entry を足せなかった (#1131)。 書き手は inflight から出る前に呼ぶ。
+    /// header に置くので、 checkpoint を進める前の書き出し ([`Self::write_out`]) で disk に届く。
+    #[cold]
+    pub(crate) fn note_gap(&self, slot: u32, time: u64) {
+        let mut g = self.gap.lock().unwrap_or_else(|p| p.into_inner());
+        g.slots.insert(slot);
+        let (old, time) = (self.gap_since(), time.max(1));
+        if old == 0 || time < old {
+            self.put_meta_u64(H_GAP, time);
+        }
+    }
+
+    /// 揃え始める: 見る場所を取り出す (None = 表の全部の行)。 [`Self::end_heal`] まで [`Self::close_gap`] は印を下ろさない。
+    pub(crate) fn begin_heal(&self) -> Option<Vec<u32>> {
+        let mut g = self.gap.lock().unwrap_or_else(|p| p.into_inner());
+        let slots = g.slots.take();
+        (!std::mem::replace(&mut g.all, true)).then_some(slots)
+    }
+
+    /// 揃え終わる: `left` は揃えられなかった場所。
+    pub(crate) fn end_heal(&self, left: &[u32]) {
+        let mut g = self.gap.lock().unwrap_or_else(|p| p.into_inner());
+        g.all = false;
+        for &s in left {
+            g.slots.insert(s);
+        }
+    }
+
+    /// 揃え終えていれば、 足した entry を書き出してから印を下ろす。 まだ揃っていない場所があれば何も下ろさず false。
+    pub(crate) fn close_gap(&self) -> io::Result<bool> {
+        let aligned = |g: &GapSlots| !g.all && g.slots.n == 0 && !self.heads_stale();
+        if self.gap_since() == 0 {
+            return Ok(true);
+        }
+        if !aligned(&self.gap.lock().unwrap_or_else(|p| p.into_inner())) {
+            return Ok(false);
+        }
+        enchudb_oplog::io_point("history.gap.entries")?;
+        self.write_out(false)?;
+        // 揃える時に作った区間の file の名前も届かせる
+        crate::db_files::sync_dir(&self.dir.join("hist"))?;
+        enchudb_oplog::io_point("history.gap.clear")?;
+        {
+            let g = self.gap.lock().unwrap_or_else(|p| p.into_inner());
+            if !aligned(&g) {
+                return Ok(false); // 書き出している間にまた抜けた
+            }
+            let since = self.gap_since();
+            let from = self.healed_gap().map_or(since, |(f, _)| f.min(since));
+            self.put_meta_u64(H_GAP_FROM, from);
+            self.put_meta_u64(H_GAP_TO, self.clock().max(since));
+            self.put_meta_u64(H_GAP, 0);
+        }
+        enchudb_oplog::io_point("history.gap.header")?;
+        self.meta.flush(0, HEADER)?;
+        Ok(true)
     }
 
     /// 確定の線 (この時刻以下の時点の読みは後から変わらない)。 末尾を繋いで時計 `t0` を読んでから書きかけを数え、 無ければ `t0` まで
@@ -2268,7 +2370,13 @@ impl HistCol {
             // 前に使った区間がまだ外れていない (捨てる途中)
             return Err(io::Error::new(io::ErrorKind::StorageFull, "hist: too many sections kept (drop old history)"));
         }
-        let m = SegmentMap::create(&section_path(&self.dir, self.hid, k), self.sec_bytes(), (64 * ENTRY).min(self.sec_bytes()))?;
+        let path = section_path(&self.dir, self.hid, k);
+        let m = SegmentMap::create(&path, self.sec_bytes(), (64 * ENTRY).min(self.sec_bytes())).inspect_err(|e| {
+            // 作った後に伸ばせない / 貼れない: 空の file を残すと、 この区間の残りの書き込みが全部 「もう在る」 で失敗し続ける
+            if e.kind() != io::ErrorKind::AlreadyExists {
+                let _ = remove_released(&path);
+            }
+        })?;
         self.put_sec(k, m);
         Ok(self.sec(k).expect("section"))
     }
@@ -2864,8 +2972,9 @@ impl HistCol {
                     return done;
                 }
                 // lock の外で書き終わるのを待つ (書き手は場所を取ってから cell を書くまでの間に lock を取らない)
+                // 待つ間に別の者がこの穴を繋ぎ越えると、 穴の控えも捨てられる ([`Self::forget_holes`]): 繋いだ所も見る
                 let mut spins = 0u32;
-                while self.valid(i).is_none() && !self.is_hole(i) {
+                while self.valid(i).is_none() && !self.is_hole(i) && self.linked_upto.load(Ordering::Acquire) <= i {
                     spins += 1;
                     if spins < 64 {
                         std::hint::spin_loop();
@@ -5611,6 +5720,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    /// 書き終わりを待っている間に、 別の者がその場所を穴として繋ぎ越えても (控えも捨てられる) 待ち続けない。
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_waiting_linker_notices_a_hole_someone_else_passed() {
+        let d = tmp("passed-hole");
+        let c = std::sync::Arc::new(HistCol::create(&d, 1, 10, 64).unwrap());
+        c.note_raw(0, 0, Some(1), 11, 0).unwrap();
+        let idx = c.len.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiting = c.clone();
+        std::thread::spawn(move || {
+            waiting.catch_up();
+            let _ = tx.send(());
+        });
+        // 書きかけの手前まで繋いで待ちに入った
+        while c.linked_upto() < idx {
+            std::thread::yield_now();
+        }
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(50)).is_err(), "前提: 待っている");
+        {
+            // 穴の控えを見せずに、 控えて繋ぎ越えた後の形にする
+            let _one = c.apply_lock.lock().unwrap();
+            c.linked_upto.store(idx + 1, Ordering::Release);
+        }
+        rx.recv_timeout(std::time::Duration::from_secs(10)).expect("繋ぎ越えた場所を待ち続けた");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

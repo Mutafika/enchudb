@@ -7482,6 +7482,10 @@ impl<'a> Table<'a> {
     /// どの列にも `.history()` が必要。書き込みと重なり全列の位置を確かめられなければ
     /// `TemporalError::Point(HistoryPointError::Busy)` を返すので再試行できる。
     ///
+    /// 空き不足などで、値は変わったのに履歴に入らなかった変更が選んだ列にあれば、先にその行を今の値に
+    /// 揃えてから控える。まだ揃えられなければ `HistoryPointError::Unavailable` で、空きが戻った後に
+    /// 呼び直せばよい (開き直しは要らない)。選んでいない列や別の表の失敗では断らない。
+    ///
     /// 複数の書き込みを一括で確定する機能はない。DB を書き出してから控えを保存し、
     /// 同じ DB で同じ宣言と履歴を残して使う。同期する DB では使えない。
     pub fn history_point(&self, columns: &[&str]) -> Result<HistoryPoint, TemporalError> {

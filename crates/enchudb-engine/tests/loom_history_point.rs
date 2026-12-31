@@ -1,6 +1,10 @@
 //! A small model for HistoryPoint::capture. A writer can take its time before a second
 //! writer and still be the last to append. A successful point must never omit an earlier
 //! clock value. The integration test history_points runs the production implementation.
+//!
+//! The gap models (#1131) cover a writer whose cell changed but whose history entry could
+//! not be stored: the column's mark is raised before the writer leaves, the capture reads
+//! it after seeing no writer, and settling a gap never clears a mark raised meanwhile.
 #![cfg(loom)]
 
 use loom::sync::Arc;
@@ -115,4 +119,103 @@ fn collecting_both_lengths_twice_cannot_split_them_backwards() {
         }
         worker.join().unwrap();
     });
+}
+
+/// `mark_first`: the writer raises the mark before it leaves. `read_last`: the capture
+/// reads the mark after it has seen that no writer is inside.
+fn gap_model(paused: bool, mark_first: bool, read_last: bool) {
+    loom::model(move || {
+        let col = Arc::new(Column::default());
+        let shared = Arc::new([AtomicU32::new(0), AtomicU32::new(0)]);
+        let writer = {
+            let (c, s) = (col.clone(), shared.clone());
+            thread::spawn(move || {
+                let [cell, gap] = &*s;
+                if c.writers.fetch_add(1, AcqRel) & PAUSE != 0 {
+                    c.writers.fetch_sub(1, AcqRel);
+                    return;
+                }
+                // The history entry could not be stored, the cell changes anyway.
+                cell.store(1, Release);
+                if mark_first {
+                    gap.store(1, Release);
+                    c.writers.fetch_sub(1, AcqRel);
+                } else {
+                    c.writers.fetch_sub(1, AcqRel);
+                    gap.store(1, Release);
+                }
+            })
+        };
+        let [cell, gap] = &*shared;
+        let changed = cell.load(Acquire) == 1;
+        let early = gap.load(Acquire);
+        let point = col.collect(paused, true);
+        let mark = if read_last { gap.load(Acquire) } else { early };
+        if changed && point.is_some() {
+            assert_eq!(mark, 1, "a point misses a finished change");
+        }
+        writer.join().unwrap();
+    });
+}
+
+#[test]
+fn a_point_after_a_missing_change_is_refused() {
+    gap_model(false, true, true);
+    gap_model(true, true, true);
+}
+
+#[test]
+#[should_panic(expected = "a point misses a finished change")]
+fn a_mark_raised_after_leaving_is_missed() {
+    gap_model(false, false, true);
+}
+
+#[test]
+#[should_panic(expected = "a point misses a finished change")]
+fn a_mark_read_before_the_writers_is_missed() {
+    gap_model(false, true, false);
+}
+
+/// Settling takes the rows, aligns each under its row lock, and clears the mark only if no
+/// row was added meanwhile. `recheck` = false clears it unconditionally.
+fn settle_model(recheck: bool) {
+    use loom::sync::Mutex;
+    loom::model(move || {
+        // (cell, history) under the row lock, (missing rows, mark) under the gap lock.
+        let state = Arc::new((Mutex::new((1u32, 0u32)), Mutex::new((1u32, true))));
+        let writer = {
+            let s = state.clone();
+            thread::spawn(move || {
+                let mut row = s.0.lock().unwrap();
+                row.0 = 2;
+                let mut gap = s.1.lock().unwrap();
+                *gap = (gap.0 + 1, true);
+            })
+        };
+        let rows = std::mem::take(&mut state.1.lock().unwrap().0);
+        if rows != 0 {
+            let mut row = state.0.lock().unwrap();
+            row.1 = row.0;
+        }
+        {
+            let mut gap = state.1.lock().unwrap();
+            if !recheck || gap.0 == 0 {
+                gap.1 = false;
+            }
+        }
+        writer.join().unwrap();
+        let row = state.0.lock().unwrap();
+        assert!(state.1.lock().unwrap().1 || row.0 == row.1, "a gap was forgotten");
+    });
+}
+
+#[test]
+fn settling_keeps_a_mark_raised_meanwhile() {
+    settle_model(true);
+}
+
+#[test]
+#[should_panic(expected = "a gap was forgotten")]
+fn clearing_without_a_recheck_forgets_a_gap() {
+    settle_model(false);
 }
