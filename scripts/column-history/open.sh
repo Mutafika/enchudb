@@ -27,7 +27,7 @@ for v in base this; do
   cp "$here/scripts/column-history/open_hist.rs" "$work/$v/src/main.rs"
   cp "$here/Cargo.lock" "$work/$v/Cargo.lock"
   printf '[package]\nname = "open_hist"\nversion = "0.0.0"\nedition = "2024"\n[dependencies]\nenchudb-engine = { path = "%s/crates/enchudb-engine" }\n[workspace]\n' "$tree" > "$work/$v/Cargo.toml"
-  (cd "$work/$v" && CARGO_TARGET_DIR="$work/$v/target" cargo build -q --release)
+  (cd "$work/$v" && CARGO_TARGET_DIR="$work/$v/target" cargo build -q --release 2> "$work/$v.log") || { cat "$work/$v.log" >&2; exit 1; }
   cp "$work/$v/target/release/open_hist" "$work/$v.bin"
 done
 
