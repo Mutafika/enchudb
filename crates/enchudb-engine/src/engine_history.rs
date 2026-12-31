@@ -1297,7 +1297,7 @@ impl Engine {
     /// 「遅くともこの時刻」の変更として足し、書き出してから控える (書き手は止めない)。まだ足せなければ
     /// [`HistoryPointError::Unavailable`]。印は DB に残るので開き直しても忘れず、書き手で開く時にも揃える。
     /// 他の列や表の書き込みの失敗では断らない。揃えた後も、抜けていた間の時刻の読みは入らなかった変更を含まない。
-    /// 0.43 以前の書き手が抜かした変更には印が無く、分からない。
+    /// 0.43.0 以前の書き手が抜かした変更には印が無く、分からない。
     pub fn history_point(&self, himos: &[&str]) -> Result<HistoryPoint, HistoryPointError> {
         if self.is_readonly() || self.is_replica() || self.hist_sync() {
             return Err(HistoryPointError::Unsupported);
