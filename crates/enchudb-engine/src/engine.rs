@@ -40549,6 +40549,7 @@ impl Engine {
         // #731: 再生の間は、 消す道 (`live_free`) が場所の世代を上げない (record の世代で上げる)
         self.generations().replaying.store(true, std::sync::atomic::Ordering::Relaxed);
         self.apply_oplog_op_inner(op, hlc, author, replay);
+        self.hist.replay_row.store(crate::history::NO_ROW, std::sync::atomic::Ordering::Relaxed);
         self.generations().replaying.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -40909,6 +40910,7 @@ impl Engine {
             DecodedOp::Untie { eid, himo_id } => {
                 let hid = *himo_id as usize;
                 let Some(local) = self.replay_slot(*eid, false) else { return };
+                self.hist.replay_row.store(enchudb_oplog::eid_local(*eid), std::sync::atomic::Ordering::Relaxed);
                 if hid < self.himos.len() {
                     self.clear_cell_local(local, *himo_id, hlc);
                     self.hist_replayed(local, enchudb_oplog::eid_local(*eid), hid, None, hlc, false);
@@ -40919,6 +40921,7 @@ impl Engine {
                 // 本体が落ちる (`apply_delete_local`)。 旧実装は同値 HLC を
                 // `set_tombstone_local` で弾いて本体を残していた。
                 let Some(local) = self.replay_slot(*eid, false) else { return };
+                self.hist.replay_row.store(enchudb_oplog::eid_local(*eid), std::sync::atomic::Ordering::Relaxed);
                 self.apply_delete_local(local, hlc);
                 // 履歴: 本体の cell が先に落ちていた像でも削除は在った (宣言した列ごとに、 値が残っていれば 「消えた」 を足す)
                 for h in self.hist.declared() {
@@ -47927,6 +47930,51 @@ mod tests {
         let now = u64::from(vids.vids[&1000]);
         let h: Vec<Option<u64>> = eng.history(e, "t.g").unwrap().iter().map(|c| c.value).collect();
         assert_eq!(h, vec![Some(now)], "前の番号の entry が残った");
+        drop(eng);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #1093: 生きている行の履歴は、 削除の後ろに書き込みが並んでいても、 開く時に外さない。 0.43.4 以前は、 落ちた後の再生が前の住人の
+    /// 削除を今の住人の履歴の頭に足した (ここでは `hist_replayed` で置く)。 消えている行なら外す。
+    #[test]
+    fn opening_keeps_the_versions_of_a_live_row_behind_a_stray_delete() {
+        let dir = tmp("hist_live_row_stray_delete");
+        let mut eng = Engine::create_growable(&dir).unwrap();
+        eng.define_table("t", 64).unwrap();
+        eng.define_himo_in("t", "v", ValueType::Number, 0).unwrap();
+        eng.enable_sync_tables().unwrap();
+        eng.persist_tables().unwrap();
+        let hid = eng.himo_id("t.v").unwrap();
+        assert_eq!(eng.declare_history("t.v"), Ok(true));
+        let eng = Engine::concurrentize_with_oplog(eng, 1 << 20).unwrap();
+        let (live, gone) = (eng.entity_in("t").unwrap(), eng.entity_in("t").unwrap());
+        for e in [live, gone] {
+            let early = eng.mint_local_hlc();
+            eng.hist_replayed(eng.slot_unchecked(e), enchudb_oplog::eid_local(e), hid, None, early, true);
+            for v in [1, 2] {
+                eng.tie_to(e, "t.v", v);
+            }
+        }
+        eng.delete(gone);
+        let versions = |eng: &Engine, e| eng.history(e, "t.v").unwrap().iter().map(|c| (c.value, c.deleted)).collect::<Vec<_>>();
+        let stray = [(None, true), (Some(1), false), (Some(2), false)];
+        assert_eq!(versions(&eng, live), stray, "前提");
+        assert_eq!(versions(&eng, gone).len(), 4, "前提");
+        eng.oplog_sync().unwrap();
+        drop(eng);
+        // heads を失った像: 開く時に全部を繋ぎ直す
+        let mut lost = 0;
+        for f in std::fs::read_dir(std::path::Path::new(&dir).join("hist")).unwrap() {
+            let f = f.unwrap();
+            if f.file_name().to_string_lossy().contains(".head") {
+                std::fs::remove_file(f.path()).unwrap();
+                lost += 1;
+            }
+        }
+        assert!(lost > 0, "前提: heads の file がある");
+        let eng = Engine::open_concurrent_with_oplog(&dir, 1 << 20).unwrap();
+        assert_eq!(versions(&eng, live), stray, "生きた行の版を外した");
+        assert_eq!(versions(&eng, gone), [(None, true), (None, true)], "消えた行の、 最初の削除より後の書き込み");
         drop(eng);
         let _ = std::fs::remove_dir_all(&dir);
     }
