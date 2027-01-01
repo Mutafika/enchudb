@@ -5,6 +5,7 @@ use enchudb_engine::{
     db_files::{sync_dir, write_atomic_if_changed},
     engine::copy_db_dir,
 };
+use enchudb_oplog::filelock::LockFile;
 use std::{
     fs::{self, File},
     io,
@@ -54,7 +55,9 @@ impl TransactionalDatabase {
     pub fn create(root: impl AsRef<Path>, max_entities: u32) -> Result<Self, SchemaError> {
         fs::create_dir(root.as_ref()).map_err(io_error)?;
         let root = fs::canonicalize(root).map_err(io_error)?;
-        let lock = File::create_new(root.join("LOCK")).map_err(io_error)?;
+        let lock = File::create_new(root.join("LOCK"))
+            .map(LockFile::new)
+            .map_err(io_error)?;
         lock.lock().map_err(io_error)?;
         let store = Self { root };
         let db =
@@ -73,11 +76,12 @@ impl TransactionalDatabase {
         Ok(store)
     }
 
-    fn lock(&self, write: bool) -> Result<File, SchemaError> {
+    fn lock(&self, write: bool) -> Result<LockFile, SchemaError> {
         let f = File::options()
             .read(true)
             .write(write)
             .open(self.root.join("LOCK"))
+            .map(LockFile::new)
             .map_err(io_error)?;
         if write {
             f.lock()

@@ -3,6 +3,19 @@
 EnchuDB の主要 release ごとの変更を時系列で記録。 0.x 段階につき **semver 厳密
 ではない**が、 patch (z) は非 breaking、 minor (y) は API/format 変更を含む方針。
 
+## 0.43.3 — 2027-01-01
+
+書き手を閉じた時の lock の外し方の直し。子 process を起こさないアプリには関係しない。
+
+### Fixed
+
+- 書き手を閉じた直後の `open_immutable` が、書き手はもう居ないのに「書き手が居る」と断る事があった (#1141)。同じ process の別の
+  thread が子 process を起こすと、子は exec するまで lock file の fd の写しを持ち、閉じただけでは lock が外れなかった。閉じる時に
+  lock を明示して外す。
+  - 次の書き手と、`TransactionalDatabase` の書き込みの後の読み書きも、子が exec するまで (exec しない fork なら終わるまで) 待っていた。
+    これも待たなくなる。
+  - データと file の形には関係しない。
+
 ## 0.43.2 — 2027-01-01
 
 同期する DB の列の履歴 (`.history()`) の直し。履歴を宣言していない DB と、同期しない DB には関係しない。

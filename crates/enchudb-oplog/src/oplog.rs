@@ -1405,8 +1405,9 @@ impl Drop for OpLogLockGuard<'_> {
 }
 
 pub struct OpLog {
+    /// 開いている間の lock ([`OpLog::lock_session`]) を、 落とす時に外す (#1141)。
     #[cfg(not(target_arch = "wasm32"))]
-    _file: File,
+    _file: crate::filelock::LockFile,
     #[cfg(not(target_arch = "wasm32"))]
     mmap: MmapMut,
     #[cfg(target_arch = "wasm32")]
@@ -2040,7 +2041,7 @@ impl OpLog {
     ) -> Self {
         Self {
             #[cfg(not(target_arch = "wasm32"))]
-            _file: file,
+            _file: crate::filelock::LockFile::new(file),
             #[cfg(not(target_arch = "wasm32"))]
             mmap,
             #[cfg(target_arch = "wasm32")]
@@ -4927,7 +4928,7 @@ impl OpLog {
         Ok(OpLogLockGuard { file: Some(&self._file) })
     }
 
-    /// この OpLog を開いている間、 WAL の flock を持ちっぱなしにする (閉じると OS が外す)。 以後の append は record ごとに
+    /// この OpLog を開いている間、 WAL の flock を持ちっぱなしにする (閉じる時に外す)。 以後の append は record ごとに
     /// flock を取らない (system call 2 回を省く)。 engine が書き手の lock (`.db.lock`、 書き手の process は 1 つ) を持って WAL を
     /// 開いた時に呼ぶ: その間、 同じ WAL に追記する別の process は居ない。 何度呼んでもよい。 別の process が record ごとの
     /// flock で追記する使い方 (この crate を直に使う時) では呼ばない。
