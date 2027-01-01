@@ -20,12 +20,11 @@ const CAP: usize = 16 * 1024 * 1024;
 const COL: &str = "notes.note";
 
 fn tmp_path(tag: &str) -> String {
-    format!(
-        "/tmp/enchudb-colhist-sync-{}-{}-{}",
-        tag,
-        std::process::id(),
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
-    )
+    // 並んだ試験が同じ tag を同じ時刻に取ることがある (Mac の時計は µs 刻み)
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    format!("/tmp/enchudb-colhist-sync-{tag}-{}-{nanos}-{n}", std::process::id())
 }
 
 fn cleanup(path: &str) {
@@ -1672,4 +1671,283 @@ fn received_last_tick_preserves_the_full_logical_clock() {
         check(&reopened, &order);
         drop((reopened, _dir));
     }
+}
+
+// ─── 履歴に足せない間に届いた書き込み (#1139) ───
+
+const KEY: &str = "notes.key";
+/// 履歴を埋めるための、 受け手の自分の行の名前 ([`Full::of`])。
+const FILLER: u32 = 99_999;
+/// 足せない間に引く回数。 1 回ごとに場所を使うと、 区間 1 つ (16 件) を使い切る。
+const PULLS: usize = 20;
+
+/// 履歴の区間を 16 件にした受け手 (次の区間を作れなくして、 足せない状態を作る)。 `note` と `aux` に宣言する。 `cap` は表の枠、 `pk` なら
+/// 名前の列 `key` を主キーにする。
+fn tiny_peer(tag: &str, cap: u32, pk: bool) -> Peer {
+    let path = tmp_path(tag);
+    let mut e = Engine::create_with_capacity(&path, 4096).unwrap();
+    e.define_table("notes", cap).unwrap();
+    for c in ["note", "aux", "key"] {
+        e.define_himo_in("notes", c, ValueType::Number, 0).unwrap();
+    }
+    if pk {
+        let k = e.himo_id(KEY).unwrap() as u16;
+        e.set_table_pk("notes", k).unwrap();
+    }
+    e.enable_sync_tables().unwrap();
+    let rest = e.remaining_eid_capacity();
+    if rest > 0 {
+        e.define_table("pad", rest).unwrap();
+    }
+    let eng = Engine::concurrentize_with_oplog(e, CAP).unwrap();
+    eng.set_peer_id(2);
+    for c in [COL, AUX] {
+        assert_eq!(eng.declare_history_with_sections(c, 4), Ok(true));
+    }
+    eng.tie_to(eng.entity_in("notes").unwrap(), KEY, FILLER);
+    let transport: Arc<dyn Transport> = Arc::new(InMemoryTransport::new());
+    let syncer = Syncer::new(eng.clone(), transport.clone());
+    Peer { eng, transport, syncer, _dir: Dir(path) }
+}
+
+/// 閉じて開き直した peer。
+fn reopened(p: Peer) -> Peer {
+    let Peer { eng, transport, syncer, _dir } = p;
+    drop((syncer, transport, eng));
+    let b = Peer::open(_dir.0.clone(), 2);
+    std::mem::forget(_dir); // 消すのは開き直した peer
+    b
+}
+
+/// 列 `col` の履歴の区間 `k` の file。
+fn section(p: &Peer, col: &str, k: u64) -> std::path::PathBuf {
+    std::path::Path::new(&p._dir.0).join(format!("hist/{:04}.{k:06}.sec", p.eng.himo_id(col).unwrap()))
+}
+
+/// 列 `note` の履歴に足せない間。 今の区間を自分の行の書き込みで残り `left` 件まで埋め、 次の区間の file の名前に directory を置く (空き不足で
+/// file を作れないのと同じ形)。 [`Full::free`] で空きが戻る。
+struct Full {
+    next: u64,
+    dir: std::path::PathBuf,
+}
+
+impl Full {
+    fn of(p: &Peer, left: u32) -> Full {
+        let row = p.eng.pull_raw(KEY, FILLER)[0];
+        let write = |i: u32| p.eng.tie_to(row, COL, 1_000 + i);
+        // 新しい区間の file が出来た所 = その区間の 1 件目を使った所
+        let now = (0..).find(|&k| !section(p, COL, k).exists()).unwrap();
+        for i in 0..16 {
+            if !section(p, COL, now).exists() {
+                write(i);
+            }
+        }
+        assert!(section(p, COL, now).exists(), "前提: 区間 1 つ分を書いた");
+        (left..15).for_each(write);
+        p.eng.oplog_commit();
+        let dir = section(p, COL, now + 1);
+        std::fs::create_dir(&dir).unwrap();
+        Full { next: now + 1, dir }
+    }
+
+    fn free(&self) {
+        std::fs::remove_dir(&self.dir).unwrap();
+    }
+}
+
+/// 足せない間に [`PULLS`] 回引き、 空きが戻ってからもう一度引く。 (断った回数, 空きが戻った後に届いた数)。
+///
+/// 断っている間は、 行 `rows` の履歴は 1 件も変わらない (途中までを足すと、 削除の無い版や片方の列だけの削除が読める)。 何度届き直しても、
+/// 履歴の区間を使い切らない: 足せない列は場所だけを取って先の区間へ進まず、 空きのある列 `aux` にも足し直さない。
+fn receive_while_full(p: &Peer, left: u32, author: PeerId, rec: &WireRecord, rows: &[EntityId]) -> (usize, usize) {
+    let full = Full::of(p, left);
+    let all = || rows.iter().map(|&w| [COL, AUX].map(|c| p.eng.history(p.row(w), c).unwrap())).collect::<Vec<_>>();
+    let before = all();
+    p.transport.publish(author, vec![rec.clone()]);
+    let refused = (0..PULLS).map(|_| p.syncer.pull_once(author).rejected_capacity).sum();
+    if refused == PULLS {
+        assert_eq!(all(), before, "断っている間に履歴が変わった");
+    }
+    full.free();
+    let again = p.syncer.pull_once(author).received;
+    assert_eq!(p.syncer.pull_once(author).received, 0, "空きが戻った後も同じ record が届き続ける");
+    assert!(!section(p, COL, full.next + 1).exists(), "断った書き込みが先の区間まで場所を使った");
+    assert!(!section(p, AUX, 1).exists(), "届き直すたびに、 空きのある列へ同じ entry を足した");
+    (refused, again)
+}
+
+/// 足せない間に届くもの。
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Refused {
+    /// 今の値より前の Tie (LWW で負ける)
+    Tie,
+    /// 今の値より前の Untie
+    Untie,
+    /// 消えた行宛ての、 削除より前の Tie
+    Late,
+    /// 同じく。 行はこの列に値の無いまま消えた (削除の entry も一緒に足す)
+    LateFirst,
+    /// 2 人目の削除
+    Delete,
+}
+
+/// #1139: 履歴に足せない間に、 cell を変えない書き込みが届く。 断って cursor を止め、 空きが戻れば 1 回だけ届き直して、 足せた peer と同じ
+/// 答えになる (開き直した後も)。 `reuse`: 消えた行の場所を使い回した後に届く。 `left`: 今の区間の残り。
+fn refused_case(what: Refused, reuse: bool, left: u32) {
+    let (r, b) = (tiny_peer("full-ref", 4, false), tiny_peer("full", 4, false));
+    let world = enchudb_oplog::make_eid(1, 0);
+    let base = now_ms() + 5_000;
+    let mk = |eng: &Engine| {
+        let (note, aux) = (eng.himo_id(COL).unwrap() as u16, eng.himo_id(AUX).unwrap() as u16);
+        let first = tie(h(base, 0, 1), 1, world, if what == Refused::LateFirst { aux } else { note }, 1);
+        let end = h(base + 20, 0, 1);
+        let end = if matches!(what, Refused::Tie | Refused::Untie) { tie(end, 1, world, note, 2) } else { delete(end, 1, world) };
+        let x = match what {
+            Refused::Untie => untie(h(base + 10, 0, 3), 3, world, note),
+            Refused::Delete => delete(h(base + 30, 0, 3), 3, world),
+            _ => tie(h(base + 10, 0, 3), 3, world, note, 7),
+        };
+        ([first, tie(h(base + 1, 0, 1), 1, world, aux, 5), end], x)
+    };
+    let (a, x) = mk(&r.eng);
+    r.receive(1, &a);
+    r.receive(3, std::slice::from_ref(&x));
+    b.receive(1, &a);
+    if reuse {
+        fill(&b);
+        assert!(b.eng.resolve_remote_eid_existing(world).is_none(), "前提: 消えた行の場所を使い回した");
+    }
+    let (refused, again) = receive_while_full(&b, left, 3, &x, &[world]);
+    let what = format!("{what:?} (使い回し {reuse}、 残り {left}、 断った {refused}、 届き直した {again})");
+    let times: Vec<u64> = (0..=40).step_by(5).map(|d| pack(h(base + d, 0, 0))).collect();
+    let aux = |x: &Peer| x.eng.history(x.row(world), AUX).unwrap();
+    assert_same_everywhere(&b, &r, world, &times, &[1, 2, 7], &what);
+    assert_eq!(aux(&b), aux(&r), "{what}");
+    assert_eq!((refused, again), (PULLS, 1), "{what}");
+    // もう在る record が足せない間にまた届いても (cursor を持たない受け手)、 断らず、 版も増えない
+    let full = Full::of(&b, 0);
+    let out = Syncer::new(b.eng.clone(), b.transport.clone()).pull_once(3);
+    assert_eq!((out.received, out.rejected_capacity), (1, 0), "{what}: 履歴にもう在る record を断った");
+    full.free();
+    assert_same_everywhere(&b, &r, world, &times, &[1, 2, 7], &format!("{what} もう一度届いた後"));
+    let b = reopened(b);
+    assert_same_everywhere(&b, &r, world, &times, &[1, 2, 7], &format!("{what} 開き直した後"));
+    assert_eq!(aux(&b), aux(&r), "{what} 開き直した後");
+}
+
+#[test]
+fn a_losing_tie_refused_by_a_full_history_is_delivered_again() {
+    refused_case(Refused::Tie, false, 0);
+}
+
+#[test]
+fn a_losing_untie_refused_by_a_full_history_is_delivered_again() {
+    refused_case(Refused::Untie, false, 0);
+}
+
+#[test]
+fn a_write_to_a_deleted_row_refused_by_a_full_history_is_delivered_again() {
+    refused_case(Refused::Late, false, 0);
+    refused_case(Refused::Late, true, 0);
+    // 書き込みは足せて、 削除の entry は足せない
+    refused_case(Refused::LateFirst, false, 1);
+}
+
+#[test]
+fn a_second_delete_refused_by_a_full_history_is_delivered_again() {
+    refused_case(Refused::Delete, false, 0);
+    refused_case(Refused::Delete, true, 0);
+}
+
+/// 2 行が同じ行だと分かる道。
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Bind {
+    /// 書き手 3 の行に、 書き手 1 の行と同じ名前が付く
+    Name,
+    /// 書き手 1 の行は今は別の名前 (改名より前に同じ名前だった)
+    Renamed,
+    /// 書き手 3 の行は、 書き手 1 がもう別の名前に改名した (作成の時の名前が遅れて届き、 LWW で負ける)
+    Older,
+    /// 主キーの無い表で、 「同じ行」 の知らせ
+    Alias,
+}
+
+/// 書き手 1 の行 (名前 7、 版 3 つ) と書き手 3 の行 (版 2 つ: 残り 1 件には収まらない) の書き込みと、 2 行が同じ行だと分かる record。
+fn two_rows(eng: &Engine, base: u64, bind: Bind) -> (Vec<WireRecord>, Vec<WireRecord>, WireRecord) {
+    let (w1, w3) = (enchudb_oplog::make_eid(1, 0), enchudb_oplog::make_eid(3, 0));
+    let [note, aux, key] = [COL, AUX, KEY].map(|c| eng.himo_id(c).unwrap() as u16);
+    let t = |d: u64, p: PeerId, w: EntityId, hid: u16, v: u64| tie(h(base + d, 0, p), p, w, hid, v);
+    let mut a = vec![t(0, 1, w1, key, 7), t(2, 1, w1, aux, 5), t(10, 1, w1, note, 1), t(25, 1, w1, note, 4)];
+    match bind {
+        Bind::Renamed => a.push(t(40, 1, w1, key, 8)),
+        Bind::Older => a.push(t(35, 1, w3, key, 9)),
+        Bind::Name | Bind::Alias => {}
+    }
+    a.push(t(50, 1, w1, note, 3));
+    let c = vec![t(18, 3, w3, note, 1), t(20, 3, w3, note, 2), t(21, 3, w3, aux, 6)];
+    let same = match bind {
+        Bind::Alias => WireRecord::unsigned(h(base + 30, 0, 3), 3, DecodedOp::Alias { eid: w3, same_as: w1 }),
+        _ => t(30, 3, w3, key, 7),
+    };
+    (a, c, same)
+}
+
+/// #1139: 2 行を 1 つに畳む時に、 消える行の書き込みを残る行の履歴へ写せない。 畳まずに cursor を止め、 空きが戻れば届き直して畳む (前は
+/// 写せないまま畳み、 消える行の過去の版が全部消えた)。
+#[test]
+fn a_fold_refused_by_a_full_history_is_done_again() {
+    let (w1, w3) = (enchudb_oplog::make_eid(1, 0), enchudb_oplog::make_eid(3, 0));
+    for bind in [Bind::Name, Bind::Renamed, Bind::Older, Bind::Alias] {
+        let [r, b0, b1] = ["fold-ref", "fold-0", "fold-1"].map(|tag| tiny_peer(tag, 64, bind != Bind::Alias));
+        let base = now_ms() + 5_000;
+        let times: Vec<u64> = (0..=60).step_by(5).map(|d| pack(h(base + d, 0, 0))).collect();
+        let (a, c, same) = two_rows(&r.eng, base, bind);
+        r.receive(1, &a);
+        r.receive(3, &c);
+        r.receive(3, std::slice::from_ref(&same));
+        assert_eq!(r.row(w1), r.row(w3), "{bind:?}: 前提: 畳んだ");
+        assert_eq!(r.at(w1, pack(h(base + 22, 0, 0))).value, Some(2), "{bind:?}: 前提: 空きがあれば写る");
+        for (left, b) in [(0, b0), (1, b1)] {
+            b.receive(1, &a);
+            b.receive(3, &c);
+            let (refused, again) = receive_while_full(&b, left, 3, &same, &[w1, w3]);
+            let what = format!("{bind:?} (残り {left}、 断った {refused}、 届き直した {again})");
+            assert_eq!(b.row(w1), b.row(w3), "{what}: 1 行になっていない");
+            let aux = |x: &Peer| x.eng.history(x.row(w1), AUX).unwrap();
+            let same_as_ref = |b: &Peer, what: &str| {
+                assert_same_everywhere(b, &r, w1, &times, &[1, 2, 3, 4], what);
+                assert_eq!(aux(b), aux(&r), "{what}");
+                for col in [COL, AUX, KEY] {
+                    assert_eq!(b.eng.get(b.row(w1), col), r.eng.get(r.row(w1), col), "{what}: {col}");
+                }
+            };
+            same_as_ref(&b, &what);
+            assert_eq!((refused, again), (PULLS, 1), "{what}");
+            same_as_ref(&reopened(b), &format!("{what} 開き直した後"));
+        }
+    }
+}
+
+/// 再配送の無い道 (手元の書き込みの後の畳み) は、 履歴に写せなくても畳む: 同じ名前の生きた行を 2 つ残さない。 アプリが直に呼ぶ
+/// `merge_entity_into` は、 何も変えずに Err。
+#[test]
+fn a_local_fold_does_not_leave_two_rows_with_one_name() {
+    let (w1, w3) = (enchudb_oplog::make_eid(1, 0), enchudb_oplog::make_eid(3, 0));
+    let b = tiny_peer("fold-local", 64, true);
+    let (a, c, same) = two_rows(&b.eng, now_ms() + 5_000, Bind::Name);
+    b.receive(1, &a);
+    b.receive(3, &c);
+    let full = Full::of(&b, 0);
+    b.transport.publish(3, vec![same]);
+    assert_eq!(b.syncer.pull_once(3).rejected_capacity, 1);
+    let before = b.versions(w1);
+    assert_eq!(b.eng.pull_raw(KEY, 7).len(), 2, "前提: 断った間は 2 行");
+    assert!(b.eng.merge_entity_into(b.row(w3), b.row(w1)).is_err());
+    assert_eq!((b.eng.pull_raw(KEY, 7).len(), b.versions(w1)), (2, before), "断った畳みが何かを変えた");
+    assert_eq!(b.eng.fold_rows_with_same_pk(b.row(w3), b.eng.himo_id(KEY).unwrap() as u16, 7, None), 1);
+    assert_eq!(b.eng.pull_raw(KEY, 7).len(), 1);
+    full.free();
+    assert_eq!(b.syncer.pull_once(3).rejected_capacity, 0);
+    assert_eq!(b.syncer.pull_once(3).received, 0, "畳み終えた record が届き続ける");
+    assert_eq!(b.row(w1), b.row(w3));
 }

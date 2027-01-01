@@ -28,7 +28,7 @@
 //!   削除より前の時刻の書き込みが削除の後に届いた時は、 消えた行の鎖に入れる (`Engine::hist_note_unapplied`)。 場所が次の住人の
 //!   物なら、 糸なしの entry に `PEND` を立てて鎖の頭にしない (繋ぎ直しは今の住人を頭に保つ)。 場所を使い回した他の peer の消えた
 //!   行は [`GoneRows`] (`hist/gone.log`) で引く。 2 人以上が別々に消した行の一番古い削除は [`DeleteTimes`] (`hist/dels.log`) で引く
-//! - 名前で束ねた行: 消える側の identity の entry を残る側の鎖へ写し ([`HistCol::note_copy`]、 確定の線以下も)、 消える側は外す
+//! - 名前で束ねた行: 消える側の identity の entry を残る側の鎖へ写し (`HistCol::write_copy`、 確定の線以下も)、 消える側は外す
 //!   ([`HistCol::void_identity`])
 //! - 確定済みの線 [`HistCol::fixed`] = max(始まり, 全 peer が受け取り済みの線)。 これ以下の時刻の entry は足さない (勝った書き込みは
 //!   線の直後に 「遅くとも」 で寄せる)。 確定の線 ([`HistCol::settled`]) はこの線そのもの
@@ -917,6 +917,8 @@ pub struct HistCol {
     e_kmin: std::sync::atomic::AtomicUsize,
     /// 場所を取って書けなかった穴 (区間を作れなかった / 伸ばせなかった)。 繋ぐ側は穴だけを飛ばし、 他の書きかけは書き終わるのを待つ
     holes: Mutex<std::collections::BTreeSet<u64>>,
+    /// 前に足そうとした時、 場所を取って書けなかった。 立っている間は、 次の場所に書けると確かめてから取る ([`Self::alloc`])
+    full: AtomicBool,
     linker_stop: AtomicBool,
     /// 係の周期 (µs) と動き出す遅れ (件)。 切り分け用に変えられる
     linker_period_us: std::sync::atomic::AtomicU64,
@@ -1862,6 +1864,7 @@ impl HistCol {
             lost_payloads: OnceLock::new(),
             e_kmin: std::sync::atomic::AtomicUsize::new(1024),
             holes: Mutex::new(std::collections::BTreeSet::new()),
+            full: AtomicBool::new(false),
             linker_stop: AtomicBool::new(false),
             linker_period_us: std::sync::atomic::AtomicU64::new(200),
             linker_start: AtomicU64::new(LINKER_START),
@@ -2451,18 +2454,42 @@ impl HistCol {
 
     /// 場所を取る。 取った後に区間を作れない / 伸ばせない時は、 その場所を穴として控えて Err (繋ぐ側は穴だけを飛ばす。 書きかけの
     /// entry は時間で飛ばさず、 書き終わるのを待つ)。
+    ///
+    /// 一度断られた後は、 次の場所に書けるようになるまで場所を取らない (#1139: 断った書き込みは空きが戻るまで何度も届き直す。 そのたびに
+    /// 穴を作ると、 書かないまま区間を使い切って先の区間へ進む)。
     fn alloc(&self) -> io::Result<u64> {
+        if self.full.load(Ordering::Relaxed) {
+            self.ensure_room(1)?;
+            self.full.store(false, Ordering::Relaxed);
+        }
         // SeqCst: 差分の並びを作る側の 「見た」 を立てる → len を読む、 との約束 (`build_deck`。 x86 では lock xadd のまま)
         let idx = self.len.fetch_add(1, Ordering::SeqCst);
         match self.alloc_at(idx) {
             Ok(()) => Ok(idx),
             Err(e) => {
-                if idx < MAX_POS {
-                    self.holes.lock().unwrap_or_else(|p| p.into_inner()).insert(idx);
-                }
+                self.full.store(true, Ordering::Relaxed);
+                self.abandon(&[idx]);
                 Err(e)
             }
         }
+    }
+
+    /// 取った場所 `at` に書くのをやめる (穴にする: 繋ぐ側が待たない)。
+    pub(crate) fn abandon(&self, at: &[u64]) {
+        self.holes.lock().unwrap_or_else(|p| p.into_inner()).extend(at.iter().filter(|&&i| i < MAX_POS));
+    }
+
+    /// 今の末尾から `n` 件を書けるように、 区間の file を作って伸ばす。 場所は取らない (足りなければ何も変えずに Err)。 この後に他の書き手が
+    /// 場所を取ることはあるので、 足す側は自分の足しの失敗も見る。
+    pub(crate) fn ensure_room(&self, n: usize) -> io::Result<()> {
+        let mut at = self.len.load(Ordering::SeqCst);
+        let end = at.saturating_add(n as u64);
+        while at < end {
+            let last = (at | (self.section_entries() - 1)).min(end - 1);
+            self.alloc_at(last)?;
+            at = last + 1;
+        }
+        Ok(())
     }
 
     fn alloc_at(&self, idx: u64) -> io::Result<()> {
@@ -4371,6 +4398,12 @@ impl HistCol {
         self.ordered_entries(slot, eid).into_iter().filter(|e| e.3 & flag::DELETE != 0 && e.3 & flag::OBSERVED == 0).map(|e| (e.0, e.1)).collect()
     }
 
+    /// identity `eid` (場所 `slot`) の鎖に、 (時刻, 順) の書き込み (`delete` なら削除の entry) がもう在るか。 鎖をたどるので、 足せなかった
+    /// 時だけ引く (届き直した record を、 もう在るのに断らない)。
+    pub(crate) fn holds(&self, slot: u32, eid: u32, time: u64, order: u64, delete: bool) -> bool {
+        self.ordered_entries(slot, eid).iter().any(|e| (e.0, e.1, e.3 & flag::DELETE != 0) == (time, order, delete))
+    }
+
     /// identity `eid` (場所 `slot`) の、 鎖に繋いだ entry の (時刻, 書き手の peer, 値, 印)、 新しい方から。 外した entry は除く。
     pub fn identity_entries(&self, slot: u32, eid: u32) -> Vec<(u64, u32, Option<u64>, u32)> {
         self.ordered_entries(slot, eid).into_iter().map(|(t, order, v, f)| (t, order as u32, v, f)).collect()
@@ -4427,21 +4460,33 @@ impl HistCol {
         Ok(list.len())
     }
 
-    /// sync する DB の列: 書き込みを写す (束ねた行の src の entry を dst の鎖へ、 `Engine::merge_entity_into`)。 [`Self::note_raw_by`] と
-    /// 違って確定済みの線以下の時刻も寄せない (束ねは新しい書き込みではなく、 2 つの identity が同じ行だと知った事: 束ねを知る時は
-    /// peer ごとに違うので、 線で切ると peer で割れる)。 始まり以下は入れない。 足したら true。
-    pub fn note_copy(&self, slot: u32, eid: u32, value: Option<u64>, time: u64, extra: u32, peer: u32) -> io::Result<bool> {
-        self.copy_ordered(slot, eid, value, time, extra, packed_order(time, peer))
+    /// sync する DB の列: 束ねた行の src の書き込みを dst の鎖へ写す場所を `n` 件まとめて取る (`Engine::merge_entity_into`)。 取れなければ
+    /// 取った分を穴にして Err (1 件も写していない)。 取った場所は全部 [`Self::write_copy`] で書くか [`Self::abandon`] で返す。 それまで
+    /// この列を読まない (読みは、 書きかけの entry が書き終わるのを待つ)。
+    pub(crate) fn reserve_copies(&self, n: usize) -> io::Result<Vec<u64>> {
+        let mut at = Vec::with_capacity(n);
+        for _ in 0..n {
+            match self.alloc() {
+                Ok(i) => at.push(i),
+                Err(e) => {
+                    self.abandon(&at);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(at)
     }
 
-    pub(crate) fn copy_ordered(&self, slot: u32, eid: u32, value: Option<u64>, time: u64, extra: u32, order: u64) -> io::Result<bool> {
-        if !self.is_sync() || time <= self.horizon() {
-            return Ok(false);
-        }
-        let idx = self.alloc()?;
-        let v = value.unwrap_or(ABSENT);
-        self.write_body(idx, &Entry { flags: flag::VALID | flag::LAZY | extra, depth: 0, eid, prev: NONE, jump: u64::from(slot), time, value: v, order }, 0);
-        Ok(true)
+    /// 写す書き込みか: 始まり以下の時刻は入れない。
+    pub(crate) fn copies(&self, time: u64) -> bool {
+        self.is_sync() && time > self.horizon()
+    }
+
+    /// [`Self::reserve_copies`] で取った場所 `idx` に書き込みを写す。 [`Self::note_raw_by`] と違って確定済みの線以下の時刻も寄せない
+    /// (束ねは新しい書き込みではなく、 2 つの identity が同じ行だと知った事: 束ねを知る時は peer ごとに違うので、 線で切ると peer で割れる)。
+    pub(crate) fn write_copy(&self, idx: u64, slot: u32, eid: u32, value: Option<u64>, time: u64, order: u64) {
+        let value = value.unwrap_or(ABSENT);
+        self.write_body(idx, &Entry { flags: flag::VALID | flag::LAZY, depth: 0, eid, prev: NONE, jump: u64::from(slot), time, value, order }, 0);
     }
 
     fn mark_void(&self, idx: u64) {

@@ -402,6 +402,60 @@ fn a_write_between_two_deletes_of_a_row_without_values_stays_out_everywhere() {
     cleanup(&[&hp, &p1, &p2, &p3]);
 }
 
+/// #1139: ホストの履歴が一杯の間に、 今の値より前の書き込みが届く。 ホストは受けたことにせず、 空きが戻れば client が送り直して、 3 台とも同じ
+/// 履歴になる (前はホストが受けたことにして、 ホストの履歴だけから恒久に抜けた)。 断られた client のその後の書き込みは、 空きが戻るまで待つ。
+#[test]
+fn a_past_write_the_host_could_not_record_arrives_later() {
+    let (hp, p1, p2) = (tmp("full-host"), tmp("full-c1"), tmp("full-c2"));
+    let host_eng = db(&hp, HOST);
+    let host = HttpHost::start("127.0.0.1:0", host_eng.clone(), Some(format!("{hp}.cursors").into())).unwrap();
+    let url = format!("http://{}", host.addr());
+    let (a, b) = (client(db(&p1, 1), &url), client(db(&p2, 2), &url));
+    a.create(7, 1);
+    b.create(8, 1);
+    a.sync();
+    b.sync();
+    a.sync();
+    a.set(7, 2); // ホストへは後で届く
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    b.set(7, 3);
+    b.sync();
+    // ホストの今の区間を自分の行の書き込みで埋め、 次の区間の file を作れなくする
+    let len = || host_eng.history_stats(V).unwrap().0;
+    let own = host_eng.entity_in("notes").unwrap();
+    host_eng.tie_to(own, "notes.k", 9u32);
+    for v in 0..16u32 {
+        if len() % 16 != 0 {
+            host_eng.tie_to(own, V, v);
+        }
+    }
+    host_eng.oplog_commit();
+    let next = std::path::Path::new(&hp).join(format!("hist/{:04}.{:06}.sec", host_eng.himo_id(V).unwrap(), len() / 16));
+    std::fs::create_dir(&next).unwrap();
+    for _ in 0..3 {
+        a.sync();
+        b.sync();
+    }
+    assert_eq!(versions(&host_eng, 7).len(), 2, "前提: ホストは足せない");
+    a.create(10, 5);
+    a.sync();
+    assert!(host_eng.pull_raw("notes.k", 10).is_empty(), "断った書き込みより後の物を先に当てた");
+    std::fs::remove_dir(&next).unwrap();
+    for _ in 0..3 {
+        a.sync();
+        b.sync();
+    }
+    let all = versions(&host_eng, 7);
+    assert_eq!(all.iter().map(|v| v.1).collect::<Vec<_>>(), [Some(1), Some(2), Some(3)]);
+    for e in [&host_eng, &a.eng, &b.eng] {
+        assert_eq!(versions(e, 7), all, "peer {}", e.peer_id());
+        assert_eq!(e.get(row(e, 7), V), Some(3), "peer {}", e.peer_id());
+        assert_eq!(e.get(row(e, 10), V), Some(5), "peer {}", e.peer_id());
+    }
+    drop((a, b, host));
+    cleanup(&[&hp, &p1, &p2]);
+}
+
 // ─── Leaf の列 ───
 
 const BODY: &str = "notes.body";

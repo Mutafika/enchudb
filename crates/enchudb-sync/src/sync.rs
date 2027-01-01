@@ -277,6 +277,7 @@ enum ApplyResult {
     DroppedVocab,
     /// #210: **容量が足りず apply を拒否した**。 値は書いていないので、
     /// `SkippedOlder` (再配送不要) ではなく **cursor を止めて再配送させる**。
+    /// #1121 / #1139: LWW で負けた / 消えた行宛ての record を、 列の履歴に足せない時も。
     RejectedCapacity,
     /// PR #977 の読み直し 5 の [B]: 当てた (`Applied`) 後の続き (名前の削除優先で、 その名前より後に消された行を消す時の名前の束ねの
     /// 切り離し) が容量で断られた。 record は当たっているので中継の一覧に当たった物として積み (ホストでない中継も載せる)、 続きを
@@ -284,8 +285,9 @@ enum ApplyResult {
     /// 直す)。 `RejectedCapacity` (= 何も当てていない、 #210) と分ける: 前は `RejectedCapacity` を返し、 ホストでない中継が当たった
     /// record を配らず、 届き直した時は LWW で飛ばして配らない = 下流がその行の名前の書き込みを一度も受けなかった。
     ///
-    /// 今の束ねの規則では起きない (束ねた identity の作成はその名前の書き込みの版数 = 行の名前の cell の版数以下なので、 当たった
-    /// 名前の書き込みより後に消された名前の行に、 その削除より後に作られた identity は居ない = 切り離しは払い出さない) 守り
+    /// 切り離しの方は今の束ねの規則では起きない (束ねた identity の作成はその名前の書き込みの版数 = 行の名前の cell の版数以下なので、
+    /// 当たった名前の書き込みより後に消された名前の行に、 その削除より後に作られた identity は居ない = 切り離しは払い出さない) 守り。
+    /// #1139: 同じ名前の行を畳むのに、 列の履歴を写す空きが無い時も (名前は当たり、 届き直した時に畳む)。
     AppliedRedeliver,
 }
 
@@ -300,11 +302,9 @@ impl From<RemoteApply> for ApplyResult {
 }
 
 impl ApplyResult {
-    /// `remote_*_apply` の LWW 判定 (bool) を型に持ち上げる。
-    /// `false` = 「自分の方が新しいので書かなかった」= 正常系。
-    #[inline]
-    fn from_lww(applied: bool) -> Self {
-        if applied { ApplyResult::Applied } else { ApplyResult::SkippedOlder }
+    /// cell への書き込みの結果が `self` の record の、 続き (名前で切り離す / 畳む / 消す) が `refused` で断られた時の結果。
+    fn then_refused(self, refused: RemoteApply) -> Self {
+        if self == ApplyResult::Applied { ApplyResult::AppliedRedeliver } else { ApplyResult::from(refused) }
     }
 }
 
@@ -2392,7 +2392,8 @@ impl Syncer {
     /// 列の履歴 (sync する DB): もう無い自分の行宛ての record (引かずに捨てる) の書き込みを、 削除より前なら消えた行の鎖へ
     /// (`Engine::hist_note_unapplied`)。 列が宣言されていなければ値を訳さない (行も払い出さない)。
     ///
-    /// 返すのは record の結果: 普段は `r` のまま、 履歴に要る本文を置けなかったら `RejectedCapacity` (#1121: cursor を止めて再配送させる)。
+    /// 返すのは record の結果: 普段は `r` のまま、 履歴に要るのに足せなかったら `RejectedCapacity` (#1121 / #1139: cursor を止めて
+    /// 再配送させる)。
     fn note_unapplied_history(&self, rec: &WireRecord, r: ApplyResult) -> ApplyResult {
         let (eid, hid, value) = match &rec.op {
             DecodedOp::Tie { eid, himo_id, value } if self.engine.hist_wants(*himo_id) => {
@@ -2423,18 +2424,35 @@ impl Syncer {
                 (*eid, h, Some(v))
             }
             DecodedOp::TieLeaf { eid, himo_name, bytes, .. } => {
-                return match self.engine.himo_id(himo_name) {
-                    Some(h) if self.engine.hist_note_unapplied_leaf(*eid, h as u16, bytes, rec.hlc) == RemoteApply::RejectedCapacity => {
-                        ApplyResult::RejectedCapacity
-                    }
-                    _ => r,
-                };
+                let Some(h) = self.engine.himo_id(himo_name) else { return r };
+                return Self::or_redeliver(r, self.engine.hist_note_unapplied_leaf(*eid, h as u16, bytes, rec.hlc));
             }
             DecodedOp::Untie { eid, himo_id } => (*eid, *himo_id, None),
             _ => return r,
         };
-        self.engine.hist_note_unapplied(eid, hid, value, rec.hlc);
-        r
+        Self::or_redeliver(r, self.engine.hist_note_unapplied(eid, hid, value, rec.hlc))
+    }
+
+    /// 当たらなかった record の結果 `r` を、 履歴に足す所 `noted` が容量で断っていれば再配送に替える。
+    fn or_redeliver(r: ApplyResult, noted: RemoteApply) -> ApplyResult {
+        if noted == RemoteApply::RejectedCapacity { ApplyResult::RejectedCapacity } else { r }
+    }
+
+    /// 列の履歴 (sync する DB): 当てた結果が `r` の書き込み (宛名 `world`、 当てた行 `local_eid`) が、 消えた行宛てで削除より前なら、 その行の
+    /// 鎖へ。 返すのは record の結果 ([`Self::note_unapplied_history`] と同じ)。
+    fn note_dead_row_history(
+        &self,
+        r: ApplyResult,
+        local_eid: enchudb_oplog::EntityId,
+        world: enchudb_oplog::EntityId,
+        himo: u16,
+        value: Option<u64>,
+        hlc: Hlc,
+    ) -> ApplyResult {
+        if r != ApplyResult::SkippedOlder || !self.engine.hist_wants(himo) || self.engine.is_live_unchecked(local_eid) {
+            return r;
+        }
+        Self::or_redeliver(r, self.engine.hist_note_unapplied(world, himo, value, hlc))
     }
 
     /// `bound`: `bind_by_primary_key` が束ねた / 払い出した local eid (Tie だけ。 あれば写像を引き直さない)。
@@ -2544,7 +2562,7 @@ impl Syncer {
                 let Some(held) = self.engine.hold_remote_row(*eid, local_eid) else {
                     return self.apply_one(store, rec, None, dying); // 引いた後に付け替わった: 引き直す
                 };
-                let r = ApplyResult::from(self.engine.remote_tie_apply_at(local_eid, row, *himo_id, value, rec.hlc));
+                let mut r = ApplyResult::from(self.engine.remote_tie_apply_at(local_eid, row, *himo_id, value, rec.hlc));
                 // #917: その行がもう場所に居ない (引いた後に消えて使い回された) なら、 消えた行宛ての record。 入口からもう一度通す
                 // (引く前に消えていた時と同じ扱い): 自分の行は入口の照合で必ず返る。 他の peer の行は、 使い回す道が写像を場所を生かす
                 // 前に外す (#925 の C2) ので、 写像の無い行として引き直す (#166 の退避で死んだ場所 → 消えた行への改名の名前の扱い、
@@ -2553,15 +2571,14 @@ impl Syncer {
                     drop(held);
                     return self.apply_one(store, rec, None, dying);
                 }
-                // 列の履歴 (sync する DB): 当たらなかった書き込みが消えた行宛てで削除より前なら、 その行の鎖へ
-                if r == ApplyResult::SkippedOlder && self.engine.hist_wants(*himo_id) && !self.engine.is_live_unchecked(local_eid) {
-                    self.engine.hist_note_unapplied(*eid, *himo_id, Some(value), rec.hlc);
-                }
+                r = self.note_dead_row_history(r, local_eid, *eid, *himo_id, Some(value), rec.hlc);
                 // 当てた後に (LWW で負けても) 束ねた identity のカードと名前の年表に積む (最初の改名は、 当てる前のカードから
                 // 年表を作る)
                 self.engine.note_bound_write(local_eid, *eid, *himo_id, Some(value), rec.hlc);
                 drop(held);
-                self.engine.note_name_write(local_eid, *eid, *himo_id, value, rec.hlc);
+                if let Err(refused) = self.engine.note_name_write(local_eid, *eid, *himo_id, value, rec.hlc) {
+                    return r.then_refused(refused);
+                }
                 // #1107: 名前を年表に載せた時に、 同じ時刻に同じ名前だった別の行へ畳まれることがある。 下の名前の削除の確かめは畳んだ先の行で見る
                 // (前は畳んで無くなった行を見て何もせず、 消されたデッキの一員が、 作り直した行に混ざったまま残った)
                 // #1113: 改名で切り離した時は、 名前の削除を確かめる前に名前の時刻で揃える。 切り離しは改名の前の名前だけで分けるので、 別の名前で
@@ -2571,7 +2588,7 @@ impl Syncer {
                     && let Some(e) = self.engine.resolve_remote_eid_existing(*eid)
                     && let Err(refused) = self.engine.settle_names(e, *himo_id)
                 {
-                    return if r == ApplyResult::Applied { ApplyResult::AppliedRedeliver } else { ApplyResult::from(refused) };
+                    return r.then_refused(refused);
                 }
                 let (local_eid, row) = match self.engine.resolve_remote_eid_existing(*eid) {
                     Some(e)
@@ -2583,7 +2600,9 @@ impl Syncer {
                     _ => (local_eid, row),
                 };
                 // 主キーが変わって (改名)、 同じ主キーの別の行があれば 1 つに畳む (主キーが同じなら同じ行、 PK_IDENTITY_PLAN 11-1)
-                if r == ApplyResult::Applied && self.engine.is_pk_himo(*himo_id) {
+                // #1139: 当たった後に畳みが断られて届き直した record も (行の今の名前が、 この書き込みのまま)
+                let refold = || r == ApplyResult::SkippedOlder && self.engine.cell_hlc(local_eid, *himo_id) == rec.hlc;
+                if self.engine.is_pk_himo(*himo_id) && (r == ApplyResult::Applied || refold()) {
                     // 削除優先 (総当たりで見つけた形): その名前がこの書き込みより後に消されていれば、 この行もその削除で消える
                     // (その名前で作られた / 改名した時点で、 消されたデッキの一員)。 名前の書き込みより先に他の列が別の配りで
                     // 届いて slot を払い出していると、 束ねの時の確かめ (`bind_by_primary_key`) を通らないので、 ここで見る。
@@ -2593,12 +2612,16 @@ impl Syncer {
                             // #970 (読み直し 4 の [1]): 切り離しが場所を払い出せなければ、 この record を再配送させる (届き直すと同じ名前の
                             // 書き込みとして下の #614 の確かめが消し直す)。 読み直し 5 の [B]: 名前の書き込みは当たっている = `AppliedRedeliver`
                             // (中継は載せる。 前は `RejectedCapacity` で、 ホストでない中継が配らなかった)
-                            if self.engine.named_delete_apply_at_result(local_eid, row, *himo_id, value) == RemoteApply::RejectedCapacity {
-                                return ApplyResult::AppliedRedeliver;
+                            let refused = RemoteApply::RejectedCapacity;
+                            if self.engine.named_delete_apply_at_result(local_eid, row, *himo_id, value) == refused {
+                                return r.then_refused(refused);
                             }
                         }
                         _ => {
-                            self.engine.fold_rows_with_same_pk(local_eid, *himo_id, value, dying.get(eid).copied());
+                            let dies_at = dying.get(eid).copied();
+                            if let Err(refused) = self.engine.fold_rows_with_same_pk_result(local_eid, *himo_id, value, dies_at) {
+                                return r.then_refused(refused);
+                            }
                         }
                     }
                 }
@@ -2630,7 +2653,7 @@ impl Syncer {
                     && let Some(e) = self.engine.resolve_remote_eid_existing(*eid)
                     && let Err(refused) = self.engine.settle_names(e, *himo_id)
                 {
-                    return if r == ApplyResult::Applied { ApplyResult::AppliedRedeliver } else { ApplyResult::from(refused) };
+                    return r.then_refused(refused);
                 }
                 r
             }
@@ -2669,16 +2692,14 @@ impl Syncer {
                 let Some(held) = self.engine.hold_remote_row(*eid, local_eid) else {
                     return self.apply_one(store, rec, None, dying); // 引いた後に付け替わった: 引き直す
                 };
-                let r = ApplyResult::from(self.engine.remote_tie_apply_at(local_eid, row, *himo_id, value, rec.hlc));
+                let mut r = ApplyResult::from(self.engine.remote_tie_apply_at(local_eid, row, *himo_id, value, rec.hlc));
                 // #1034 の読み直し [F1]: その行がもう場所に居ない (引いた後に消えて使い回された / 写像が別の場所へ付け替わった) なら、
                 // 入口からもう一度 (Tie と同じ)
                 if self.gone_after_resolve(r, local_eid, row) {
                     drop(held);
                     return self.apply_one(store, rec, None, dying);
                 }
-                if r == ApplyResult::SkippedOlder && self.engine.hist_wants(*himo_id) && !self.engine.is_live_unchecked(local_eid) {
-                    self.engine.hist_note_unapplied(*eid, *himo_id, Some(u64::from(value)), rec.hlc);
-                }
+                r = self.note_dead_row_history(r, local_eid, *eid, *himo_id, Some(u64::from(value)), rec.hlc);
                 // #928 の読み直し [5]: 束ねた identity のカードは当てた後に積む (Tie と同じ)
                 self.engine.note_bound_write(local_eid, *eid, *himo_id, Some(value as u64), rec.hlc);
                 drop(held);
@@ -2703,15 +2724,13 @@ impl Syncer {
                 let Some(held) = self.engine.hold_remote_row(*eid, local_eid) else {
                     return self.apply_one(store, rec, None, dying); // 引いた後に付け替わった: 引き直す
                 };
-                let r = ApplyResult::from_lww(self.engine.remote_untie_apply_at(local_eid, row, *himo_id, rec.hlc));
+                let mut r = ApplyResult::from(self.engine.remote_untie_apply_at_result(local_eid, row, *himo_id, rec.hlc));
                 // #1034 の読み直し [F1]: TieRef と同じ
                 if self.gone_after_resolve(r, local_eid, row) {
                     drop(held);
                     return self.apply_one(store, rec, None, dying);
                 }
-                if r == ApplyResult::SkippedOlder && self.engine.hist_wants(*himo_id) && !self.engine.is_live_unchecked(local_eid) {
-                    self.engine.hist_note_unapplied(*eid, *himo_id, None, rec.hlc);
-                }
+                r = self.note_dead_row_history(r, local_eid, *eid, *himo_id, None, rec.hlc);
                 // #928 の読み直し [5]: カードは当てた後に (TieRef と同じ)
                 self.engine.note_bound_write(local_eid, *eid, *himo_id, None, rec.hlc);
                 drop(held);
@@ -2762,15 +2781,13 @@ impl Syncer {
                 let Some(held) = self.engine.hold_remote_row(*eid, local_eid) else {
                     return self.apply_one(store, rec, None, dying); // 引いた後に付け替わった: 引き直す
                 };
-                let r = ApplyResult::from(self.engine.remote_tie_apply_at(local_eid, row, local_hid, value, rec.hlc));
+                let mut r = ApplyResult::from(self.engine.remote_tie_apply_at(local_eid, row, local_hid, value, rec.hlc));
                 // #1034 の読み直し [F1]: TieRef と同じ
                 if self.gone_after_resolve(r, local_eid, row) {
                     drop(held);
                     return self.apply_one(store, rec, None, dying);
                 }
-                if r == ApplyResult::SkippedOlder && self.engine.hist_wants(local_hid) && !self.engine.is_live_unchecked(local_eid) {
-                    self.engine.hist_note_unapplied(*eid, local_hid, Some(value), rec.hlc);
-                }
+                r = self.note_dead_row_history(r, local_eid, *eid, local_hid, Some(value), rec.hlc);
                 // #928 の読み直し [5]: カードは当てた後に (TieRef と同じ)
                 self.engine.note_bound_write(local_eid, *eid, local_hid, Some(value), rec.hlc);
                 drop(held);
@@ -2843,7 +2860,7 @@ impl Syncer {
             // #178: 「2 つの世界番号は同じ entity」。 2 行を畳む / 別名を張る。 何も変えなければ (もう同じ行 / どちらも無い)
             // 当て済みと同じ扱い (中継しない = 閉路で反響しない)
             DecodedOp::Alias { eid, same_as } => {
-                if self.engine.apply_alias(*eid, *same_as) { ApplyResult::Applied } else { ApplyResult::SkippedOlder }
+                ApplyResult::from(self.engine.apply_alias_result(*eid, *same_as))
             }
             DecodedOp::Vocab { vid, bytes } => {
                 // 0.8.4 issue #30: 既に同 (author_peer, vid, bytes) を登録済みなら
