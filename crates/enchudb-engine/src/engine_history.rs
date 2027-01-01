@@ -35,8 +35,8 @@ const OBSERVED_AT: u64 = 1 << 63;
 /// 時刻を運べない engine の中の道が履歴に渡す印 (`ZERO` は WAL の無い session のユーザの書き込み = engine の時計)。
 pub(super) const HIST_NO_TIME: Hlc = Hlc { wall: 0, logical: 1, peer: u32::MAX };
 
-/// 突き合わせで足す entry: (場所, eid, 値, 時刻 (None = 遅くとも), 削除)
-type HistAppend = (u32, u32, Option<u64>, Option<u64>, bool);
+/// 突き合わせで足す entry: (場所, eid, 値, (時刻, 同じ時刻の中の順) (None = 今の時計で 「遅くとも」), 削除)
+type HistAppend = (u32, u32, Option<u64>, Option<(u64, u64)>, bool);
 
 impl Engine {
     /// 書き手の道 (`live_set` / `live_remove`、 行の lock の下) から: 列 `h` の場所 `slot` の identity に 1 件足す。 `hlc` が `ZERO`
@@ -96,12 +96,11 @@ impl Engine {
     }
 
     /// 列 `h` の場所 `slot` の cell は変わったのに、 時刻 `time` の変更が履歴に入らなかった (#1131): 列に抜けの印を立てる。 書き手は
-    /// inflight から出る前に呼ぶ。 sync する DB の列は控えを取れない (`history_point`) ので立てない。
+    /// inflight から出る前に呼ぶ。 印は 2 つを決める: 控え (`history_point`) を断るかと、 きれいに閉じた後でも次に書き手で開く時に
+    /// 揃えるか ([`Self::settle_history_at_open`])。 sync する DB の列は控えを取れないが、 揃えるために立てる (#1138)。
     #[cold]
     pub(super) fn hist_gap(&self, h: &HistCol, slot: u32, time: u64) {
-        if !h.is_sync() {
-            h.note_gap(slot, time);
-        }
+        h.note_gap(slot, time);
     }
 
     /// 紐 `hid` の cell を `value` に変える前に足せなかった (`time`): cell がもう同じ値なら変更ではない (抜けない) ので None。
@@ -908,7 +907,7 @@ impl Engine {
                 }
             }
             if let Err(e) = h.close_gap() {
-                eprintln!("warning: history of himo {}: changes missing from the history could not be settled ({e}); history points are refused until they are", h.hid);
+                eprintln!("warning: history of himo {}: changes missing from the history could not be settled ({e}); the next open by a writer or the next history point tries again", h.hid);
             }
             if timing {
                 let ms = |x: std::time::Instant, y: std::time::Instant| (y - x).as_secs_f64() * 1e3;
@@ -928,7 +927,7 @@ impl Engine {
         let Some(t) = self.hist_table_of(h.hid) else { return };
         // 全部の行を見る: 抜けの印は、 ここで揃えられなかった行だけに残す (途中で抜けたら印は残る)
         h.begin_heal();
-        if !h.is_sync() && let Err(e) = self.hist_open_column(h.hid) {
+        if let Err(e) = self.hist_open_column(h.hid) {
             self.record_fault(FaultKind::SegmentIo, &format!("history: cannot compare the column with its history ({e})"));
             h.note_gap(0, h.clock()); // どの行かは分からない (`end_heal` を呼ばないので、 次は全部の行を見る)
             return;
@@ -955,15 +954,15 @@ impl Engine {
         // 時刻まで進んでいないことがある。 前は列の時計の次で、 本当の書き込みより前の時刻を 「遅くとも」 と言った: レビュー 2 回目 D3)
         let wall = history::pack(Hlc { wall: now_ms(), logical: 0, peer: 0 });
         for (slot, eid, value, at, deleting) in appends {
-            let (time, mut extra) = match at {
-                Some(x) if x & OBSERVED_AT != 0 => (x & !OBSERVED_AT, flag::OBSERVED),
-                Some(x) => (x, 0),
-                None => (h.tick().max(wall), flag::OBSERVED),
+            let (time, order, mut extra) = match at {
+                Some((x, order)) if x & OBSERVED_AT != 0 => (x & !OBSERVED_AT, order, flag::OBSERVED),
+                Some((x, order)) => (x, order, 0),
+                None => (h.tick().max(wall), 0, flag::OBSERVED),
             };
             if deleting {
                 extra |= flag::DELETE;
             }
-            if h.note_raw(slot, eid, value, time, extra).is_err() {
+            if h.note_settled(slot, eid, value, time, extra, order).is_err() {
                 self.hist_gap(h, slot, self.hist_not_added(time));
             }
         }
@@ -995,7 +994,7 @@ impl Engine {
                 continue;
             }
             let next_first = i.checked_sub(1).map(|j| res[j].3).filter(|&nf| nf > last);
-            appends.push((slot, r, None, next_first.map(|nf| nf | OBSERVED_AT), true));
+            appends.push((slot, r, None, next_first.map(|nf| (nf | OBSERVED_AT, 0)), true));
         }
         let want = if live { self.himos[hid].get_value(slot) } else { None };
         let want = want.map(|raw| self.history_cell(h.hid, raw)).transpose()?;
@@ -1005,10 +1004,19 @@ impl Engine {
             None if want.is_none() => return Ok(()),
             _ => {}
         }
+        // 版数 `ver` の書き込みの (時刻, 順)。 最新の entry より後の時だけ。 sync する DB の列は順 (書き手) も揃える: 後から届く、 同じ
+        // (wall, logical) の別の peer の書き込みとの前後が、 その書き込みの届いていた peer と同じになる (#1138)
+        let at_version = |ver: Hlc, first: bool| {
+            let key = (history::pack(ver), if h.is_sync() { history::clock_order(ver) } else { 0 });
+            let newer = match h.latest_key(slot, eid) {
+                Some(top) => key > top,
+                None => first,
+            };
+            (ver != Hlc::ZERO && newer).then_some((key.0 | OBSERVED_AT, key.1))
+        };
         if !live {
             let tomb = self.tombstone_version_of(slot);
-            let at = (tomb != Hlc::ZERO).then(|| history::pack(tomb) | OBSERVED_AT).filter(|&x| top.is_some_and(|(_, tt)| x & !OBSERVED_AT > tt));
-            appends.push((slot, eid, None, at, true));
+            appends.push((slot, eid, None, at_version(tomb, false), true));
             return Ok(());
         }
         // 外さずに足すだけ: entry だけ届いた書き込みも手元で在った書き込み。 cell の値を 「遅くとも」 で足す (時刻は cell の版数が
@@ -1016,11 +1024,7 @@ impl Engine {
         // 書き出しをしない像では cell の版数や値が別の書き込み (使い回しで消した版数・別の住人の値) を指すことがあり、 書き出しの済んだ
         // entry まで外した
         let ver = if has_ver { self.version_of(slot, h.hid) } else { Hlc::ZERO };
-        let at = (ver != Hlc::ZERO)
-            .then(|| history::pack(ver))
-            .filter(|&vt| top.is_none_or(|(_, tt)| vt > tt))
-            .map(|vt| vt | OBSERVED_AT);
-        appends.push((slot, eid, want, at, false));
+        appends.push((slot, eid, want, at_version(ver, true), false));
         Ok(())
     }
 

@@ -369,6 +369,10 @@ fn gap_db(tag: &str, wal: bool) -> (Db, Arc<Engine>) {
 
 /// 区間は 2^`shift` 件。
 fn gap_db_at(path: &str, wal: bool, shift: u32) -> Arc<Engine> {
+    gap_db_with(path, wal, shift, false)
+}
+
+fn gap_db_with(path: &str, wal: bool, shift: u32, sync: bool) -> Arc<Engine> {
     let mut e = Engine::create_with_capacity(path, 4096).unwrap();
     e.define_table("t", 8).unwrap();
     e.define_himo_in("t", "x", ValueType::Number, 0).unwrap();
@@ -376,6 +380,10 @@ fn gap_db_at(path: &str, wal: bool, shift: u32) -> Arc<Engine> {
     e.define_himo_in("t", "l", ValueType::Leaf, 0).unwrap();
     e.define_table("other", 256).unwrap();
     e.define_himo_in("other", "z", ValueType::Number, 0).unwrap();
+    if sync {
+        e.set_peer_id(7);
+        e.enable_sync_tables().unwrap();
+    }
     e.flush().unwrap();
     e.persist_tables().unwrap();
     for c in [X, Y, L] {
@@ -493,6 +501,99 @@ fn a_missing_last_change_is_settled_after_a_clean_reopen() {
             assert_eq!(e.history_gap(Y).unwrap(), (0, None));
         }
     }
+}
+
+/// 控えの無い sync する DB: 今の時点の履歴の答えが cell と合う (`rows` は書いた行の全部、消えた行も)。
+fn agrees_now(e: &Engine, col: &str, rows: &[u64]) {
+    for &r in rows {
+        let cell = if e.is_live(r) { e.get(r, col) } else { None };
+        assert_eq!(e.value_at(r, col, u64::MAX).unwrap().value, cell, "row {r:#x}");
+        assert_eq!(e.history(r, col).unwrap().last().and_then(|c| c.value), cell, "row {r:#x}");
+        for v in 0..64 {
+            let has = e.pull_at(col, v, u64::MAX).unwrap().contains(&r);
+            assert_eq!(has, cell == Some(v), "row {r:#x} value {v}");
+        }
+    }
+}
+
+/// #1138: sync する DB は控えを取れないが、抜けは同じように覚えて、きれいに閉じて開き直した時に揃える。
+/// 上書き・外す・行の削除・Leaf の本文。
+#[test]
+fn a_synced_column_settles_missing_changes_at_the_next_open() {
+    let d = directory("synced-gap");
+    let e = gap_db_with(&d.0, true, 4, true);
+    let rows: Vec<u64> = (0..4).map(|_| e.entity_in("t").unwrap()).collect();
+    for i in 0..4u32 {
+        rows.iter().for_each(|&r| e.tie_to(r, X, i + 1));
+    }
+    for i in 0..16 {
+        e.tie_text_to(rows[0], L, &format!("text {i}"));
+    }
+    e.tie_to(rows[0], Y, 5u32);
+    let blocks = (Block::new(&d.0, &e, X, 1..2), Block::new(&d.0, &e, L, 1..2));
+    e.tie_to(rows[0], X, 40u32);
+    e.tie_to(rows[0], X, 41u32);
+    e.untie(rows[1], X);
+    e.try_delete(rows[2]).unwrap();
+    e.tie_text_to(rows[0], L, "last");
+    assert!(rows[..3].iter().all(|&r| e.history(r, X).unwrap().len() == 4), "前提: 本当に抜けた");
+    assert_eq!(e.history(rows[0], L).unwrap().len(), 16, "前提: Leaf も抜けた");
+    assert_ne!(e.history_gap(X).unwrap().0, 0);
+    assert_ne!(e.history_gap(L).unwrap().0, 0);
+    assert_eq!(e.history_gap(Y).unwrap(), (0, None), "抜けていない列に印が立った");
+    assert_eq!(e.history_point(&[X]), Err(HistoryPointError::Unsupported));
+    drop(e);
+    drop(blocks);
+    for _ in 0..2 {
+        let e = Engine::open_concurrent_with_oplog(&d.0, WAL).unwrap();
+        assert_eq!(e.history_heads_loaded(X), Ok(true), "前提: きれいに閉じた");
+        agrees_now(&e, X, &rows);
+        assert_eq!(e.get(rows[0], X), Some(41));
+        assert_eq!(e.get_text(rows[0], L), Some(&b"last"[..]));
+        // 最後の値だけを 1 件足す。抜けていない行と、2 回目に開いた時は増えない
+        assert_eq!(rows.iter().map(|&r| e.history(r, X).unwrap().len()).collect::<Vec<_>>(), [5, 5, 5, 4]);
+        let body = e.history(rows[0], L).unwrap();
+        assert_eq!(body.len(), 17);
+        assert_eq!(body[16].value, e.value_at(rows[0], L, u64::MAX).unwrap().value);
+        for c in [X, L] {
+            let (left, healed) = e.history_gap(c).unwrap();
+            assert!(left == 0 && healed.is_some(), "{c}: 揃えたのに印が残った");
+        }
+        assert_eq!(e.history_gap(Y).unwrap(), (0, None));
+    }
+}
+
+/// #1138: 揃える時に列の file を開けなくても、開く所で止まらず、印を残して次に開いた時に揃える。
+#[cfg(unix)]
+#[test]
+fn a_synced_column_that_cannot_be_read_keeps_its_gap() {
+    let d = directory("synced-unreadable");
+    let e = gap_db_with(&d.0, true, 4, true);
+    let r = e.entity_in("t").unwrap();
+    for i in 0..16u32 {
+        e.tie_to(r, X, i);
+    }
+    let block = Block::new(&d.0, &e, X, 1..2);
+    e.tie_to(r, X, 50u32);
+    let id = e.himo_id(X).unwrap();
+    drop(e);
+    drop(block);
+    // 大きさは見えるが開けない file (root は開けてしまうので、その環境では確かめられない)
+    let file = format!("{}/himo/{id:04}.seg", d.0);
+    let mode = |m: u32| std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(m)).unwrap();
+    mode(0);
+    if std::fs::File::open(&file).is_ok() {
+        return mode(0o644);
+    }
+    let e = Engine::open_concurrent_with_oplog(&d.0, WAL);
+    mode(0o644);
+    let e = e.unwrap();
+    assert_ne!(e.history_gap(X).unwrap().0, 0, "見ていないのに印を下ろした");
+    drop(e);
+    let e = Engine::open_concurrent_with_oplog(&d.0, WAL).unwrap();
+    assert_eq!(e.history_gap(X).unwrap().0, 0);
+    assert_eq!(e.get(r, X), Some(50));
+    agrees_now(&e, X, &[r]);
 }
 
 /// 開き直さなくても、空きが戻れば次の控えで揃う。まだ戻っていなければ断り続ける。
@@ -678,7 +779,7 @@ fn only_a_changed_cell_makes_a_gap() {
 }
 
 /// 電源断と I/O の失敗: 抜けた後の書き出し・閉じる・開き直して揃える途中の、どの点でも
-/// 「抜けているのに Ok」 が無い。
+/// 「抜けているのに Ok」 が無い。sync する DB は控えが無いので、印が下りた後の今の答えが cell と合う事を見る (#1138)。
 #[cfg(all(unix, feature = "crashsim"))]
 #[test]
 fn power_loss_and_errors_around_a_gap() {
@@ -687,13 +788,13 @@ fn power_loss_and_errors_around_a_gap() {
     const NAME: &str = "power_loss_and_errors_around_a_gap";
     if let Ok(mode) = std::env::var(CHILD) {
         enchudb_oplog::crashsim::start();
-        let e = gap_db_at("db", mode == "wal", 4);
+        let e = gap_db_with("db", mode != "local", 4, mode == "sync");
         let rows = [e.entity_in("t").unwrap(), e.entity_in("t").unwrap()];
         std::fs::write("rows", rows.map(u64::to_le_bytes).concat()).unwrap();
         for i in 0..8u32 {
             rows.iter().for_each(|&r| e.tie_to(r, X, i));
         }
-        let sync = |e: &Engine| if mode == "wal" { e.oplog_sync() } else { e.flush_clean() };
+        let sync = |e: &Engine| if mode == "local" { e.flush_clean() } else { e.oplog_sync() };
         if sync(&e).is_err() {
             std::process::exit(0); // 背景の書き出しの分だけ点がずれ、抜けを作る前に当たった回
         }
@@ -707,7 +808,24 @@ fn power_loss_and_errors_around_a_gap() {
         drop(e);
         drop(block);
         std::fs::write("reopen_at", enchudb_oplog::fault::count().to_string()).unwrap();
-        if let Ok(e) = Engine::open_concurrent_with_oplog("db", WAL) {
+        if mode == "sync" {
+            // 1 回だけの失敗: もう一度開けば揃う。列や版数の segment を初めて触る所で開けないと panic する (#534) ので、
+            // それも 「開けなかった」 と同じに扱う。答えの比べは外でする (食い違いの panic は隠さない)
+            let settled = (0..3).any(|_| {
+                let opened = std::panic::catch_unwind(|| {
+                    let e = Engine::open_concurrent_with_oplog("db", WAL).ok()?;
+                    let _ = (e.get(rows[0], X), e.history_gap(X).unwrap());
+                    Some(e)
+                });
+                let Ok(Some(e)) = opened else { return false };
+                let settled = e.history_gap(X).unwrap().0 == 0;
+                if settled {
+                    agrees_now(&e, X, &rows);
+                }
+                settled
+            });
+            assert!(settled, "失敗が無くなっても揃わない");
+        } else if let Ok(e) = Engine::open_concurrent_with_oplog("db", WAL) {
             match e.history_point(&[X]) {
                 Ok(_) => drop(agrees(&e, X, &rows)),
                 // 1 回だけの失敗: もう一度控えれば揃う
@@ -733,7 +851,7 @@ fn power_loss_and_errors_around_a_gap() {
         (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
     };
     let number = |p: String| std::fs::read_to_string(p).unwrap().parse::<u64>().unwrap();
-    for mode in ["wal", "local"] {
+    for mode in ["wal", "local", "sync"] {
         let d = directory(&format!("gap-loss-{mode}"));
         std::fs::create_dir(&d.0).unwrap();
         let base = format!("{}/base", d.0);
@@ -797,7 +915,12 @@ fn power_loss_and_errors_around_a_gap() {
                             .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
                             .collect();
                         let e = Engine::open_concurrent_with_oplog(&image, WAL).unwrap();
-                        agrees(&e, X, &rows);
+                        if mode == "sync" {
+                            assert_eq!(e.history_gap(X).unwrap().0, 0, "{mode} lost #{n}: 揃わない");
+                            agrees_now(&e, X, &rows);
+                        } else {
+                            agrees(&e, X, &rows);
+                        }
                         drop(e);
                         std::fs::remove_dir_all(&root).unwrap();
                     }

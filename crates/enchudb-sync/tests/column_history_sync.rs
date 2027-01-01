@@ -415,6 +415,108 @@ fn the_answers_survive_a_reopen() {
     }
 }
 
+/// #1138: 受けた書き込みで cell は変わったのに履歴に足せなかった (空き不足) 受け手は、 きれいに閉じて開き直した時に揃える。 揃えた後は、
+/// 今の時点の答えが抜けなかった受け手と同じ。 配り直しと、 負ける書き込み (勝った書き込みと同じ (wall, logical) の物も) が後から届いても
+/// 割れない。
+#[test]
+fn a_received_change_missing_from_the_history_is_settled_at_the_next_open() {
+    let create = |path: String, id: PeerId| {
+        cleanup(&path);
+        let mut e = Engine::create_with_cell_version(&path, 65_536).unwrap();
+        e.define_table("notes", 1000).unwrap();
+        e.define_himo_in("notes", "note", ValueType::Number, 0).unwrap();
+        e.enable_sync_tables().unwrap();
+        let eng = Engine::concurrentize_with_oplog(e, CAP).unwrap();
+        eng.set_peer_id(id);
+        assert_eq!(eng.declare_history_with_sections(COL, 4), Ok(true)); // 区間は 16 件
+        let transport: Arc<dyn Transport> = Arc::new(InMemoryTransport::new());
+        let syncer = Syncer::new(eng.clone(), transport.clone());
+        Peer { eng, transport, syncer, _dir: Dir(path) }
+    };
+    let path = tmp_path("gap");
+    let (b, c) = (create(path.clone(), 8), create(tmp_path("gap-ref"), 9));
+    let hid = b.hid();
+    let base = now_ms() + 5_000;
+    let p = |d: u64| pack(h(base + d, 0, 0));
+    let worlds = [0, 1, 2, 3].map(|i| enchudb_oplog::make_eid(3, i));
+    let [set, cleared, deleted, tied] = worlds;
+    let mut first: Vec<_> = worlds.iter().map(|&w| tie(h(base, 0, 3), 3, w, hid, 1)).collect();
+    first.extend((1..=11).map(|i| tie(h(base + i, 0, 3), 3, set, hid, i + 1)));
+    let last = [
+        tie(h(base + 20, 0, 3), 3, set, hid, 40),
+        untie(h(base + 21, 0, 3), 3, cleared, hid),
+        delete(h(base + 22, 0, 3), 3, deleted),
+        tie(h(base + 23, 0, 3), 3, set, hid, 41),
+        tie(h(base + 24, 0, 3), 3, tied, hid, 51), // 履歴に入った 50 と同じ (wall, logical)
+    ];
+    // 次の区間の file 名の所に directory を置くと、 17 件目から足せない
+    let block = std::path::Path::new(&path).join(format!("hist/{hid:04}.000001.sec"));
+    std::fs::create_dir(&block).unwrap();
+    for peer in [&b, &c] {
+        peer.receive(3, &first);
+        peer.receive(2, &[tie(h(base + 24, 0, 2), 2, tied, hid, 50)]);
+        peer.receive(3, &last);
+        assert_eq!(peer.eng.get(peer.row(set), COL), Some(41));
+    }
+    assert_eq!(b.versions(set).len(), 12, "前提: 本当に抜けた");
+    assert_eq!(c.versions(set).len(), 14);
+    assert_ne!(b.eng.history_gap(COL).unwrap().0, 0);
+    assert_eq!(c.eng.history_gap(COL).unwrap(), (0, None));
+    std::fs::remove_dir(&block).unwrap();
+    // きれいに閉じて開き直す
+    let mut dirs = Vec::new();
+    let mut reopen = |b: Peer| {
+        let Peer { eng, syncer, transport, _dir } = b;
+        drop((syncer, transport, eng));
+        dirs.push(_dir);
+        Peer::open(path.clone(), 8)
+    };
+    let settled = |b: &Peer, what: &str| {
+        for (w, want) in [(set, Some(41)), (cleared, None), (deleted, None), (tied, Some(51))] {
+            for peer in [b, &c] {
+                assert_eq!(peer.eng.get(peer.row(w), COL), want, "{what}: {w:#x} の今の値");
+                for t in [p(24), u64::MAX] {
+                    assert_eq!(peer.at(w, t).value, want, "{what}: {w:#x} の時点 {t}: {:?}", peer.versions(w));
+                }
+                for v in [1, 12, 15, 40, 41, 50, 51] {
+                    let has = peer.eng.pull_at(COL, v, u64::MAX).unwrap().contains(&peer.row(w));
+                    assert_eq!(has, want == Some(v), "{what}: {w:#x} 値 {v}");
+                }
+            }
+        }
+    };
+    let b = reopen(b);
+    settled(&b, "揃えた後");
+    assert_eq!(b.eng.history_gap(COL).unwrap().0, 0);
+    let b = reopen(b); // 揃えた版の順は、 もう一度開いても変わらない
+    settled(&b, "もう一度開いた後");
+    // 抜けていた間の答えは入らなかった版 (40) を含まず、 「不確か」 の印が立つ
+    assert_eq!((b.at(set, p(20)).value, b.at(set, p(20)).uncertain), (Some(12), true));
+    // 同じ record が配り直されれば、 入らなかった版も戻る
+    b.receive(3, &last);
+    settled(&b, "配り直し");
+    assert_eq!(b.at(set, p(20)).value, Some(40));
+    // 負ける書き込み: 抜けていた間の時刻と、 勝った書き込みと同じ (wall, logical) (順は peer: 1 < 3)
+    let losers = [(cleared, 21), (set, 22), (deleted, 22), (set, 23), (tied, 24)];
+    for peer in [&b, &c] {
+        peer.receive(1, &losers.map(|(w, d)| tie(h(base + d, 0, 1), 1, w, hid, 15)));
+        assert_eq!(peer.at(set, p(22)).value, Some(15), "前提: 負けた書き込みも履歴に入る");
+    }
+    settled(&b, "負けた書き込み");
+    let b = reopen(b);
+    settled(&b, "負けた書き込みの後に開き直し");
+    // 勝つ書き込み: 揃えた版と同じ (wall, logical) で、 peer が大きい (5 > 3)
+    for peer in [&b, &c] {
+        peer.receive(5, &[(set, 23, 60), (cleared, 21, 61), (tied, 24, 62)].map(|(w, d, v)| tie(h(base + d, 0, 5), 5, w, hid, v)));
+        for (w, v) in [(set, 60), (cleared, 61), (tied, 62)] {
+            assert_eq!(peer.eng.get(peer.row(w), COL), Some(v));
+            assert_eq!(peer.at(w, u64::MAX).value, Some(v), "勝った書き込み: {w:#x}: {:?}", peer.versions(w));
+            assert!(peer.eng.pull_at(COL, v, u64::MAX).unwrap().contains(&peer.row(w)));
+        }
+    }
+    drop(b);
+}
+
 /// 取り直した state の `as_of` が今の始まりより後なら、そこまで進める。
 #[test]
 fn a_bootstrap_restarts_the_history_at_its_as_of() {
