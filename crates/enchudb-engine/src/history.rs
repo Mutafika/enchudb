@@ -300,6 +300,7 @@ const E_TIME: usize = 32;
 const E_VALUE: usize = 40;
 const E_PEER: usize = 48;
 // 確定の線の直後に寄せた変更だけ、並べる時の peer (0) と元の書き手を別にする。0.42 までは空き。
+// 開く時に cell と突き合わせて足した変更 (`note_settled`) は、並べる時の peer と同じ値。
 const E_AUTHOR: usize = 52;
 // 最終 tick の元の論理時計。0 は 0.42 までの空き、通常の変更、または寄せた変更。
 const E_LOGICAL: usize = 56;
@@ -2941,9 +2942,22 @@ impl HistCol {
     }
 
     pub(crate) fn note_ordered(&self, slot: u32, eid: u32, value: Option<u64>, time: u64, extra: u32, order: u64) -> io::Result<bool> {
+        self.append_ordered(slot, eid, value, time, extra, order, false)
+    }
+
+    /// 開く時の突き合わせが足す 「遅くとも」 の entry: cell の版数の書き込みと同じ (時刻, 順) に並べる (sync する DB の列、 #1138)。
+    /// 後から届く書き込みとの前後が、 その書き込みが届いていた peer と同じになる (同じ (wall, logical) でも peer で決まる)。 元の書き手を
+    /// `E_AUTHOR` にも置き、 0.42 までの寄せた変更 (順を 0 に直す: [`Self::restore_sync_order`]) と見分ける。
+    pub(crate) fn note_settled(&self, slot: u32, eid: u32, value: Option<u64>, time: u64, extra: u32, order: u64) -> io::Result<bool> {
+        self.append_ordered(slot, eid, value, time, extra, order, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_ordered(&self, slot: u32, eid: u32, value: Option<u64>, time: u64, extra: u32, order: u64, settled: bool) -> io::Result<bool> {
         let v = value.unwrap_or(ABSENT);
         let sync = self.is_sync();
-        let order = if sync { order } else { 0 };
+        // 書き手の分からない (peer 0) 突き合わせの entry は順を持たない
+        let order = if sync && !(settled && order as u32 == 0) { order } else { 0 };
         // sync する DB の列: 確定済みの線以下の時刻の entry は足さない (線の直後に 「遅くとも」 で寄せる。 宣言の時の値は始まりちょうど)。
         // 受けた書き込みの道は呼ぶ前に決めている (LWW で負けた物は入れない): ここは開く時の突き合わせなど時刻を作る道の守り
         // 線の直後に寄せたのは本体に当たった変更だけ。元の時刻の違う書き手を peer 順に並べると、
@@ -2953,7 +2967,7 @@ impl HistCol {
         let (time, extra, order, author) = if sync && extra & flag::BASE == 0 && time <= fixed {
             (fixed.saturating_add(1), extra | flag::OBSERVED, 0, order as u32)
         } else {
-            (time, extra, order, 0)
+            (time, extra, order, if settled { order as u32 } else { 0 })
         };
         // 古い区間を捨てた列で始まり以下の時刻 (開く時の突き合わせの 「遅くとも」 が tombstone / cell の版数を使う時など): 始まりの直後に
         // 寄せる。 値の索引は始まり以下の差分を畳んだ後なので、 そのまま足すと索引に入らず、 また始まりより前に新しい entry が並ぶ
@@ -3833,7 +3847,12 @@ impl HistCol {
         let checked = self.meta_u64(H_ORDER_THROUGH);
         let end = self.mapped_end();
         let from = if checked > self.len() { self.boundary() } else { checked.max(self.boundary()) };
-        let moved = |e: Entry| e.flags & (flag::OBSERVED | flag::VOID) == flag::OBSERVED && e.order != 0;
+        // 開く時の突き合わせの entry (`note_settled`) も順を持つが、 元の書き手の欄が入っている (寄せた変更は 0 のまま)
+        let moved = |i: u64, e: Entry| {
+            e.flags & (flag::OBSERVED | flag::VOID) == flag::OBSERVED && e.order != 0
+                // SAFETY: valid が確かめた 64 B の中
+                && unsafe { std::ptr::read(self.ptr(i).add(E_AUTHOR) as *const u32) } == 0
+        };
         let mut first = None;
         let mut legacy = std::collections::HashSet::new();
         let exact = |e: Entry| {
@@ -3841,7 +3860,7 @@ impl HistCol {
         };
         for i in from..end {
             let Some(e) = self.valid(i) else { continue };
-            if first.is_none() && moved(e) {
+            if first.is_none() && moved(i, e) {
                 first = Some(i);
             }
             if exact(e) && e.order >> 32 == 0 {
@@ -3876,7 +3895,7 @@ impl HistCol {
         self.meta.flush(0, HEADER)?;
         enchudb_oplog::io_point("history.order.entries")?;
         for idx in first.unwrap_or(end)..end {
-            if let Some(e) = self.valid(idx).filter(|e| moved(*e)) {
+            if let Some(e) = self.valid(idx).filter(|e| moved(idx, *e)) {
                 // まだ列を公開していない。元の書き手も同じ entry の中に残す。
                 // SAFETY: valid が確かめた 64 B の中。列を開いている書き手だけがここで書く。
                 let ptr = self.ptr(idx);
@@ -4274,6 +4293,15 @@ impl HistCol {
             Some((_, e)) => Some(((e.value != ABSENT).then_some(e.value), e.time)),
             // 鎖の entry を全部捨てた identity: 最新は土台
             None => self.base_of(eid).map(|b| ((b.value != ABSENT).then_some(b.value), b.time)),
+        }
+    }
+
+    /// [`Self::latest_value`] の entry の (時刻, 同じ時刻の中の順)。 土台は順を持たない。
+    pub(crate) fn latest_key(&self, slot: u32, eid: u32) -> Option<(u64, u64)> {
+        self.drain();
+        match self.latest_of(slot, eid) {
+            Some((_, e)) => Some((e.time, e.order)),
+            None => self.base_of(eid).map(|b| (b.time, 0)),
         }
     }
 
@@ -5904,6 +5932,42 @@ mod tests {
             c.restore_sync_order(|eid| eid).unwrap();
             assert!(c.ambiguous_order());
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// #1138: 開く時の突き合わせが足した entry の順は、 旧版の寄せた変更を直す見直しに当たっても (書き出す前に落ちた後・旧版の entry の
+    /// 残る列) 変わらない。 同じ時刻の、 peer の小さい書き込みは前、 大きい書き込みは後ろに並ぶ。
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn settled_changes_keep_their_place_when_the_order_is_checked_again() {
+        let d = tmp("settled_order");
+        {
+            let c = HistCol::create(&d, 1, 10, 64).unwrap();
+            c.set_sync(true);
+            c.note_ordered(4, 4, Some(1), 20, 0, 3).unwrap();
+            c.note_settled(4, 4, Some(2), 30, flag::OBSERVED, 5).unwrap();
+            c.note_settled(5, 5, Some(9), 30, flag::OBSERVED, 0).unwrap(); // 書き手の分からない entry
+            c.persist_heads().unwrap();
+            c.put_meta_u64(H_ORDER_THROUGH, 0);
+            c.meta.flush_all().unwrap();
+        }
+        {
+            let ro = HistCol::open(&d, 1, 64, true).unwrap();
+            ro.set_sync(true);
+            ro.restore_sync_order(|_| panic!("直す物が無いのに繋ぎ直した")).unwrap();
+            assert!(!ro.heads_stale());
+        }
+        let c = HistCol::open(&d, 1, 64, false).unwrap();
+        c.set_sync(true);
+        c.restore_sync_order(|_| panic!("直す物が無いのに繋ぎ直した")).unwrap();
+        c.finish_open(|e| e).unwrap();
+        c.note_ordered(4, 4, Some(3), 30, 0, 4).unwrap();
+        assert_eq!(c.value_at(4, 4, 30).unwrap().value, Some(2), "負けた書き込みが後ろに並んだ");
+        assert_eq!(c.pull_at_e(2, 30).unwrap(), vec![4]);
+        c.note_ordered(4, 4, Some(4), 30, 0, 6).unwrap();
+        assert_eq!(c.value_at(4, 4, 30).unwrap().value, Some(4), "勝った書き込みが前に並んだ");
+        assert_eq!(c.identity_entries(4, 4).iter().map(|x| x.1).collect::<Vec<_>>(), [6, 5, 4, 3]);
+        drop(c);
         let _ = std::fs::remove_dir_all(&d);
     }
 
