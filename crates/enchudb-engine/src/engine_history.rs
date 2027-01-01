@@ -53,7 +53,14 @@ impl Engine {
             self.record_fault(FaultKind::DiskSpace, "history: cannot archive Leaf");
             return Err(if hlc == Hlc::ZERO || hlc == HIST_NO_TIME { h.clock() } else { history::pack(hlc) });
         };
-        let eid = if deleting { self.last_local_of_slot(slot) } else { self.generations().local(slot) };
+        let replayed = self.hist.replay_row.load(std::sync::atomic::Ordering::Relaxed);
+        let eid = if replayed != history::NO_ROW && self.generations().split(replayed).0 == slot {
+            replayed
+        } else if deleting {
+            self.last_local_of_slot(slot)
+        } else {
+            self.generations().local(slot)
+        };
         let (time, mut extra) = if hlc == Hlc::ZERO {
             // WAL の無い session のユーザの書き込み / 時刻を運ばない道 (行を畳む等): engine の時計 (印なし)。 WAL があれば WAL の時計も
             // 進める (後の WAL の書き込みの時刻がこれより前にならない。 レビュー B13)
@@ -919,6 +926,15 @@ impl Engine {
             // 再生で足した entry を繋ぐ
             let a = std::time::Instant::now();
             h.catch_up();
+            // sync する DB の列: 削除の後ろに書き込みが並んだ行のうち、 本当に消えている行は、 削除より後の書き込みを外す (#1093)。 生きた
+            // 行は触らない (前の版が、 前の住人の削除を今の住人の履歴に足した DB がある)
+            for (slot, eid) in h.take_suspects() {
+                if (self.last_local_of_slot(slot) != eid || self.slot_is_dead(slot))
+                    && let Err(e) = h.drop_writes_after_delete(slot, eid)
+                {
+                    eprintln!("warning: history of himo {}: cannot drop the writes after the delete of a row: {e}", h.hid);
+                }
+            }
             let b = std::time::Instant::now();
             if repair || h.gap_since() != 0 {
                 self.reconcile_history(&h);

@@ -175,6 +175,8 @@ const BASE_REC: usize = 32;
 const NONE: u64 = 0;
 /// 値の無い entry (untie / 削除) の値。
 pub const ABSENT: u64 = u64::MAX;
+/// 「行なし」 ([`HistSet::replay_row`])
+pub const NO_ROW: u32 = u32::MAX;
 /// 深さ (flags の下の 56 bit)。 深さは位置より小さい (identity の entry の数) ので越えない
 const DEPTH_MASK: u64 = (1 << 56) - 1;
 const FLAG_SHIFT: u32 = 56;
@@ -959,6 +961,10 @@ pub struct HistCol {
     test_abort_drop: std::sync::atomic::AtomicU8,
     /// 繋ぐのは 1 本ずつ (裏の係・読み手・繋ぎ直し。 同じ場所の entry を順に繋ぐ)
     apply_lock: Mutex<()>,
+    /// 書き手で開いてから、 開く道の終わり (再生の後) まで
+    opening: AtomicBool,
+    /// 開く間に、 削除の後ろに書き込みが並んだ (場所, identity)
+    suspects: Mutex<Vec<(u32, u32)>>,
     /// 書きかけ (entry を足してから cell を書き終えるまで) の書き手の数
     inflight: Box<[Pad<AtomicU32>]>,
     /// 履歴の位置を控える側が印を立てている間に来た書き手だけ、ここで印が外れるのを待つ。
@@ -1759,6 +1765,7 @@ impl HistCol {
         }
         let trim = Trimmed::load(&base_path(dir, hid), hid)?;
         let c = HistCol::new(dir, hid, meta, shift, heads, horizon, readonly);
+        c.opening.store(!readonly, Ordering::Relaxed);
         // 前の session の抜け: どの行かは残していない
         c.gap.lock().unwrap_or_else(|p| p.into_inner()).all = c.gap_since() != 0;
         // 0.40.0 の header では 0 (sync しない列の欄)
@@ -1891,6 +1898,8 @@ impl HistCol {
             #[cfg(feature = "crashsim")]
             test_abort_drop: std::sync::atomic::AtomicU8::new(0),
             apply_lock: Mutex::new(()),
+            opening: AtomicBool::new(false),
+            suspects: Mutex::new(Vec::new()),
             inflight: (0..STRIPES).map(|_| Pad(AtomicU32::new(0))).collect(),
             point_gate: parking_lot::RwLock::new(()),
             settled: Pad(AtomicU64::new(horizon)),
@@ -3122,6 +3131,11 @@ impl HistCol {
             let c = self.flags_cell(idx);
             c.store((c.load(Ordering::Acquire) | (u64::from(flag::VOID) << FLAG_SHIFT)) & !(u64::from(flag::LAZY) << FLAG_SHIFT), Ordering::Release);
             self.mark_entry_dirty(idx);
+            if extra & flag::DELETE != 0 && self.is_sync() {
+                // sync する DB の列: もう在る削除が届き直した。 削除が保存される前に落ちると、 自分の後の書き込みを WAL が足し直し、 行は削除が
+                // 届き直すまで生きる。 届き直した時に、 始めに届いた時と同じくその書き込みを外す (#1093)
+                return self.drop_later_writes(slot, &e);
+            }
             return Ok(());
         };
         e.flags = pl.flags;
@@ -4673,6 +4687,8 @@ impl HistCol {
             let mut last_time: Option<u64> = base.map(|b| b.time);
             let mut last_value: Option<u64> = base.map(|b| b.value);
             let mut last_order: Option<u64> = None;
+            // 開く間だけ: この identity の削除の後ろに書き込みが並んだら控える ([`Self::note_suspect`])
+            let mut deleted = false;
             while i < items.len() && items[i].0 == eid {
                 let (_, t, idx) = items[i];
                 i += 1;
@@ -4700,6 +4716,11 @@ impl HistCol {
                 last_time = Some(t);
                 last_value = Some(e.value);
                 last_order = (e.flags & flag::OBSERVED == 0).then_some(e.order);
+                if e.flags & flag::DELETE != 0 {
+                    deleted = true;
+                } else if sync && deleted {
+                    self.note_suspect(slot, eid);
+                }
                 let depth = depth0 + chain.len() as u64;
                 let (prev, jump) = match chain.last() {
                     // 土台から続ける最初の entry: 前は捨てた区間 (糸なし、 読みは土台へ)
@@ -4760,9 +4781,6 @@ impl HistCol {
                 items.push((e.eid, e.time, idx));
             }
         }
-        if let Some(e) = self.valid(also) {
-            take(&mut seen, also, &e, &mut items);
-        }
         let mut res = self.at(self.head(slot));
         while let Some((idx, e)) = res {
             // この住人の entry を prev でたどる (最初の entry の飛び糸 = 前の住人)
@@ -4778,6 +4796,11 @@ impl HistCol {
                 }
             }
             res = if ce.depth == 0 { self.at(ce.jump).filter(|(ji, _)| !seen.contains(ji)) } else { None };
+        }
+        // `also` は鎖をたどった後に足す: もう鎖に居る (前の住人の最後の) entry を先に 「見た」 にすると、 そこで止まってもっと前の住人を
+        // 落とす
+        if let Some(e) = self.valid(also) {
+            take(&mut seen, also, &e, &mut items);
         }
         // 足した entry から届く前の entry も (前の住人へ足した entry の prev)
         if let Some(mut e) = self.valid(also) {
@@ -4867,16 +4890,58 @@ impl HistCol {
         Ok(true)
     }
 
-    /// sync する DB の列: 鎖の途中に入れた削除 `x` (位置 `idx`、 繋ぐ lock の下) より後の時刻の、 同じ identity の削除でない entry を
-    /// 外して (`VOID`) 場所を繋ぎ直す。 値の行集合は捨てる (稀: 削除を知らずに書いた書き込みが削除より先に届いた時だけ)。
-    fn void_after_delete(&self, slot: u32, idx: u64, x: &Entry) -> io::Result<()> {
+    /// 開く間だけ: 場所 `slot` の identity `eid` の鎖で、 削除の後ろに書き込みが並んだ。 繋ぐ所では、 行が本当に消えているかを決めない (再生の
+    /// 途中では分からない)。 開く道の終わりに、 消えている行だけ [`Self::drop_writes_after_delete`] で外す。
+    fn note_suspect(&self, slot: u32, eid: u32) {
+        if self.opening.load(Ordering::Acquire) {
+            self.suspects.lock().unwrap_or_else(|p| p.into_inner()).push((slot, eid));
+        }
+    }
+
+    /// 開く道の終わり: 控えた行 (場所, identity) を渡し、 控えるのを止める。
+    pub(crate) fn take_suspects(&self) -> Vec<(u32, u32)> {
+        self.opening.store(false, Ordering::Release);
+        let mut v = std::mem::take(&mut *self.suspects.lock().unwrap_or_else(|p| p.into_inner()));
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    /// sync する DB の列: 消えた identity `eid` (場所 `slot`) の、 最初の削除より後の書き込みを外す (削除優先。 届いた時に外した書き込みが、
+    /// きれいに閉じなかった後の繋ぎ直し・再生で鎖に戻る: #1093)。 行が消えている事は呼び手が確かめる。
+    pub(crate) fn drop_writes_after_delete(&self, slot: u32, eid: u32) -> io::Result<()> {
+        let _one = self.apply_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let mut first = None;
+        let mut cur = self.latest_of(slot, eid);
+        while let Some((_, e)) = cur {
+            if e.flags & flag::DELETE != 0 {
+                first = Some(e);
+            }
+            cur = if e.depth == 0 { None } else { self.at(e.prev).filter(|(_, p)| p.depth < e.depth && p.eid == eid) };
+        }
+        match first {
+            Some(e) => self.drop_later_writes(slot, &e),
+            None => Ok(()),
+        }
+    }
+
+    /// 鎖に居る削除 `x` (場所 `slot`、 繋ぐ lock の下) より後の書き込みがあれば外す。 無ければ何もしない。
+    fn drop_later_writes(&self, slot: u32, x: &Entry) -> io::Result<()> {
+        match self.writes_after(slot, x).first() {
+            Some(&i) => self.void_after_delete(slot, i, x),
+            None => Ok(()),
+        }
+    }
+
+    /// identity `x.eid` の鎖で、 削除 `x` より後の時刻の、 削除でない entry の位置 (新しい方から)。
+    fn writes_after(&self, slot: u32, x: &Entry) -> Vec<u64> {
         let mut later = Vec::new();
         let mut cur = self.latest_of(slot, x.eid);
         while let Some((ci, ce)) = cur {
             if (ce.time, ce.order) <= (x.time, x.order) {
                 break;
             }
-            if ci != idx && ce.flags & flag::DELETE == 0 {
+            if ce.flags & flag::DELETE == 0 {
                 later.push(ci);
             }
             if ce.depth == 0 {
@@ -4884,6 +4949,13 @@ impl HistCol {
             }
             cur = self.at(ce.prev).filter(|(_, p)| p.depth < ce.depth);
         }
+        later
+    }
+
+    /// sync する DB の列: 削除 `x` (繋ぐ lock の下。 `idx` は、 鎖の途中に入れた時はその位置) より後の時刻の、 同じ identity の削除でない
+    /// entry を外して (`VOID`) 場所を `idx` も足して繋ぎ直す。 値の行集合は捨てる (稀: 削除を知らずに書いた書き込みが削除より先に届いた時だけ)。
+    fn void_after_delete(&self, slot: u32, idx: u64, x: &Entry) -> io::Result<()> {
+        let later = self.writes_after(slot, x);
         if !later.is_empty() {
             // 書き出した印より前の entry を書き換える前に 「繋ぎ直した」 を置く (`relink_slot` と同じ)
             self.note_relink(idx)?;
@@ -5232,6 +5304,9 @@ pub struct Histories {
     owned: Mutex<Vec<Arc<HistCol>>>,
     /// きれいに閉じなかった後に開いた: WAL の再生の後に cell と突き合わせる (`Engine::settle_history_at_open`)
     pub repair: AtomicBool,
+    /// WAL の再生が当てている、 自分の record の行 (世代 | 場所)。 無ければ [`NO_ROW`]。 場所の世代は後の住人の物でありうるので、 履歴は
+    /// この行の変更として足す (前の住人の削除を、 今の住人の履歴に足さない)
+    pub replay_row: AtomicU32,
     /// 紐ごとの読み手の印 (古い区間を外す前に、 前の境を見ていた読み手が居なくなるのを待つ)。 宣言した紐だけ作り、 落とさない
     pins: OnceLock<Box<[OnceLock<Box<PinSet>>]>>,
     /// 古い区間を捨てるのは 1 本ずつ
@@ -5491,6 +5566,7 @@ impl Default for Histories {
             table: OnceLock::new(),
             owned: Mutex::new(Vec::new()),
             repair: AtomicBool::new(false),
+            replay_row: AtomicU32::new(NO_ROW),
             pins: OnceLock::new(),
             trim_lock: Mutex::new(()),
             decl_lock: Mutex::new(()),
@@ -5977,6 +6053,86 @@ mod tests {
             c.restore_sync_order(|eid| eid).unwrap();
             assert!(c.ambiguous_order());
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// #1093: 届いた削除を繋ぐ前に落ちた列は、 開く時に削除の後ろへ書き込みが並ぶ。 その identity を控え、 外すと最初の削除より後の
+    /// 書き込みだけが消える (2 つの削除の間の物も)。 外すまでは何も変えない (行が消えているかは engine が決める)。 場所のもっと前の住人と
+    /// 次の住人は残る。
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn writes_after_the_first_delete_are_noted_while_opening_and_dropped_on_request() {
+        // 場所 4 の住人: 20 (消えた) → 4 (後の書き込みの後に削除が 2 つ届いた) → 36 (今の住人)。 場所は番号の下位 4 bit
+        let slot_of = |e: u32| e & 15;
+        for residents in [1, 3] {
+            let d = tmp("after_first_delete");
+            {
+                let c = HistCol::create(&d, 1, 10, 64).unwrap();
+                c.set_sync(true);
+                if residents == 3 {
+                    c.note_ordered(4, 20, Some(7), 30, 0, 3).unwrap();
+                    c.note_ordered(4, 20, None, 40, flag::DELETE, 3).unwrap();
+                }
+                for (v, t) in [(3, 78), (4, 123), (5, 150)] {
+                    c.note_ordered(4, 4, Some(v), t, 0, 3).unwrap();
+                }
+                c.catch_up();
+                c.persist_heads().unwrap();
+                assert!(c.take_suspects().is_empty());
+                // 繋ぐ前に落ちた entry
+                c.note_ordered(4, 4, None, 82, flag::DELETE, 5).unwrap();
+                c.note_ordered(4, 4, None, 200, flag::DELETE, 7).unwrap();
+                if residents == 3 {
+                    c.note_ordered(4, 36, Some(9), 400, 0, 3).unwrap();
+                }
+                c.flush_sections(true).unwrap();
+            }
+            let c = HistCol::open(&d, 1, 64, false).unwrap();
+            c.set_sync(true);
+            c.finish_open(slot_of).unwrap();
+            let times = |eid: u32| c.identity_entries(4, eid).iter().map(|x| x.0).collect::<Vec<_>>();
+            assert_eq!(times(4), [200, 150, 123, 82, 78], "行が消えていると決まるまで外さない");
+            assert_eq!(c.take_suspects(), [(4, 4)]);
+            c.drop_writes_after_delete(4, 4).unwrap();
+            assert_eq!(times(4), [200, 82, 78]);
+            assert!(c.pull_at_e(4, 130).unwrap().is_empty() && c.pull_at_e(5, 160).unwrap().is_empty());
+            assert_eq!(c.value_at(4, 4, 81).unwrap().value, Some(3));
+            if residents == 3 {
+                assert_eq!((times(20), times(36)), (vec![40, 30], vec![400]), "場所の他の住人");
+                c.drop_writes_after_delete(4, 20).unwrap();
+                assert_eq!((times(20), times(4), times(36)), (vec![40, 30], vec![200, 82, 78], vec![400]));
+            }
+            drop(c);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    /// #1093: もう在る削除が届き直したら、 その後ろに足し直された書き込みを外す。 場所のもっと前の住人は残る。
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_delete_that_arrives_again_drops_the_writes_added_after_it() {
+        let d = tmp("delete_again");
+        let c = HistCol::create(&d, 1, 10, 64).unwrap();
+        c.set_sync(true);
+        c.note_ordered(4, 20, Some(7), 30, 0, 3).unwrap();
+        c.note_ordered(4, 20, None, 40, flag::DELETE, 3).unwrap();
+        c.note_ordered(4, 4, Some(3), 78, 0, 3).unwrap();
+        c.note_ordered(4, 4, None, 82, flag::DELETE, 5).unwrap();
+        c.note_ordered(4, 4, Some(4), 123, 0, 2).unwrap();
+        let times = |eid: u32| c.identity_entries(4, eid).iter().map(|x| x.0).collect::<Vec<_>>();
+        assert_eq!(times(4), [123, 82, 78]);
+        assert_eq!(c.pull_at_e(4, 130).unwrap(), vec![4]);
+        for _ in 0..2 {
+            c.note_ordered(4, 4, None, 82, flag::DELETE, 5).unwrap();
+            assert_eq!(times(4), [82, 78]);
+            assert!(c.pull_at_e(4, 130).unwrap().is_empty());
+        }
+        // 前の住人になった後の外し
+        c.note_ordered(4, 4, Some(4), 124, 0, 2).unwrap();
+        c.note_ordered(4, 36, Some(9), 400, 0, 3).unwrap();
+        c.note_ordered(4, 4, None, 82, flag::DELETE | flag::PEND, 5).unwrap();
+        assert_eq!((times(20), times(4), times(36)), (vec![40, 30], vec![82, 78], vec![400]));
+        drop(c);
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -1951,3 +1951,167 @@ fn a_local_fold_does_not_leave_two_rows_with_one_name() {
     assert_eq!(b.syncer.pull_once(3).received, 0, "畳み終えた record が届き続ける");
     assert_eq!(b.row(w1), b.row(w3));
 }
+
+// ─── 削除より後の書き込みが、 落ちた後に履歴へ戻らない (#1093) ───
+
+/// 落ちる子 process の役 (変数があれば)。 削除 (t82) より後の時刻の書き込みが先に入り、 値の行集合を引いて鎖に繋がれた後に削除が届き、
+/// きれいに閉じずに落ちる。 `own`: 後の書き込みが相手の t123 でなく自分の書き込み (WAL に載り、 `sync` でなければ開く時に再生される)。
+fn late_delete_child() {
+    let Ok(path) = std::env::var("COLHIST_LATE_DEL_CHILD") else { return };
+    let base: u64 = std::env::var("COLHIST_LATE_DEL_BASE").unwrap().parse().unwrap();
+    let variant = std::env::var("COLHIST_LATE_DEL_VARIANT").unwrap();
+    let has = |k: &str| variant.split('+').any(|x| x == k);
+    let w = enchudb_oplog::make_eid(3, 0);
+    let b = small_peer_at(path, 2, 8, false);
+    let hid = b.hid();
+    b.receive(3, &[tie(h(base + 78, 0, 3), 3, w, hid, 3)]);
+    if has("own") {
+        // 時計を先の時刻へ進めてから書く (自分の書き込みの時刻は t123 より後)
+        b.receive(3, &[tie(h(base + 123, 0, 3), 3, enchudb_oplog::make_eid(3, 1), hid, 9)]);
+        assert!(b.eng.try_tie_to_by_id(b.row(w), hid, 4u32).is_ok());
+        b.eng.oplog_commit();
+    } else {
+        b.receive(3, &[tie(h(base + 123, 0, 3), 3, w, hid, 4)]);
+    }
+    assert_eq!(b.versions(w).len(), 2, "前提: 後の書き込みが履歴に入っている");
+    let _ = b.eng.pull_at(COL, 9, u64::MAX >> 1);
+    if has("fill") {
+        while let Ok(r) = b.eng.entity_in("notes") {
+            b.eng.tie_to(r, COL, 100u32);
+        }
+    }
+    b.receive(5, &[delete(h(base + 82, 0, 5), 5, w)]);
+    if has("twice") {
+        // 2 人目の削除は後の書き込みより後の時刻 (最新の削除とだけ比べると、 間の書き込みが戻る)
+        b.receive(7, &[delete(h(base + 400_000, 0, 7), 7, w)]);
+    }
+    if has("read") {
+        assert!(b.versions(w).iter().all(|v| v.1 != Some(4)), "前提: 落ちる前は外れている");
+    }
+    if has("sync") {
+        b.eng.oplog_sync().unwrap();
+    }
+    std::process::abort();
+}
+
+/// 削除が届いた後に落ちて開き直しても、 削除より後の書き込みは履歴に戻らず、 時刻の順に受けた peer と同じ版が並ぶ。
+///
+/// 削除が保存される前に落ちた自分の書き込み (`own` + `nosync`) だけは、 WAL の再生が行ごと生かす (履歴の最新 = cell)。 保存される前に
+/// 落ちた削除は相手から届き直し (読んだ位置も戻っている)、 その時に行も履歴も消える。
+#[test]
+fn a_write_removed_by_a_late_delete_stays_removed_after_a_crash() {
+    late_delete_child();
+    let w = enchudb_oplog::make_eid(3, 0);
+    for variant in [
+        "sync", "sync+fill", "nosync", "nosync+fill", "sync+twice", "nosync+twice+read",
+        "own+sync", "own+nosync", "own+nosync+read", "own+nosync+fill+read", "own+nosync+twice+read",
+    ] {
+        let base = now_ms() + 600_000;
+        let path = tmp_path("late-del-crash");
+        let st = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "a_write_removed_by_a_late_delete_stays_removed_after_a_crash", "--test-threads", "1"])
+            .env("COLHIST_LATE_DEL_CHILD", &path)
+            .env("COLHIST_LATE_DEL_BASE", base.to_string())
+            .env("COLHIST_LATE_DEL_VARIANT", variant)
+            .output()
+            .unwrap();
+        let b = Peer::open(path, 2);
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::process::ExitStatusExt::signal(&st.status), Some(6), "前提: 子が最後に落ちた ({variant}): {}", String::from_utf8_lossy(&st.stdout));
+        let mut want = vec![(pack(h(base + 78, 0, 3)), Some(3), false), (pack(h(base + 82, 0, 5)), None, true)];
+        if variant.contains("twice") {
+            want.push((pack(h(base + 400_000, 0, 7)), None, true));
+        }
+        for again in [false, true] {
+            if again {
+                b.receive(5, &[delete(h(base + 82, 0, 5), 5, w)]);
+                if variant.contains("twice") {
+                    b.receive(7, &[delete(h(base + 400_000, 0, 7), 7, w)]);
+                }
+            } else if variant.contains("own+nosync") {
+                assert_eq!(b.versions(w).last().unwrap().1, b.eng.get(b.row(w), COL), "{variant}: 履歴の最新と cell");
+                continue;
+            }
+            assert!(!b.eng.is_live(b.row(w)), "{variant}: 行が生きている");
+            assert_eq!(b.versions(w), want, "{variant} (届き直した {again}): 版の並び");
+            assert_eq!(b.at(w, pack(h(base + 80, 0, 0))).value, Some(3), "{variant}: 削除より前の値");
+            for t in [90, 130, 300_000] {
+                assert_eq!(b.at(w, pack(h(base + t, 0, 0))).value, None, "{variant}: 削除より後 (+{t}) の値");
+            }
+            for v in [3, 4] {
+                assert!(!b.eng.pull_at(COL, v, pack(h(base + 300_000, 0, 0))).unwrap().contains(&b.row(w)), "{variant}: 値 {v} の行集合に消えた行が居る");
+            }
+        }
+    }
+}
+
+/// 子: 自分の行を書いて書き出した後、 消して同じ場所を使い回すのを繰り返して落ちる。 間に受信を挟む (読んだ位置の書き出しが、 使い回しの
+/// 記録 `prev.seg` を進める)。 WAL には、 作った record も使い回しの記録も残っていない前の住人の削除・外しが残る。
+fn former_row_child() {
+    let Ok(path) = std::env::var("COLHIST_FORMER_CHILD") else { return };
+    let base: u64 = std::env::var("COLHIST_FORMER_BASE").unwrap().parse().unwrap();
+    let has = |k: &str| std::env::var("COLHIST_FORMER_HOW").unwrap().contains(k);
+    let b = small_peer_at(path, 2, 8, false);
+    fill(&b);
+    b.eng.oplog_sync().unwrap();
+    for i in 0..4u64 {
+        for v in 100..108 {
+            for e in b.eng.pull_raw(COL, v) {
+                if i == 0 {
+                    println!("ROW {e} {v}");
+                }
+                if has("untie") {
+                    b.eng.untie(e, COL);
+                }
+                b.eng.delete(e);
+            }
+        }
+        b.eng.oplog_commit();
+        b.receive(3, &[tie(h(base + i, 0, 3), 3, enchudb_oplog::make_eid(3, i as u32), b.hid(), 9)]);
+        if i < 3 || !has("empty") {
+            fill(&b);
+        }
+    }
+    b.eng.oplog_commit();
+    std::process::abort();
+}
+
+/// 落ちた後の再生は、 場所の前の住人の削除・外しを、 前の住人の履歴に足す。 同じ場所に居る今の住人 (`empty`: 開き直した後に入る次の
+/// 住人) の履歴には足さない (前の版は今の住人の履歴の頭に 「消えた」 を足した)。
+#[test]
+fn a_replayed_delete_of_a_former_row_is_not_added_to_the_current_row() {
+    former_row_child();
+    for how in ["delete", "untie", "delete+empty", "untie+empty"] {
+        let path = tmp_path("former-row");
+        let st = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "a_replayed_delete_of_a_former_row_is_not_added_to_the_current_row", "--nocapture", "--test-threads", "1"])
+            .env("COLHIST_FORMER_CHILD", &path)
+            .env("COLHIST_FORMER_BASE", (now_ms() + 60_000).to_string())
+            .env("COLHIST_FORMER_HOW", how)
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&st.stdout);
+        let former: Vec<(u64, u64)> = out
+            .lines()
+            .filter_map(|l| l.split_once("ROW ")?.1.split_once(' '))
+            .map(|(e, v)| (e.parse().unwrap(), v.trim().parse().unwrap()))
+            .collect();
+        assert!(!st.status.success() && former.len() > 4, "前提: 子が行を書いて落ちた ({how}): {out}");
+        let b = Peer::open(path, 2);
+        let rows = || (100..108u64).flat_map(|v| b.eng.pull_raw(COL, v as u32).into_iter().map(move |e| (e, v))).collect::<Vec<_>>();
+        if how.contains("empty") {
+            assert!(rows().is_empty(), "前提: 場所が空いたまま落ちた ({how})");
+            fill(&b);
+        }
+        let versions = |e: u64| b.eng.history(e, COL).unwrap().iter().map(|c| (c.value, c.deleted)).collect::<Vec<_>>();
+        assert!(!rows().is_empty(), "前提: 生きた行がある ({how})");
+        for (e, v) in rows() {
+            assert!(former.iter().all(|f| f.0 != e), "前提: 場所の次の住人");
+            assert_eq!(versions(e), [(Some(v), false)], "生きた行 {e:x} ({how})");
+        }
+        for (e, v) in former {
+            // 外した後に消した行の 「消えた」 が入るかは問わない (#1144)
+            assert_eq!(versions(e)[..2], [(Some(v), false), (None, how.contains("delete"))], "前の住人 {e:x} ({how})");
+        }
+    }
+}
