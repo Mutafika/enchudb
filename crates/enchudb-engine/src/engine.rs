@@ -886,6 +886,17 @@ enum FoldRefused {
     Changed,
     /// 畳めない組 (同じ行 / 生きていない行 / 自分の行を翻訳した行へ / 別の表)
     Never(String),
+    /// #1139: 消える行の列の履歴を残る行へ写す空きが無い。 何も変えていない (空きが戻れば畳める)
+    HistoryFull,
+}
+
+/// 2 行を畳む時に、 消える行の列の履歴を残る行へ写す空きが無ければ ([`Engine::merge_rows_if`]、 #1139)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OnFullHistory {
+    /// 畳まない (`FoldRefused::HistoryFull`)。 受信の道: record を再配送させ、 空きが戻ってから畳む
+    Refuse,
+    /// 履歴を失っても畳む。 再配送の無い道 (手元の書き込みの後・削除の後始末): 断ると、 同じ名前の生きた行が 2 つ残る
+    Fold,
 }
 
 /// #581 の切り離し (`Engine::split_later_identities`) の結果。
@@ -10526,7 +10537,7 @@ mod reuse_order_tests {
                 for (name, t) in [(TMP, t(1)), (new, t(2))] {
                     let e = eng.resolve_remote_eid(world, k).expect("前提: C の行に場所を払い出した");
                     assert!(eng.remote_tie_apply(e, k, name, t), "前提: C の行の名前を当てた");
-                    eng.note_name_write(e, world, k, u64::from(name), t);
+                    eng.note_name_write(e, world, k, u64::from(name), t).unwrap();
                     assert!(eng.settle_names(e, k).is_ok());
                 }
                 if let Some(w) = gone {
@@ -25120,6 +25131,13 @@ impl Engine {
     /// - 同じ行 / どちらも行が無い時は何もしない (どちらも無い時、 後から届いた 2 つの世界番号は別の行になりうる。 主キーの
     ///   ある表なら主キーで束ねる)
     pub fn apply_alias(&self, eid: enchudb_oplog::EntityId, same_as: enchudb_oplog::EntityId) -> bool {
+        self.apply_alias_result(eid, same_as).applied()
+    }
+
+    /// [`Self::apply_alias`] の結果付きの形 (#1139)。 `RejectedCapacity` = 畳む行の列の履歴を写す空きが無い (何も変えていない = 再配送
+    /// させる)。
+    pub fn apply_alias_result(&self, eid: enchudb_oplog::EntityId, same_as: enchudb_oplog::EntityId) -> RemoteApply {
+        let lww = |changed: bool| if changed { RemoteApply::Applied } else { RemoteApply::Stale };
         let self_peer = self.peer_id.load(std::sync::atomic::Ordering::Acquire);
         let local_of = |w: enchudb_oplog::EntityId| -> Option<u32> {
             if enchudb_oplog::eid_peer(w) == self_peer {
@@ -25144,19 +25162,22 @@ impl Engine {
             true
         };
         match (local_of(eid), local_of(same_as)) {
-            (Some(a), Some(b)) if a == b => false,
+            (Some(a), Some(b)) if a == b => RemoteApply::Stale,
             (Some(a), Some(b)) => {
                 let own = |l: u32| self.eid_translator.reverse(l).is_none();
                 let (src, dst) = if own(a) { (b, a) } else { (a, b) };
                 if own(src) {
-                    return false;
+                    return RemoteApply::Stale;
                 }
                 let e = |l: u32| enchudb_oplog::make_eid(self_peer, l);
-                self.merge_entity_into(e(src), e(dst)).is_ok()
+                match self.merge_rows_if(e(src), e(dst), || true, OnFullHistory::Refuse) {
+                    Err(FoldRefused::HistoryFull) => RemoteApply::RejectedCapacity,
+                    r => lww(r.is_ok()),
+                }
             }
-            (Some(a), None) => alias_to(same_as, a),
-            (None, Some(b)) => alias_to(eid, b),
-            (None, None) => false,
+            (Some(a), None) => lww(alias_to(same_as, a)),
+            (None, Some(b)) => lww(alias_to(eid, b)),
+            (None, None) => RemoteApply::Stale,
         }
     }
 
@@ -25177,16 +25198,18 @@ impl Engine {
     ///    記録も残さない)。 自分の行の slot は使い回さない (別名が slot を指す世界番号そのもの)
     ///
     /// oplog には何も積まない (相手には 「同じ entity」 の知らせで伝える、 #178)。 自分の行を翻訳した行に畳むのは Err (その行に
-    /// 書いた record の宛名が相手の世界番号になる。 逆に畳む)。 同じ行 / 生きていない行も Err。
+    /// 書いた record の宛名が相手の世界番号になる。 逆に畳む)。 同じ行 / 生きていない行も Err。 列の履歴を宣言した sync する DB で、 src の
+    /// 履歴を dst へ写す空きが無い時も、 何も変えずに Err (#1139)。
     /// 畳んでいる間に src に届いた record (写像を引いた後で当てる前) は失われうる (sync の当てを止めてから呼ぶこと)。
     pub fn merge_entity_into(
         &self,
         src: enchudb_oplog::EntityId,
         dst: enchudb_oplog::EntityId,
     ) -> Result<usize, String> {
-        match self.merge_rows_if(src, dst, || true) {
+        match self.merge_rows_if(src, dst, || true, OnFullHistory::Refuse) {
             Ok(n) => Ok(n),
             Err(FoldRefused::Never(why)) => Err(why),
+            Err(FoldRefused::HistoryFull) => Err("merge_entity_into: no space to copy the history of src".into()),
             Err(FoldRefused::Changed) => unreachable!("条件は付けていない"),
         }
     }
@@ -25198,6 +25221,7 @@ impl Engine {
         src: enchudb_oplog::EntityId,
         dst: enchudb_oplog::EntityId,
         same: impl FnOnce() -> bool,
+        full: OnFullHistory,
     ) -> Result<usize, FoldRefused> {
         self.check_writable();
         let self_peer = self.peer_id.load(std::sync::atomic::Ordering::Acquire);
@@ -25234,6 +25258,12 @@ impl Engine {
         #[cfg(test)]
         if let Some(wal) = self.oplog.as_ref() {
             fold_locked_hook::call(wal);
+        }
+        // 列の履歴 (sync する DB): s の書き込みを d の鎖へ写す (束ねた行は 2 つの identity の書き込みを HLC の順に合わせた物)。 #1139: 何かを
+        // 変える前に写し、 写せなければ畳まない (前は写せないまま s の entry を外し、 畳んだ行の過去の版が全部消えた)
+        let srow = self.generations().local(s);
+        if !self.hist_fold_copy(s, d, full == OnFullHistory::Refuse) && full == OnFullHistory::Refuse {
+            return Err(FoldRefused::HistoryFull);
         }
         let to = enchudb_oplog::make_eid(self_peer, d);
         let mut moved = 0;
@@ -25305,9 +25335,6 @@ impl Engine {
                 }
             }
         }
-        // 列の履歴 (sync する DB): s の書き込みを d の鎖へ写す (束ねた行は 2 つの identity の書き込みを HLC の順に合わせた物)
-        let srow = self.generations().local(s);
-        self.hist_fold_copy(s, d);
         // 2. cell を 1 つずつ
         for hid in 0..self.himos.len() {
             let h = hid as u16;
@@ -27397,11 +27424,12 @@ impl Engine {
     /// himo_id の範囲チェックは呼び元が済ませている — 範囲外は他の write 経路と
     /// 同じく `himos[hid]` の panic になる)。
     fn set_cell_local(&self, local: u32, himo_id: u16, value: impl Into<u64>, hlc: enchudb_oplog::Hlc) -> bool {
-        self.set_cell_in(None, local, himo_id, value, hlc)
+        self.set_cell_in(None, local, himo_id, value, hlc).applied()
     }
 
     /// `set_cell_local` の、 行 `local` の lock を握っている呼び手も呼べる形。 `row` が握っている証 (握り直さない)、 `None` なら
-    /// 当てる間だけ握る。
+    /// 当てる間だけ握る。 `Stale` は LWW で負けた (cell は変えない)、 `RejectedCapacity` は空きの不足 (列を伸ばせない = 何も書いていない /
+    /// #1139: sync する DB で、 負けた書き込みを列の履歴に足せない)。
     fn set_cell_in(
         &self,
         row: Option<&crate::row_lock::RowWrite<'_>>,
@@ -27409,11 +27437,11 @@ impl Engine {
         himo_id: u16,
         value: impl Into<u64>,
         hlc: enchudb_oplog::Hlc,
-    ) -> bool {
+    ) -> RemoteApply {
         let value = value.into();
         // 列の幅に入らない値 (u32 の列への大きな値、 sync で届いた幅違い) は書かない
         if !self.fits(himo_id as usize, value) {
-            return false;
+            return RemoteApply::Stale;
         }
         let _own = row.is_none().then(|| self.row_locks.write(local));
         debug_assert!(self.row_locks.held_by_me(local), "行 {local} の lock を握っていない");
@@ -27421,10 +27449,10 @@ impl Engine {
         // 必ず違う — 中身の比べは slot を取る前に `remote_tieleaf_apply` が済ませている)
         if !self.accepts_write(local, himo_id, hlc, || self.himos[himo_id as usize].get_value(local) != Some(value)) {
             // 履歴 (sync する DB): LWW で負けた書き込みも書き込みの集まりに入れる (cell は変えない)
-            if self.hist.any() {
-                self.hist_note_lost(local, himo_id, Some(value), hlc);
+            if self.hist.any() && !self.hist_note_lost(local, himo_id, Some(value), hlc) {
+                return RemoteApply::RejectedCapacity;
             }
-            return false;
+            return RemoteApply::Stale;
         }
         let named_before = self.pk_name_before(local, himo_id).map(|old| (old, self.version_of(local, himo_id)));
         // #1113: 改名は、 名前の cell を書き換える前に今までの名前を年表へ載せる。 名前の削除を広げる側 ([`Self::remove_rows_holding_names`])
@@ -27441,7 +27469,7 @@ impl Engine {
         // 「適用済み」 に見え、 同じ record の再配送も LWW で負ける)
         if !self.live_set(himo_id as usize, local, value, hlc) {
             self.record_fault(FaultKind::DiskSpace, "列を伸ばすディスクの空きが無い — cell も版数も書かない");
-            return false;
+            return RemoteApply::RejectedCapacity;
         }
         self.store_cell_hlc(local, himo_id, hlc);
         #[cfg(test)]
@@ -27462,7 +27490,7 @@ impl Engine {
             }
             _ => {}
         }
-        true
+        RemoteApply::Applied
     }
 
     /// 行 `local` の主キーの cell を書き換える時の、 今の値。 呼び手は行の lock を握っている。
@@ -27581,7 +27609,7 @@ impl Engine {
     /// (`version_of`: 版数の列の commit の確かめ + cell)。 書き手 8 本の insert が名前を書くたびにこの読みを通ると、 sync の表の
     /// ある DB で合計が 5〜9% 落ちた (書き手 1 本では出ない。 版数の読みだけを残した build は遅いまま、 行の生存の読みだけを
     /// 残した build は戻る、 と測って決めた)。 受けた record ([`Self::note_name_write`]) は今まで通り判定する。
-    fn note_name_of(&self, local: u32, id: (u32, u32), himo: u16, value: u64, hlc: enchudb_oplog::Hlc, just_written: bool) {
+    fn note_name_of(&self, local: u32, id: (u32, u32), himo: u16, value: u64, hlc: enchudb_oplog::Hlc, just_written: bool) -> Result<(), RemoteApply> {
         use std::sync::atomic::Ordering;
         let current = self.himos.get(himo as usize).and_then(|h| h.get_value(local));
         let differs = current.is_some_and(|c| c != value) && self.entities.is_live(local);
@@ -27606,7 +27634,7 @@ impl Engine {
                 false => id == self.native_identity(local) && hlc != self.version_of(local, himo),
             };
         if !has && !differs && !held_earlier && !rewritten {
-            return;
+            return Ok(());
         }
         let mut changed = self.seed_dead_names(local, himo);
         if !has && let Some(c) = current {
@@ -27624,18 +27652,22 @@ impl Engine {
             self.pk_former_empty.store(false, Ordering::Release);
             self.pk_former_dirty.store(true, Ordering::Release);
         }
+        // 手元の書き込みは再配送が無い (#1139)
+        let full = if just_written { OnFullHistory::Fold } else { OnFullHistory::Refuse };
         if differs {
-            self.fold_rows_named_while_held(local, himo, value);
-            self.fold_former_holder(local, himo, value, hlc);
-        } else if held_earlier {
-            self.fold_former_holder(local, himo, value, hlc);
+            self.fold_rows_named_while_held(local, himo, value, full)?;
         }
+        if differs || held_earlier {
+            self.fold_former_holder(local, himo, value, hlc, full)?;
+        }
+        Ok(())
     }
 
     /// 改名の時刻: 名前の年表の上で行 `local` が名前 `value` だったことのある時刻以前に、 その名前を書かれた別の生きた行 (今もその
     /// 名前 = 同じ時刻に同じ名前を持った) を `local` と 1 つに畳む
     /// (同じデッキ)。 畳み方は `fold_rows_with_same_pk` と同じ (翻訳した行を畳む、 #612: 自分の行どうしも)。 戻り値は畳んだ行の数。
-    fn fold_rows_named_while_held(&self, local: u32, himo: u16, value: u64) -> usize {
+    /// `Err` は列の履歴を写す空きが無い ([`OnFullHistory::Refuse`] の時だけ)。
+    fn fold_rows_named_while_held(&self, local: u32, himo: u16, value: u64, full: OnFullHistory) -> Result<usize, RemoteApply> {
         let self_peer = self.peer_id();
         let mut keep = enchudb_oplog::make_eid(self_peer, local);
         let mut folded = 0;
@@ -27657,18 +27689,38 @@ impl Engine {
             let (src, dst) = if translated(keep) && !translated(other) { (keep, other) } else { (other, keep) };
             // #1113: 引いた後に消えて場所を使い回された行・名前を書かれた行は畳まない (書いた側が、 自分で名前の時刻を見て揃える)
             let same = || self.himos[himo as usize].get_value(l) == Some(value) && self.version_of(l, himo) == at && held() == Some(true);
-            if self.merge_rows_if(src, dst, same).is_ok() {
+            if self.folded(src, dst, same, full)? {
                 folded += 1;
                 keep = dst;
             }
         }
-        folded
+        Ok(folded)
+    }
+
+    /// 同じデッキの 2 行を畳む ([`Self::merge_rows_if`])。 畳んだか。 `Err` は列の履歴を写す空きが無い (#1139: 呼び手は record を再配送
+    /// させる)。
+    fn folded(
+        &self,
+        src: enchudb_oplog::EntityId,
+        dst: enchudb_oplog::EntityId,
+        same: impl FnOnce() -> bool,
+        full: OnFullHistory,
+    ) -> Result<bool, RemoteApply> {
+        match self.merge_rows_if(src, dst, same, full) {
+            Err(FoldRefused::HistoryFull) => Err(RemoteApply::RejectedCapacity),
+            r => Ok(r.is_ok()),
+        }
     }
 
     /// #1096: 行 `eid` と、 名前でつながる生きた行を、 名前の年表を時刻の順に当てた答え ([`crate::pk_former::decks`]) に揃える。 1 件ずつの
     /// 束ね・切り離し・畳みは、 その時までに届いた書き込みで決めるので、 後から届いた古い改名で答えが変わる (別々のデッキを 1 行に
-    /// した / 同じデッキが 2 行のまま)。 改名した行が絡まなければ何もしない。 `Err` は切り離す先の場所を払い出せない (再配送させる)。
+    /// した / 同じデッキが 2 行のまま)。 改名した行が絡まなければ何もしない。 `Err` は切り離す先の場所を払い出せない / 畳む行の列の履歴を
+    /// 写す空きが無い (#1139)。 再配送させる。
     pub fn settle_names(&self, eid: enchudb_oplog::EntityId, himo: u16) -> Result<(), RemoteApply> {
+        self.settle_names_in(eid, himo, OnFullHistory::Refuse)
+    }
+
+    fn settle_names_in(&self, eid: enchudb_oplog::EntityId, himo: u16, full: OnFullHistory) -> Result<(), RemoteApply> {
         if self.pk_former_empty.load(std::sync::atomic::Ordering::Acquire) || !self.is_remembered_pk_himo(himo) {
             return Ok(());
         }
@@ -27713,7 +27765,8 @@ impl Engine {
             // #1113: 決めた後に別の書き手がどちらかを消した / 分けた / 改名したら決め直す
             let decided = |slot| units.iter().filter(move |u| u.slot == slot).cloned().collect::<Vec<_>>();
             let same = || [a, b].iter().all(|&s| self.entities.is_live(s) && self.name_units_of(s, himo) == Some(decided(s)));
-            match self.merge_rows_if(row(src), row(dst), same) {
+            match self.merge_rows_if(row(src), row(dst), same, full) {
+                Err(FoldRefused::HistoryFull) => return Err(RemoteApply::RejectedCapacity),
                 Err(FoldRefused::Changed) => *left += 1,
                 Err(FoldRefused::Never(_)) => return Ok(()),
                 Ok(_) if self.entities.is_live(src) => return Ok(()),
@@ -27817,7 +27870,8 @@ impl Engine {
 
     /// sync の当て: 行 `local_eid` の主キーの列 `himo` に、 foreign entity `foreign_eid` 宛ての名前 `value` の書き込み (版数 `hlc`)
     /// を当てた後 (LWW で負けても)。 改名した行なら名前の年表に載せる (その時刻の名前を届く順によらず決める)。 主キーでない列・
-    /// 改名していない行は何もしない。
+    /// 改名していない行は何もしない。 `Err` は、 同じデッキと分かった行を畳むのに、 列の履歴を写す空きが無い (#1139。 年表には載せた。
+    /// 再配送させれば、 空きが戻ってから畳む)。
     pub fn note_name_write(
         &self,
         local_eid: enchudb_oplog::EntityId,
@@ -27825,18 +27879,20 @@ impl Engine {
         himo: u16,
         value: u64,
         hlc: enchudb_oplog::Hlc,
-    ) {
-        if self.is_remembered_pk_himo(himo) {
-            let id = self.identity_of_world(foreign_eid); // #731 (段 4): 自分の世界番号は世代を外す
-            self.note_name_of(self.slot_unchecked(local_eid), id, himo, value, hlc, false);
+    ) -> Result<(), RemoteApply> {
+        if !self.is_remembered_pk_himo(himo) {
+            return Ok(());
         }
+        let id = self.identity_of_world(foreign_eid); // #731 (段 4): 自分の世界番号は世代を外す
+        self.note_name_of(self.slot_unchecked(local_eid), id, himo, value, hlc, false)
     }
 
     /// 自分の名前の書き込みを、 改名した行 `local` の名前の年表に載せる (宛名は書き込みの宛名の identity)。 cell に当てた後
-    /// (`set_cell_in` が true を返した後) に、 当てた版数 `hlc` で呼ぶこと。
+    /// (`set_cell_in` が `Applied` を返した後) に、 当てた版数 `hlc` で呼ぶこと。
     fn note_local_name(&self, local: u32, himo: u16, value: u64, hlc: enchudb_oplog::Hlc) {
         if self.is_remembered_pk_himo(himo) {
-            self.note_name_of(local, self.native_identity(local), himo, value, hlc, true);
+            // 手元の書き込みの後の畳みは断らない ([`OnFullHistory::Fold`])
+            let _ = self.note_name_of(local, self.native_identity(local), himo, value, hlc, true);
         }
     }
 
@@ -28175,8 +28231,31 @@ impl Engine {
         value: u64,
         dies_at: Option<enchudb_oplog::Hlc>,
     ) -> usize {
+        self.fold_rows_with_same_pk_in(eid, himo, value, dies_at, OnFullHistory::Fold).unwrap_or(0)
+    }
+
+    /// [`Self::fold_rows_with_same_pk`] の結果付きの形 (#1139)。 `Err` = 畳む行の列の履歴を写す空きが無い (その行は畳んでいない。 名前の
+    /// record を再配送させ、 空きが戻ってから畳む)。
+    pub fn fold_rows_with_same_pk_result(
+        &self,
+        eid: enchudb_oplog::EntityId,
+        himo: u16,
+        value: u64,
+        dies_at: Option<enchudb_oplog::Hlc>,
+    ) -> Result<usize, RemoteApply> {
+        self.fold_rows_with_same_pk_in(eid, himo, value, dies_at, OnFullHistory::Refuse)
+    }
+
+    fn fold_rows_with_same_pk_in(
+        &self,
+        eid: enchudb_oplog::EntityId,
+        himo: u16,
+        value: u64,
+        dies_at: Option<enchudb_oplog::Hlc>,
+        full: OnFullHistory,
+    ) -> Result<usize, RemoteApply> {
         if !self.pk_tombs_on.load(std::sync::atomic::Ordering::Relaxed) {
-            return 0;
+            return Ok(0);
         }
         let mut keep = eid;
         let mut folded = 0;
@@ -28194,7 +28273,7 @@ impl Engine {
             let (src, dst) = if translated(keep) && !translated(other) { (keep, other) } else { (other, keep) };
             // #1113: 引いた後に消えて場所を使い回された行・改名された行は畳まない (改名した書き手が、 自分で名前の時刻を見て揃える)
             let same = || named(other) && (!keep_named || named(keep)) && dies_at.is_none_or(|t| self.cell_hlc(other, himo) <= t);
-            if self.merge_rows_if(src, dst, same).is_ok() {
+            if self.folded(src, dst, same, full)? {
                 folded += 1;
                 keep = dst;
             }
@@ -28202,19 +28281,27 @@ impl Engine {
         // 改名の時刻: 改名した時にその名前だった行 (今は別の名前。 改名を先に受けた peer では、 その時の今の名前で畳んでいる)
         if dies_at.is_none() {
             let at = self.version_of(self.slot_unchecked(keep), himo);
-            folded += self.fold_former_holder(self.slot_unchecked(keep), himo, value, at);
+            folded += self.fold_former_holder(self.slot_unchecked(keep), himo, value, at, full)?;
         }
-        folded
+        Ok(folded)
     }
 
     /// 改名の時刻: 名前 `value` を時刻 `t` に書かれた行 `local` を、 その時刻にその名前だった (今は別の名前の) 行と 1 つに畳む
-    /// (同じデッキ)。 自分の行と翻訳した行なら翻訳した行を畳む (#612: 自分の行どうしも畳む)。 戻り値は畳んだ行の数。
-    fn fold_former_holder(&self, local: u32, himo: u16, value: u64, t: enchudb_oplog::Hlc) -> usize {
-        let Some(holder) = self.former_pk_holder(himo, PkValue::Local(value), t) else { return 0 };
+    /// (同じデッキ)。 自分の行と翻訳した行なら翻訳した行を畳む (#612: 自分の行どうしも畳む)。 戻り値は畳んだ行の数。 `Err` は列の履歴を
+    /// 写す空きが無い ([`OnFullHistory::Refuse`] の時だけ)。
+    fn fold_former_holder(
+        &self,
+        local: u32,
+        himo: u16,
+        value: u64,
+        t: enchudb_oplog::Hlc,
+        full: OnFullHistory,
+    ) -> Result<usize, RemoteApply> {
+        let Some(holder) = self.former_pk_holder(himo, PkValue::Local(value), t) else { return Ok(0) };
         let self_peer = self.peer_id();
         let here = enchudb_oplog::make_eid(self_peer, local);
         if self.slot_unchecked(holder) == local {
-            return 0;
+            return Ok(0);
         }
         // 翻訳した行を畳む (自分の行は残す)。 どちらも自分の行なら here を畳む (#612、 here の eid は holder に転送する)
         let translated = |e: enchudb_oplog::EntityId| self.eid_translator.reverse(self.slot_unchecked(e)).is_some();
@@ -28228,7 +28315,7 @@ impl Engine {
                     .is_some();
             here_named && self.former_pk_holder(himo, PkValue::Local(value), t) == Some(holder)
         };
-        usize::from(self.merge_rows_if(src, dst, same).is_ok())
+        Ok(usize::from(self.folded(src, dst, same, full)?))
     }
 
     /// `set_cell` の untie 版 — cell を空にして版数を進める。 untie も
@@ -28270,20 +28357,20 @@ impl Engine {
         local: u32,
         himo_id: u16,
         hlc: enchudb_oplog::Hlc,
-    ) -> bool {
+    ) -> RemoteApply {
         let _own = row.is_none().then(|| self.row_locks.write(local));
         debug_assert!(self.row_locks.held_by_me(local), "行 {local} の lock を握っていない");
         // #705: 同じ record (untie) の当て直しは、 cell にまだ値が残っている時だけ採用する
         if !self.accepts_write(local, himo_id, hlc, || self.himos[himo_id as usize].get_value(local).is_some()) {
             // 履歴 (sync する DB): LWW で負けた外しも入れる (`set_cell_in` と同じ)
-            if self.hist.any() {
-                self.hist_note_lost(local, himo_id, None, hlc);
+            if self.hist.any() && !self.hist_note_lost(local, himo_id, None, hlc) {
+                return RemoteApply::RejectedCapacity;
             }
-            return false;
+            return RemoteApply::Stale;
         }
         self.remove_cell_freeing_leaf(local, himo_id as usize, hlc, false);
         self.store_cell_hlc(local, himo_id, hlc);
-        true
+        RemoteApply::Applied
     }
 
     /// slot 再利用時に **前の住人の版数を落とす**。
@@ -29535,7 +29622,7 @@ impl Engine {
             if let Some(pk) = self.pk_himo_of_slot(slot)
                 && self.entities.is_live(slot)
             {
-                let _ = self.settle_names(enchudb_oplog::make_eid(self.peer_id(), self.last_local_of_slot(slot)), pk);
+                let _ = self.settle_names_in(enchudb_oplog::make_eid(self.peer_id(), self.last_local_of_slot(slot)), pk, OnFullHistory::Fold);
             }
         }
     }
@@ -32982,7 +33069,7 @@ impl Engine {
             return r;
         }
         // #135: 旧 slot を読んでから free するまで同じ cell の書き手を入れない
-        let _row = self.row_locks.write(local);
+        let row_guard = self.row_locks.write(local);
         // 読み直し [B1]: 消えた行か (削除優先) を lock の下でもう一度 (上の確かめの後に消えて、 使い回されていない行)。 場所を生かすのは
         // 書けた後 (前は lock の前に生かしてから確かめ、 間に消えた行の場所を空の生きた行にした)。 #928 の読み直し [1a]: 先に見る。
         // 行の lock は死んだ場所の使い回しを止めない (`entity_in` は行の lock を取らずに生かす) ので、 照合の後に見ると、 間に使い回した
@@ -33015,13 +33102,14 @@ impl Engine {
             );
             return RemoteApply::RejectedCapacity;
         }
-        if !self.set_cell_local(local, himo_id, value, hlc) {
+        let written = self.set_cell_in(Some(&row_guard), local, himo_id, value, hlc);
+        if !written.applied() {
             // #435: 行の lock を取るまでの間に入った新しい書き込みに版数で負けた。 cell は勝った書き込みの slot を指して
             // いる (= `old`) ので触らない。 insert した slot は一度も cell に載せていないので、 すぐ空きに戻す
             if let Some(leaf) = self.leaf_for(hid) {
                 leaf.free(value);
             }
-            return RemoteApply::Stale;
+            return written;
         }
         // entity 未確保なら生かす (行の lock を持ったまま、 同じ thread は握り直せる。 Tie と同じ順)
         self.ensure_live_slot(local);
@@ -33106,8 +33194,12 @@ impl Engine {
         }
         #[cfg(test)]
         self.remote_check_hook();
-        if !self.remote_row_holds_slot(local, row) || !self.set_cell_in(Some(&guard), local, himo_id, value, hlc) {
+        if !self.remote_row_holds_slot(local, row) {
             return RemoteApply::Stale;
+        }
+        let written = self.set_cell_in(Some(&guard), local, himo_id, value, hlc);
+        if !written.applied() {
+            return written;
         }
         // entity 未確保ならローカル側の EntitySet に登録(eid は peer 側が決めた値)。 行の lock を持ったまま (同じ thread は握り直せる):
         // 放してから生かすと、 その間に消えた行の場所を生かす ([B1] と同じ形)
@@ -33135,7 +33227,7 @@ impl Engine {
         himo_id: u16,
         hlc: enchudb_oplog::Hlc,
     ) -> bool {
-        self.remote_untie_apply_in(eid, None, himo_id, hlc)
+        self.remote_untie_apply_in(eid, None, himo_id, hlc).applied()
     }
 
     /// #917: [`Self::remote_untie_apply`] の、 行の lock の下で 「行 `row` がまだその場所の行か」 を確かめる形 ([`Self::remote_row_of`])。
@@ -33146,6 +33238,18 @@ impl Engine {
         himo_id: u16,
         hlc: enchudb_oplog::Hlc,
     ) -> bool {
+        self.remote_untie_apply_at_result(eid, row, himo_id, hlc).applied()
+    }
+
+    /// [`Self::remote_untie_apply_at`] の結果付きの形 (#1139)。 `RejectedCapacity` = LWW で負けた外しを列の履歴に足せない (空きの不足。
+    /// 再配送させる)。
+    pub fn remote_untie_apply_at_result(
+        &self,
+        eid: enchudb_oplog::EntityId,
+        row: u32,
+        himo_id: u16,
+        hlc: enchudb_oplog::Hlc,
+    ) -> RemoteApply {
         self.remote_untie_apply_in(eid, Some(row), himo_id, hlc)
     }
 
@@ -33155,10 +33259,10 @@ impl Engine {
         row: Option<u32>,
         himo_id: u16,
         hlc: enchudb_oplog::Hlc,
-    ) -> bool {
+    ) -> RemoteApply {
         let local = self.slot_unchecked(eid);
         let hid = himo_id as usize;
-        if hid >= self.himos.len() { return false; }
+        if hid >= self.himos.len() { return RemoteApply::Stale; }
         self.observe_remote_hlc(hlc);
         #[cfg(test)]
         self.remote_row_hook();
@@ -33166,16 +33270,16 @@ impl Engine {
         // #928 の読み直し [1a]: 消えた行への Untie も捨てる (削除優先、 Tie と同じ。 前は消えた行の cell に版数だけを書いた)。 照合より
         // 先に見る (Tie と同じ理由)
         if self.slot_is_dead(local) {
-            return false;
+            return RemoteApply::Stale;
         }
         #[cfg(test)]
         self.remote_check_hook();
-        if !self.remote_row_holds_slot(local, row) || !self.clear_cell_in_freeing_leaf(Some(&guard), local, himo_id, hlc) {
-            return false;
+        if !self.remote_row_holds_slot(local, row) {
+            return RemoteApply::Stale;
         }
         // #209: relay append はここ (翻訳後の値しか持たない場所) から Syncer 側
         // (原 WireRecord を持つ場所、Engine::relay_record) に移動した。
-        true
+        self.clear_cell_in_freeing_leaf(Some(&guard), local, himo_id, hlc)
     }
 
     /// リモート peer から届いた Delete を apply。 当てたか (容量の断り = 名前の束ねの切り離しが場所を払い出せない時も false、 何も
@@ -33319,9 +33423,10 @@ impl Engine {
                 delete_locked_hook::call(wal);
             }
             let was_dead = self.slot_is_dead(local);
-            // 履歴 (sync する DB): もう消えている行への別の peer の削除も、 その時刻の 「消えた」 を足す (届いた順によらない答え)
-            if was_dead && self.hist.any() {
-                self.hist_note_dead_delete(local, hlc);
+            // 履歴 (sync する DB): もう消えている行への別の peer の削除も、 その時刻の 「消えた」 を足す (届いた順によらない答え)。
+            // #1139: 足せなければ、 何も変えずに再配送させる
+            if was_dead && self.hist.any() && !self.hist_note_dead_delete(local, hlc) {
+                return RemoteApply::RejectedCapacity;
             }
             if let DeleteBy::Name(..) = by {
                 // #1102: 巻き添え。 もう消えた行には何もしない (版数を上げても、 広がる名前は直接の削除だけで決まる)
@@ -33691,7 +33796,7 @@ impl Engine {
         }
         let Some(value) = self.get_by_id(eid, himo) else { return };
         self.fold_rows_with_same_pk(eid, himo, value, None);
-        let _ = self.settle_names(self.forward_eid(eid), himo);
+        let _ = self.settle_names_in(self.forward_eid(eid), himo, OnFullHistory::Fold);
     }
 
     /// 改名の時刻 (削除優先と同じく時刻で決める): 名前で束ねた行 `local_eid` に、 foreign entity `target` の名前のカードを `value` に
@@ -34349,7 +34454,8 @@ impl Engine {
     }
 
     /// [`Self::remote_delete_apply_foreign`] の結果付きの形 (#970、 PR #977 の読み直し 4 の [1])。 `RejectedCapacity` は
-    /// [`Self::remote_delete_apply_at_result`] と同じ (名前の束ねの切り離しが場所を払い出せない、 何も変えていない = 再配送させる)。
+    /// [`Self::remote_delete_apply_at_result`] と同じ (名前の束ねの切り離しが場所を払い出せない / #1139: もう消えた行の列の履歴に
+    /// 「消えた」 を足せない。 何も変えていない = 再配送させる)。
     pub fn remote_delete_apply_foreign_result(
         &self,
         foreign_eid: enchudb_oplog::EntityId,
@@ -34366,7 +34472,9 @@ impl Engine {
             && enchudb_oplog::eid_peer(foreign_eid) != self.peer_id()
             && self.hist.gone_of((enchudb_oplog::eid_peer(foreign_eid), enchudb_oplog::eid_local(foreign_eid))).is_some()
         {
-            self.hist_note_gone_delete(foreign_eid, hlc);
+            if !self.hist_note_gone_delete(foreign_eid, hlc) {
+                return RemoteApply::RejectedCapacity;
+            }
             hist_noted = true;
         }
         // #1034: 下の写像のある枝で引いた行が、 引いた後に消えて場所を使い回されていれば (`remote_row_of` が写像を引き直して外す)、
@@ -34391,8 +34499,8 @@ impl Engine {
             // 版数より新しければ、 名前の削除の時刻を上げる
             // 列の履歴 (sync する DB): 消えて場所を使い回した行への 2 人目の削除も、 その行の鎖に 「消えた」 を足す (場所を使い回して
             // いない peer の `hist_note_dead_delete` と同じ答え)
-            if !hist_noted {
-                self.hist_note_gone_delete(foreign_eid, hlc);
+            if !hist_noted && !self.hist_note_gone_delete(foreign_eid, hlc) {
+                return RemoteApply::RejectedCapacity;
             }
             if owner == self.peer_id.load(std::sync::atomic::Ordering::Acquire) {
                 return lww(self.raise_gone_own_delete(enchudb_oplog::eid_local(foreign_eid), hlc));
@@ -35085,7 +35193,7 @@ impl Engine {
             self.at_apply_point(true);
             // cell 公開後の panic で Drop が使用中の場所を空きに戻さないよう先に所有権を移す。
             prepared.value = u32::MAX;
-            if !self.set_cell_in(Some(&row), eid, himo_id, off, hlc) {
+            if !self.set_cell_in(Some(&row), eid, himo_id, off, hlc).applied() {
                 leaf.free(off);
                 self.warn_local_write_rejected(eid, himo_id, hlc);
                 return Err(TieRejected::OlderThanCell);
@@ -35124,7 +35232,7 @@ impl Engine {
             })?
         };
         self.at_apply_point(!reserved);
-        let written = self.set_cell_in(row.as_ref(), eid, himo_id, vid, hlc);
+        let written = self.set_cell_in(row.as_ref(), eid, himo_id, vid, hlc).applied();
         drop(applying);
         if !written {
             self.warn_local_write_rejected(eid, himo_id, hlc);
@@ -35295,7 +35403,7 @@ impl Engine {
                 return;
             };
             self.at_apply_point(true);
-            let written = self.set_cell_in(Some(&row), eid, himo_id, off, hlc);
+            let written = self.set_cell_in(Some(&row), eid, himo_id, off, hlc).applied();
             drop(applying);
             if !written {
                 leaf.free(off);
@@ -35371,7 +35479,7 @@ impl Engine {
             }
         };
         self.at_apply_point(!reserved);
-        let written = self.set_cell_in(row.as_ref(), eid, himo_id, vid, hlc);
+        let written = self.set_cell_in(row.as_ref(), eid, himo_id, vid, hlc).applied();
         drop(applying);
         if written {
             // #1113: 行を放す前に ([`Self::try_tie_to_by_id`] と同じ)
@@ -35460,7 +35568,7 @@ impl Engine {
             }
         };
         self.at_apply_point(!reserved);
-        let written = self.set_cell_in(row.as_ref(), eid, himo_id, value, hlc);
+        let written = self.set_cell_in(row.as_ref(), eid, himo_id, value, hlc).applied();
         drop(applying);
         // #1113: 束ねた行のカードは行を放す前に積む (放した後だと、 切り離しが積む前のカードで cell を戻し、 この値を失う)
         if written {
@@ -35501,7 +35609,7 @@ impl Engine {
             return;
         }
         let row = self.row_locks.write(slot);
-        let written = self.set_cell_in(Some(&row), slot, himo_id, value, enchudb_oplog::Hlc::ZERO);
+        let written = self.set_cell_in(Some(&row), slot, himo_id, value, enchudb_oplog::Hlc::ZERO).applied();
         drop(row);
         if !written {
             self.warn_local_write_rejected(slot, himo_id, enchudb_oplog::Hlc::ZERO);
@@ -35561,7 +35669,7 @@ impl Engine {
             applying.mark(),
         )?;
         self.at_apply_point(true);
-        let written = self.set_cell_in(row.as_ref(), eid, himo_id, target_eid, hlc);
+        let written = self.set_cell_in(row.as_ref(), eid, himo_id, target_eid, hlc).applied();
         drop(applying);
         if !written {
             self.warn_local_write_rejected(eid, himo_id, hlc);
@@ -35650,7 +35758,7 @@ impl Engine {
             return;
         };
         self.at_apply_point(true);
-        let cleared = self.clear_cell_in_freeing_leaf(row.as_ref(), eid, himo_id, hlc);
+        let cleared = self.clear_cell_in_freeing_leaf(row.as_ref(), eid, himo_id, hlc).applied();
         drop(applying);
         if cleared {
             // #1113: 行を放す前に ([`Self::try_tie_to_by_id`] と同じ)
@@ -40970,6 +41078,14 @@ impl Engine {
                 self.generations().note_replay_unraised();
             }
         };
+        // 列の履歴 (sync する DB): 当たらなかった書き込み (消えた行宛て) は、 削除より前なら消えた行の鎖へ (`Syncer` と同じ)。 #1139: 負けた /
+        // 消えた行宛ての書き込みを履歴に足せないのも容量の断り
+        let settle = |r: RemoteApply, eid: enchudb_oplog::EntityId, himo: u16, value: Option<u64>| {
+            refused(r);
+            if r != RemoteApply::Applied {
+                refused(self.hist_note_unapplied(eid, himo, value, hlc));
+            }
+        };
         let resolve = |eid: enchudb_oplog::EntityId, himo: u16| match self.try_resolve_remote_eid(eid, himo) {
             Ok(le) => le,
             Err(r) => {
@@ -41022,12 +41138,8 @@ impl Engine {
                         }
                     }
                 };
-                // 列の履歴 (sync する DB): 当たらなかった書き込み (消えた行宛て) は、 削除より前なら消えた行の鎖へ (`Syncer` と同じ)
                 let r = le.map_or(RemoteApply::Stale, |le| self.remote_tie_apply_result(le, *himo_id, v, hlc));
-                refused(r);
-                if r != RemoteApply::Applied {
-                    self.hist_note_unapplied(*eid, *himo_id, Some(v), hlc);
-                }
+                settle(r, *eid, *himo_id, Some(v));
             }
             DecodedOp::TieRef { eid, himo_id, target } => {
                 let le = resolve(*eid, *himo_id);
@@ -41038,20 +41150,14 @@ impl Engine {
                     return;
                 };
                 let r = le.map_or(RemoteApply::Stale, |le| self.remote_tie_apply_result(le, *himo_id, v, hlc));
-                refused(r);
-                if r != RemoteApply::Applied {
-                    self.hist_note_unapplied(*eid, *himo_id, Some(u64::from(v)), hlc);
-                }
+                settle(r, *eid, *himo_id, Some(u64::from(v)));
             }
             DecodedOp::TieNamed { eid, himo_name, himo_kind, value } => {
                 let Ok(hid) = self.ensure_himo_named(himo_name, *himo_kind) else { return };
                 // 読み直し 5 の [K]: 訳してから払い出す (Tie と同じ)
                 let Some(v) = self.try_translate_remote_vid(author, hid, *value) else { return };
                 let r = resolve(*eid, hid).map_or(RemoteApply::Stale, |le| self.remote_tie_apply_result(le, hid, v, hlc));
-                refused(r);
-                if r != RemoteApply::Applied {
-                    self.hist_note_unapplied(*eid, hid, Some(v), hlc);
-                }
+                settle(r, *eid, hid, Some(v));
             }
             DecodedOp::TieLeaf { eid, himo_name, himo_kind, bytes } => {
                 let Ok(hid) = self.ensure_himo_named(himo_name, *himo_kind) else { return };
@@ -41062,9 +41168,8 @@ impl Engine {
                 refused(r);
             }
             DecodedOp::Untie { eid, himo_id } => {
-                if !resolve(*eid, *himo_id).is_some_and(|le| self.remote_untie_apply(le, *himo_id, hlc)) {
-                    self.hist_note_unapplied(*eid, *himo_id, None, hlc);
-                }
+                let r = resolve(*eid, *himo_id).map_or(RemoteApply::Stale, |le| self.remote_untie_apply_in(le, None, *himo_id, hlc));
+                settle(r, *eid, *himo_id, None);
             }
             DecodedOp::Delete { eid } => {
                 // #490: 写像が無くても捨てず、 削除版数を退避表に載せる (`Syncer::apply_one` と同じ)
@@ -41080,7 +41185,7 @@ impl Engine {
                 if self.replayed_via_stale_alias(*eid) || self.replayed_via_stale_alias(*same_as) {
                     return;
                 }
-                self.apply_alias(*eid, *same_as);
+                refused(self.apply_alias_result(*eid, *same_as));
             }
             DecodedOp::Commit => {}
         }
@@ -52013,8 +52118,8 @@ mod remote_row_tests {
             });
             let folded = match way {
                 0 => eng.fold_rows_with_same_pk(l, k, 5, None),
-                1 => eng.fold_rows_named_while_held(slot(l), k, 5),
-                _ => eng.fold_former_holder(slot(l), k, 5, at),
+                1 => eng.fold_rows_named_while_held(slot(l), k, 5, OnFullHistory::Refuse).unwrap(),
+                _ => eng.fold_former_holder(slot(l), k, 5, at, OnFullHistory::Refuse).unwrap(),
             };
             let n = made.lock().unwrap().expect("前提: 割り込み点を通った");
             assert_eq!(slot(n), slot(m), "前提: 場所を使い回した");
