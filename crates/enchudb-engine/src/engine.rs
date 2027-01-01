@@ -2708,11 +2708,11 @@ fn writer_registry() -> std::sync::MutexGuard<'static, std::collections::HashSet
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// writer lock の保持を表す guard。 drop で registry から抜け、 fd close で
-/// flock も解放される。
+/// writer lock の保持を表す guard。 drop で registry から抜け、 flock も外す
+/// (close に任せない、 [`enchudb_oplog::filelock::LockFile`])。
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct WriterLock {
-    _file: std::fs::File,
+    _file: enchudb_oplog::filelock::LockFile,
     key: std::path::PathBuf,
     /// 別 process を排他できているか (false = advisory lock を持たない FS で、 排他なしで続けている)
     exclusive: bool,
@@ -2764,8 +2764,8 @@ impl ImmutableWatch {
 impl Drop for WriterLock {
     fn drop(&mut self) {
         writer_registry().remove(&self.key);
-        // `_file` はこの後 drop され、 close で flock が解放される。
-        // registry 解除 → close の順なので、 競合した同一プロセスの open は
+        // `_file` はこの後 drop され、 flock を外してから閉じる (#1141)。
+        // registry 解除 → flock の解放の順なので、 競合した同一プロセスの open は
         // fast-fail ではなく一瞬 flock で待ってから取得する (spurious error なし)。
     }
 }
@@ -2866,7 +2866,8 @@ fn lock_writer(path: &str, wait: bool) -> io::Result<Option<WriterLock>> {
         .create(true)
         .write(true)
         .truncate(false)
-        .open(&lock_path)?;
+        .open(&lock_path)
+        .map(enchudb_oplog::filelock::LockFile::new)?;
     #[cfg(test)]
     AFTER_LOCK_FILE_OPEN.with(|h| {
         if let Some(h) = h.borrow().as_ref() {
@@ -16812,7 +16813,7 @@ pub struct Engine {
     /// #560: 次の書き出しで `eidmap` をまとめ直す (きれいに閉じる時。 読まない旧 binary も `eidmap` だけで全部ある)。
     eidmap_compact: std::sync::atomic::AtomicBool,
     /// writer lock の保持 fd。 open_writer / create_* で `.db.lock` sidecar を
-    /// flock(LOCK_EX)、 Engine drop で fd close = lock release。 readonly では None。
+    /// flock(LOCK_EX)、 Engine drop で外して閉じる。 readonly では None。
     /// 多 process write の同 .db 競合を防ぐ (sqlite WAL モード相当)。
     #[cfg(not(target_arch = "wasm32"))]
     _writer_lock: Option<WriterLock>,

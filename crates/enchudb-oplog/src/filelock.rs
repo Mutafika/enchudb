@@ -84,6 +84,40 @@ pub fn exclusive_held(f: &File) -> io::Result<Option<bool>> {
     }
 }
 
+/// advisory lock を取る file。 落とす時に [`unlock`] してから閉じる (#1141)。
+///
+/// lock は open file description に付き、 fd の写しが全部閉じるまで残る。 別の thread が子 process を起こすと、 子は exec まで
+/// (exec しない fork は終わるまで) 親の fd の写しを持つので、 close だけに任せると、 閉じた後も lock が残って見える。
+///
+/// 明示の unlock は写しの側からも効く。 fork した子がこれを落とした時に親の lock を外さないよう、 作った process でだけ外す。
+#[derive(Debug)]
+pub struct LockFile {
+    file: File,
+    owner: u32,
+}
+
+impl LockFile {
+    pub fn new(file: File) -> Self {
+        Self { file, owner: std::process::id() }
+    }
+}
+
+impl std::ops::Deref for LockFile {
+    type Target = File;
+    fn deref(&self) -> &File {
+        &self.file
+    }
+}
+
+impl Drop for LockFile {
+    fn drop(&mut self) {
+        if self.owner == std::process::id() {
+            // 取っていない file でも呼んでよい。 外せなくても、 この後の close で外れる
+            let _ = unlock(&self.file);
+        }
+    }
+}
+
 /// [`lock_exclusive`] で取った lock を明示的に解放する。 `LockOutcome::Unsupported`
 /// だった file に対して呼んでも成功扱い (解放するものが無い)。
 pub fn unlock(f: &File) -> io::Result<()> {
@@ -245,7 +279,7 @@ mod tests {
         fallback_unlock(&held).unwrap();
         assert!(!probe_locked(&other), "unlock 後は取れるはず");
 
-        // close でも解放される (WriterLock は drop で close するだけ)。
+        // close でも解放される。
         drop(other);
         let after_close = open(&path);
         assert_eq!(
@@ -294,6 +328,30 @@ mod tests {
         unlock(&writer).unwrap();
         assert_eq!(exclusive_held(&reader).unwrap(), Some(false));
         drop((writer, reader));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #1141: fd の写し (子 process が exec までに持つ物と同じ) が残っていても、 落とせば外れる。 対照: 素の `File` は残る。
+    #[test]
+    fn lock_file_releases_while_a_copy_of_the_fd_is_open() {
+        let dir = std::env::temp_dir().join(format!("enchudb-filelock-copy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("lock");
+        let other = open(&path);
+
+        let plain = open(&path);
+        assert_eq!(lock_exclusive(&plain).unwrap(), LockOutcome::Locked);
+        let copy = plain.try_clone().unwrap();
+        drop(plain);
+        assert_eq!(exclusive_held(&other).unwrap(), Some(true), "対照: 写しが残る間は close では外れない");
+        drop(copy);
+
+        let held = LockFile::new(open(&path));
+        assert_eq!(lock_exclusive(&held).unwrap(), LockOutcome::Locked);
+        let copy = held.try_clone().unwrap();
+        drop(held);
+        assert_eq!(exclusive_held(&other).unwrap(), Some(false), "写しが残っていても外れる");
+        drop((copy, other));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
