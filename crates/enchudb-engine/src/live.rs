@@ -2686,6 +2686,9 @@ struct Settled {
     vals: Vec<ValWords>,
     /// 範囲の穴の値の帯。
     slabs: Slabs,
+    /// 今までに有効にした member の範囲を全部含む範囲 (やめた member の分も、 #1147)。 やめた member の範囲に居た根の記録は真のまま残る
+    /// ので、 子の答えが変わった時に見直す根は、 今の member の範囲でなくこの範囲から引く。
+    hull: Option<(u64, u64)>,
     /// 節ごとの鍵の表。
     tables: Vec<KeyTable>,
     /// 今表に載っている根の鍵 (id 昇順)。 id は使い回さないので、 id 添字の配列にすると購読の
@@ -3354,6 +3357,7 @@ impl Settled {
             seen_true: std::cell::RefCell::new(widths.iter().map(|_| Bits::default()).collect()),
             vals: widths.iter().map(|_| ValWords::default()).collect(),
             slabs: Slabs::default(),
+            hull: None,
             tables: widths.iter().map(|&w| KeyTable::new(w)).collect(),
             keys: Vec::new(),
             key_ids: Vec::new(),
@@ -4452,6 +4456,7 @@ impl Family {
                 }
                 if lo <= hi {
                     regions.push((lo, hi));
+                    s.hull = Some(s.hull.map_or((lo, hi), |h| (h.0.min(lo), h.1.max(hi))));
                 }
                 self.forget_regions(r, s, &regions);
                 if let Some(m) = s.members[slot].as_mut() {
@@ -4695,17 +4700,9 @@ impl Family {
         // (範囲に当たらない社員は答えが偽のまま変わらない。 読んだ社員は今まで通り根の条件で評価する)
         let order_range = match (self.range, self.kind, self.partial, self.order_part, single_child) {
             (Some((0, key)), CarryKind::Range, None, None, Some(c)) if r.has_order(self.nodes[c].via, key) => {
-                let (mut lo, mut hi, mut all) = (u64::MAX, 0u64, true);
-                for m in s.members.iter().flatten() {
-                    match m.range {
-                        Some((a, b)) => {
-                            lo = lo.min(a);
-                            hi = hi.max(b);
-                        }
-                        None => all = false,
-                    }
-                }
-                (all && lo <= hi).then_some((key, lo, hi))
+                // 今の member の範囲でなく、 やめた member の分も入れた範囲から引く (`Settled::hull`)
+                let all = s.members.iter().flatten().all(|m| m.range.is_some());
+                s.hull.filter(|_| all).map(|(lo, hi)| (key, lo, hi))
             }
             _ => None,
         };
