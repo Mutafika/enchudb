@@ -67,7 +67,7 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize
 
 /// 3 段の表の下 2 段の幅 (1 段 1024 = 10 bit)。 一番上は残りの 12 bit (4096) で、 u32 の全部を覆う。
 const BITS: u32 = 10;
-const FAN: usize = 1 << BITS;
+pub(crate) const FAN: usize = 1 << BITS;
 const TOP: usize = 1 << (32 - 2 * BITS);
 /// 置き場の鍵の本数 (値の下位 bit で選ぶ)。
 ///
@@ -79,7 +79,7 @@ pub(crate) const STRIPES: usize = 1024;
 
 /// 3 段の表: 番号 i (u32) の上位 22 bit → 葉 T (下位 10 bit は葉の中で引く)。 使う所だけ置き、 置いたら drop まで
 /// 動かさない。 読みは lock なし、 置くのは CAS (同時に置いたら負けた方を捨てる)。
-struct Radix<T> {
+pub(crate) struct Radix<T> {
     top: Box<[AtomicPtr<Mid<T>>]>,
     /// 置いた葉の数 (伸ばしすぎの判定と診断)。
     leaves: AtomicUsize,
@@ -94,13 +94,13 @@ fn nulls<T>(n: usize) -> Box<[AtomicPtr<T>]> {
 }
 
 impl<T> Radix<T> {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Radix { top: nulls(TOP), leaves: AtomicUsize::new(0), mids: AtomicUsize::new(0), _own: PhantomData }
     }
 
     /// 番号 `i` の葉 (無ければ None)。
     #[inline]
-    fn get(&self, i: u32) -> Option<&T> {
+    pub(crate) fn get(&self, i: u32) -> Option<&T> {
         let m = self.top[(i >> (2 * BITS)) as usize].load(Ordering::Acquire);
         if m.is_null() {
             return None;
@@ -112,7 +112,7 @@ impl<T> Radix<T> {
     }
 
     /// 番号 `i` の葉 (無ければ `make` で作って置く)。
-    fn get_or_insert(&self, i: u32, make: impl FnOnce() -> T) -> &T {
+    pub(crate) fn get_or_insert(&self, i: u32, make: impl FnOnce() -> T) -> &T {
         let top = &self.top[(i >> (2 * BITS)) as usize];
         let mut m = top.load(Ordering::Acquire);
         if m.is_null() {
@@ -151,7 +151,7 @@ impl<T> Radix<T> {
     }
 
     /// 置いた葉を全部 (診断用)。
-    fn for_each(&self, mut f: impl FnMut(&T)) {
+    pub(crate) fn for_each(&self, mut f: impl FnMut(&T)) {
         for t in self.top.iter() {
             let m = t.load(Ordering::Acquire);
             if m.is_null() {
@@ -200,16 +200,24 @@ struct Bins(Box<[Slot]>);
 /// `&AtomicI32` を可変長引数で渡し、 新しい Miri はそれを UB と判定する (2026-10-11 の CI、 並行の test で鍵を待った時)。
 /// 普段の build は parking_lot のまま (動きは同じ: 取って、 guard を落とすと離す)。
 #[cfg(miri)]
-struct Mutex<T>(std::sync::Mutex<T>);
+pub(crate) struct Mutex<T>(std::sync::Mutex<T>);
 
 #[cfg(miri)]
 impl<T> Mutex<T> {
-    fn new(v: T) -> Self {
+    pub(crate) fn new(v: T) -> Self {
         Mutex(std::sync::Mutex::new(v))
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, T> {
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, T> {
         self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn try_lock(&self) -> Option<std::sync::MutexGuard<'_, T>> {
+        self.0.try_lock().ok()
+    }
+
+    pub(crate) fn get_mut(&mut self) -> &mut T {
+        self.0.get_mut().unwrap()
     }
 }
 

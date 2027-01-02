@@ -5873,6 +5873,15 @@ enum Walk {
     Sort(Simple),
 }
 
+/// 自動の並びの組: 等値 `eq` 番 (`deck` 行) の中を、 列 `key` (条件に合うのは表全体で `matching` 行) の順に並べる。
+#[derive(Clone, Copy)]
+struct OrderHint {
+    eq: usize,
+    deck: usize,
+    key: u16,
+    matching: usize,
+}
+
 /// 候補の種にした条件 (列で確かめなくてよいもの)。
 #[derive(Clone, Copy, PartialEq)]
 enum Seed {
@@ -5949,6 +5958,8 @@ impl Simple {
             ([(h, v)], None, []) => Some(eng.count_value_by_id(*h, *v)),
             ([], Some((h, vs)), []) => Some(vs.iter().map(|&v| eng.count_value_by_id(*h, v)).sum()),
             ([], None, [(h, lo, hi)]) => Some(eng.count_range_by_id(*h, *lo, *hi)),
+            // 自動の並び: 等値 1 つの中を範囲の列の順に並べた木
+            ([eq], None, [r]) => eng.spin_best(&[*eq], &[*r]).map(|b| b.n),
             _ => None,
         }
     }
@@ -5956,22 +5967,49 @@ impl Simple {
     /// 候補の種: 索引の数が一番少ない条件と、 その数 (条件が無ければ None)。 等値どうしの AND は engine の
     /// `query_by_id64` が一番小さい bucket を軸にするので、 等値は 1 つの種として数える (数は等値の中の最小)。
     fn seed(&self, eng: &Engine) -> Option<(usize, Seed)> {
+        self.seed_and_order(eng).0
+    }
+
+    /// [`seed`](Self::seed) と、 その時に数えた件数から決まる自動の並びの組 (範囲の件数は安くないので、 数え直さない)。
+    fn seed_and_order(&self, eng: &Engine) -> (Option<(usize, Seed)>, Option<OrderHint>) {
         let mut best: Option<(usize, Seed)> = None;
         let mut offer = |n: usize, s: Seed| {
             if best.is_none_or(|b| n < b.0) {
                 best = Some((n, s));
             }
         };
-        if let Some(n) = self.eq.iter().map(|&(h, v)| eng.count_value_by_id(h, v)).min() {
+        // デッキ = 件数の一番少ない等値、 並びの列 = 残りの等値と範囲のうち件数の一番少ない物
+        let (mut deck, mut key) = (None::<(usize, usize)>, None::<(u16, usize)>);
+        let fewer = |key: &mut Option<(u16, usize)>, h: u16, n: usize| {
+            if key.is_none_or(|k| n < k.1) {
+                *key = Some((h, n));
+            }
+        };
+        for (i, &(h, v)) in self.eq.iter().enumerate() {
+            let n = eng.count_value_by_id(h, v);
+            match deck {
+                Some((_, m)) if n >= m => fewer(&mut key, h, n),
+                old => {
+                    if let Some((o, m)) = old {
+                        fewer(&mut key, self.eq[o].0, m);
+                    }
+                    deck = Some((i, n));
+                }
+            }
+        }
+        if let Some((_, n)) = deck {
             offer(n, Seed::Eq);
         }
         if let Some((h, vs)) = &self.in_ {
             offer(vs.iter().map(|&v| eng.count_value_by_id(*h, v)).sum(), Seed::In);
         }
         for (i, &(h, lo, hi)) in self.ranges.iter().enumerate() {
-            offer(eng.count_range_by_id(h, lo, hi), Seed::Range(i));
+            let n = eng.count_range_by_id(h, lo, hi);
+            offer(n, Seed::Range(i));
+            fewer(&mut key, h, n);
         }
-        best
+        let hint = deck.zip(key).map(|((eq, deck), (key, matching))| OrderHint { eq, deck, key, matching });
+        (best, hint)
     }
 
     /// 条件に合う entity。 条件の種類が 1 つだけならその索引を引き、 2 つ以上なら索引の数が一番少ない条件を種にして、
@@ -5983,6 +6021,18 @@ impl Simple {
     /// (表の row を数えると、 表の eid の枠の bitset を数えるので 100 万行で 5〜20 µs かかった)。
     fn find(&self, eng: &Engine) -> Vec<EntityId> {
         let kinds = usize::from(!self.eq.is_empty()) + usize::from(self.in_.is_some()) + self.ranges.len();
+        // 自動の並び: 等値の 1 つの中を、 範囲 (か他の等値) の列の順に並べた木。 その件数は両方の条件を満たす数なので、 どちらの索引から引くより少ない
+        if kinds > 1
+            && !self.eq.is_empty()
+            && let Some(b) = eng.spin_best(&self.eq, &self.ranges)
+            && let Some(mut c) = eng.spin_rows(b, &self.eq, &self.ranges)
+        {
+            if self.in_.is_some() {
+                c.retain(|&e| self.holds(eng, e, Seed::None));
+            }
+            return c;
+        }
+        let mut hint = None;
         let (seed, m) = if kinds <= 1 {
             if !self.eq.is_empty() {
                 (Seed::Eq, None)
@@ -5993,7 +6043,9 @@ impl Simple {
                 (Seed::Range(0), Some(eng.count_range_by_id(h, lo, hi)))
             }
         } else {
-            match self.seed(eng) {
+            let (seed, h) = self.seed_and_order(eng);
+            hint = h;
+            match seed {
                 Some((n, s)) => (s, Some(n)),
                 None => return Vec::new(),
             }
@@ -6021,9 +6073,22 @@ impl Simple {
             Seed::None => unreachable!("条件が 1 つ以上ある"),
         };
         if kinds > 1 {
+            let n = c.len();
             c.retain(|&e| self.holds(eng, e, seed));
+            if let Some(h) = hint {
+                self.pay(eng, h, n, c.len());
+            }
         }
         c
+    }
+
+    /// 自動の並び: `seen` 行を見て `hits` 行が答えだった、 と払う。 デッキは種がどの条件だったかによらない (木があれば見る行は、 デッキと
+    /// 並びの列の両方の条件を満たす行だけになる)。
+    fn pay(&self, eng: &Engine, h: OrderHint, seen: usize, hits: usize) {
+        if seen - hits >= enchudb_engine::deck_spin::MIN_ROWS {
+            let (conds, (via, v)) = (self.eq.len() + self.ranges.len() + usize::from(self.in_.is_some()), self.eq[h.eq]);
+            eng.spin_charge(via, v, h.key, h.deck, eng.spin_waste(seen, hits, h.key, Some(h.matching), conds));
+        }
     }
 
     /// `e` が条件を満たすか (列を読む)。 種にした条件 `skip` は見ない。

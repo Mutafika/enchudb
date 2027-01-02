@@ -1413,6 +1413,14 @@ impl HimoStore {
         drop(self.write_guard_inner());
     }
 
+    /// 自動の並び (`deck_spin`) を組む前に: 値 `value` の bucket に足す書き手を 1 度待つ。 これより前に足し終えた行は円柱に見え、 これより後に足す
+    /// 書き手は、 これより前に置いたものを見る。 円柱を組んだ紐で呼ぶ。
+    pub(crate) fn value_barrier(&self, value: u64) {
+        let _w = self.write_lock.lock();
+        let key = ref_entry(self.put_bits(value), 0, value).0;
+        drop(self.vlocks().lock_pair(Some(key), None));
+    }
+
     /// #850 の後: WAL に積んで本体に当てる自分の書き込みが、 **積む前に** 入る ([`IntentGate`])。 この紐を長く止める側が居れば
     /// 終わるまで待つ。 持っている間 (当て終えるまで) 止める側は始まらない。 当てる前に drop しないこと。
     #[inline]
