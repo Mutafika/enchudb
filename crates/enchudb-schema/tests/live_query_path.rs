@@ -607,14 +607,25 @@ fn run_family(path: &str) {
 fn range_subscriptions_match_oracle() {
     let path = tmp_path("range");
     cleanup(&path);
-    run_range(&path);
+    run_range(&path, &[]);
     cleanup(&path);
 }
 
-fn run_range(path: &str) {
+/// 同じ事を、 会社 → 年齢の並びの索引を宣言した表で (#1147: 範囲の購読をやめた後に会社の街が変わると、 やめた範囲の row の記録が古いまま残り、
+/// 同じ範囲で張り直した購読が居ない row を数えた)。
+#[test]
+fn range_subscriptions_match_oracle_with_a_declared_order() {
+    let path = tmp_path("range_order");
+    cleanup(&path);
+    run_range(&path, &[10, 20, 30, 40, 50]);
+    cleanup(&path);
+}
+
+fn run_range(path: &str, ticks: &[i64]) {
     let mut db = Database::create_growable_tiny(path).unwrap();
     db.table("companies").number("id").tag("city").number("revenue").primary_key("id").build().unwrap();
-    db.table("users").number("id").number("age").ref_to("company", "companies").primary_key("id").build().unwrap();
+    let users_def = db.table("users").number("id").number("age").ref_to("company", "companies").primary_key("id");
+    if ticks.is_empty() { users_def } else { users_def.order("company", "age", ticks) }.build().unwrap();
     let users_t = db.get_table("users").unwrap();
     let companies_t = db.get_table("companies").unwrap();
     let cities = ["Tokyo", "Osaka", "Kyoto"];
