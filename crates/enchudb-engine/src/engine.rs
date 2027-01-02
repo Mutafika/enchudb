@@ -1697,6 +1697,8 @@ impl RowHids {
 mod engine_history;
 #[path = "history_leaf.rs"]
 mod history_leaf;
+#[path = "engine_spin.rs"]
+mod engine_spin;
 use engine_history::HIST_NO_TIME;
 pub use crate::history::DropReport;
 
@@ -26911,6 +26913,7 @@ impl Engine {
             }
             missed = self.hist_note(h, local, Some(value), hlc, false).err().and_then(|t| self.hist_missed(hid, local, Some(value), t));
         }
+        let was = self.spin_was(hid, local);
         #[cfg(feature = "crashsim")]
         let fail = hist.is_some_and(|h| h.test_take_fail_cell_write());
         #[cfg(not(feature = "crashsim"))]
@@ -26950,6 +26953,7 @@ impl Engine {
         if ok {
             // 並びの索引の置き直しは印の前 (印を受けた poll が索引を読む時には、 もう置き直してある)
             self.order_note(hid as u16, local);
+            self.spin_note(hid, local, was, Some(value));
             self.live.touch(hid as u16, local);
         }
         if changed {
@@ -27251,6 +27255,7 @@ impl Engine {
         } else {
             None
         };
+        let was = self.spin_was(hid, local);
         // 履歴の道は宣言のある DB だけ (外に出す: 宣言の無い DB の消しは atomic の読み 2 回だけを足す)
         if self.hist.any() {
             self.live_remove_hist(hid, local, hlc, deleting);
@@ -27266,6 +27271,7 @@ impl Engine {
             }
         }
         self.order_note(hid as u16, local);
+        self.spin_note(hid, local, was, None);
         self.live.touch(hid as u16, local);
         if let Some(o) = old {
             self.vocab.release(o);
@@ -39633,6 +39639,11 @@ impl Engine {
     #[doc(hidden)]
     pub fn query_limit_by_id64(&self, conds: &[(u16, u64)], limit: usize) -> Vec<enchudb_oplog::EntityId> {
         if limit == 0 { return Vec::new(); }
+        if conds.len() > 1 && let Some(b) = self.spin_best(conds, &[]) && let Some(mut slots) = self.spin_slots(b) {
+            if conds.len() > 2 { slots.retain(|&e| conds.iter().all(|&(h, v)| self.himos[h as usize].get_value(e) == Some(v))); }
+            slots.truncate(limit);
+            return self.eids_of_slots_in(Some(conds[0].0 as usize), slots);
+        }
         let conds = self.resolve_ids(conds);
         let Some(&(h, v)) = conds.first() else { return Vec::new() };
         self.rebuild_query_deltas();
@@ -39650,6 +39661,12 @@ impl Engine {
     #[doc(hidden)]
     pub fn query_count_by_id64(&self, conds: &[(u16, u64)], limit: usize) -> usize {
         if limit == 0 { return 0; }
+        if conds.len() > 1 && let Some(b) = self.spin_best(conds, &[]) {
+            if conds.len() == 2 { return b.n.min(limit); }
+            if let Some(slots) = self.spin_slots(b) {
+                return slots.into_iter().filter(|&e| conds.iter().all(|&(h, v)| self.himos[h as usize].get_value(e) == Some(v))).take(limit).count();
+            }
+        }
         let conds = self.resolve_ids(conds);
         if conds.is_empty() { return 0; }
         self.rebuild_query_deltas();
@@ -39672,7 +39689,9 @@ impl Engine {
         }
         let (best, pass) = self.indexed_filter(conds);
         let (h, v) = conds[best];
-        self.himos[h].with_equal_rows(v, |rows| {
+        let mut seen = 0;
+        let hits = self.himos[h].with_equal_rows(v, |rows| {
+            seen = rows.len();
             if let Some(buf) = out.as_deref_mut() {
                 if limit >= rows.len() {
                     // 全候補を照らす時は、何度も伸ばさずに書けるようにする。
@@ -39689,7 +39708,12 @@ impl Engine {
                 let hits = rows.iter().copied().filter(|&slot| pass(slot));
                 if limit >= rows.len() { hits.count() } else { hits.take(limit).count() }
             }
-        })
+        });
+        drop(pass);
+        if limit == usize::MAX && seen >= crate::deck_spin::MIN_ROWS {
+            self.spin_charge_and(conds, best, seen, hits);
+        }
+        hits
     }
 
     /// 内部版: u32 eid の Vec を返す。互換性のため残す。

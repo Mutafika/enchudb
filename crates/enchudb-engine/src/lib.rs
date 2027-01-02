@@ -43,6 +43,8 @@ pub(crate) mod paged;
 pub(crate) mod append_bucket;
 pub(crate) mod lockfree_cylinder;
 pub(crate) mod order_index;
+#[doc(hidden)]
+pub mod deck_spin;
 /// dense 配列を伸ばした回数 (診断用、 request23)。 `segment_map::grow_stats` と同じ位置づけ。
 pub use lockfree_cylinder::dense_grow_count;
 pub(crate) mod region;
@@ -157,6 +159,7 @@ pub use live::{Agg, AnswerHandle, AnswerSpec, GroupedLiveQuery, KeyedDelta, Live
 pub use sparse_copy::copy_sparse;
 /// 番号で受け直す流れ (changefeed の記録・宣言された答え) の 「その位置はもう無い」。
 pub use change_log::Truncated;
+pub use deck_spin::AutoIndexStats;
 #[cfg(not(target_arch = "wasm32"))]
 pub use engine::copy_db_dir;
 pub use engine::{EngineStats, Invariants};

@@ -165,6 +165,15 @@ db.cursor_set("adults", Cursor { kind: CURSOR_ANSWER, pos: version, hlc: None })
 - The oplog keeps writes in order: after a crash the replayed DB never has the position without the rows written before it. The other way round (rows without the position) can happen and means "process that batch again".
 - The same table holds changefeed positions: `Cursor { kind: CURSOR_CHANGEFEED, pos }` where `pos` is the next number to receive (`first + records.len()` from the last `on_changes_at`), passed to `add_change_listener_from` after a restart. Writes to local-only tables (`_cursors` included) are not handed to change listeners, so storing the position inside `on_changes_at` does not feed itself back into the stream.
 
+### Repeated searches inside one group
+
+`where_eq("author", 7).where_range("score", 10, 20)` has to look at every row of author 7 and drop the ones outside the range. When the same author keeps being read like that, the engine orders that author's rows by `score` in memory, and later searches read only the matching rows. There is nothing to declare: which groups are ordered, and by which column, follows from how many rows the searches looked at in vain.
+
+- It applies to `find` / `count` with one equality (`where_eq` / `where_ref`) plus a range or another equality on a different column of the same table. `order_by(..).limit(k)`, dotted paths (`company.city`) and subscriptions are not covered yet.
+- It is a cache. Nothing is stored in the DB, results are the same rows as without it, and a group that stops being read is dropped. Without `order_by` the order of the result was never defined, and it can change once a group has been ordered.
+- It uses at most 64 MiB. `db.engine().set_auto_index_limit(bytes)` changes the limit (`0` turns it off), and `db.engine().auto_index_stats()` reports what is held now.
+- A DB opened read-only next to a live writer does not use it.
+
 ### Conditional writes and local transactions
 
 Use `EntityUpdate::commit_if_eq` to claim a row under the writer's row lock. Use `Query::subscribe_columns` to compare selected values on rows that stay in a query result. On Unix, `TransactionalDatabase` can commit a batch across rows and tables in a separate local store. It stages a database copy and atomically replaces the generation marker. See the [schema examples and limits](./crates/enchudb-schema/README.md#条件付き更新と実行-id).

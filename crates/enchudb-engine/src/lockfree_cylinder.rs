@@ -90,7 +90,7 @@ fn region_cap(k: usize) -> usize {
 /// test 用の割り込み点: 名前の一致した 1 回だけ、 登録した処理をこの thread で走らせる。 読み手と書き手の
 /// 競合の窓 (配列を伸ばして sparse から消す間) を、 thread の運に頼らず踏むため。 test 以外では何もしない。
 #[cfg(test)]
-mod hook {
+pub(crate) mod hook {
     use std::cell::RefCell;
 
     type Hook = (&'static str, Box<dyn FnOnce()>);
@@ -115,7 +115,7 @@ mod hook {
 }
 
 #[cfg(not(test))]
-mod hook {
+pub(crate) mod hook {
     #[inline(always)]
     pub fn at(_: &'static str) {}
 }

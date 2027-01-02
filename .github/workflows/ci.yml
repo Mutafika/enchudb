@@ -4,8 +4,9 @@ name: CI
 # unsafe UB を毎回 gate する。 #95 で足した proptest / fault-injection / Miri / loom も
 # ここに乗るので「一回きりの証明」ではなく永続的な回帰テストになる。
 #
-# test は 3 job に分ける (core の待ち時間を伸ばさない / どこが落ちたかが job 名で分かる):
+# test は 4 job に分ける (core の待ち時間を伸ばさない / どこが落ちたかが job 名で分かる):
 #   - test          : core 5 crate (oplog / engine / schema / sql / sync)
+#   - test-eager    : 同じ 5 crate を、 自動の並びをほぼ毎回の読みで組む形で
 #   - test-periphery: connect / kafka / ngram / textsearch / transport / ffi / cli / rag
 #   - test-root     : root meta crate (duckdb / rusqlite bundled の重量 dev-dep を持つ)
 # 以前は core 5 crate だけで、 残りは壊れても信号が出なかった (#98)。
@@ -35,6 +36,25 @@ jobs:
           -p enchudb-schema
           -p enchudb-sql
           -p enchudb-sync
+
+  test-eager:
+    name: test (auto index every read)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # 自動の並び (`deck_spin`) は、 同じデッキを何度も読んだ後にだけ組む = 普通の試験はほとんど通らない。 ほぼ毎回の読みで組む形で
+      # 同じ試験を全部回し、 どの場面でも答えが変わらないことを見る。
+      - name: cargo test (core crates, spin-eager)
+        run: >
+          cargo test
+          -p enchudb-oplog
+          -p enchudb-engine
+          -p enchudb-schema
+          -p enchudb-sql
+          -p enchudb-sync
+          --features enchudb-engine/spin-eager
 
   test-periphery:
     name: test (periphery crates)
@@ -68,14 +88,14 @@ jobs:
         run: cargo test -p enchudb
 
   miri:
-    # 段を 2 つの job に分けて並べる (1 本で順に回すと order_index 17 分 + 残り 13 分 = 31 分で CI 全体の長さを決めていた。
-    # 分けると最も長い job は test (stable) の 21 分)。 job を増やしすぎると無料枠の同時 job の上限 (20) で待つので 2 つまで
+    # 段を 3 つの job に分けて並べる (1 本で順に回すと order_index 17 分 + 残り 13 分 = 31 分で CI 全体の長さを決めていた。
+    # 分けると最も長い job は test (stable) の 21 分)。 job を増やしすぎると無料枠の同時 job の上限 (20) で待つので 3 つまで
     name: miri (unsafe UB, ${{ matrix.part }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        part: [order_index, rest]
+        part: [order_index, deck_spin, rest]
     # crossbeam-epoch 0.9 は Stacked Borrows 非互換なので Tree Borrows。
     # epoch 遅延解放の exit 時 garbage は ignore-leaks で除外。
     env:
@@ -100,6 +120,10 @@ jobs:
       - name: miri order_index
         if: matrix.part == 'order_index'
         run: cargo miri test -p enchudb-engine --lib order_index
+      # 自動の並び: 根・葉・控えの生の pointer と epoch、 鍵なしの読み (木はその場で書き換える) と並んだ書き手。
+      - name: miri deck_spin
+        if: matrix.part == 'deck_spin'
+        run: cargo miri test -p enchudb-engine --lib deck_spin::tests
       # 名前は module の道まで書く (`value_locks` だけだと、 write_lock (parking_lot) を取り合う himo_store の test にも当たり、
       # Linux の Miri が parking_lot_core の futex の呼び方を UB と判定する。 0.32.0 の order_index の段と同じ問題)
       - name: miri value_locks (値の鍵と、 詰め直しの照合が並んだ書き手と data race にならないこと。 読み手の詰め直しも)
@@ -134,6 +158,11 @@ jobs:
       # 書くので、 「作ったか」 の判定を lock の前に出すと置き直しを落とす (#270 と同じ窓、 key の書き手の分だけ広い)。
       - name: loom model check (order index build)
         run: cargo test -p enchudb-engine --test loom_order_index_build --release
+
+      # 自動の並び (`deck_spin`): 読み手がデッキの木を組む・畳む所と、 並んだ書き手。 約束 9 つと、 1 つずつ外した対照 9 つ。
+      # 窓は狭く、 実コードの試験では重い負荷の中でしか踏めない物がある。
+      - name: loom model check (自動の並びの組む・畳む)
+        run: cargo test -p enchudb-engine --test loom_deck_spin_build --release
 
       # 円柱を組んでいない紐の書き手は write_lock を取らずに門を通る (`write_gate`)。 購読の登録の barrier は、 lock を
       # 取って離すだけだと門を通る書き手を取りこぼす (その対照が落ちることも見る)。 実コードの並行 test は窓を踏めない。

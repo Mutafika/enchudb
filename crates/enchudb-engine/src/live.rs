@@ -1294,7 +1294,7 @@ impl PendingMarks {
 /// entity の集合を 4096 entity (512 B) ごとの page の bit で持つ。 触った page だけ確保する。 立てるだけで、 読むと
 /// 昇順。
 #[derive(Default)]
-struct PageBits(Vec<Option<Box<[u64; 64]>>>);
+pub(crate) struct PageBits(Vec<Option<Box<[u64; 64]>>>);
 
 impl PageBits {
     /// `list` の entity を移した時の大きさ (byte): page の表と、 触る page。
@@ -1315,7 +1315,14 @@ impl PageBits {
     }
 
     #[inline]
-    fn set(&mut self, e: u32) {
+    pub(crate) fn clear(&mut self, e: u32) {
+        if let Some(Some(page)) = self.0.get_mut((e >> 12) as usize) {
+            page[(e as usize >> 6) & 63] &= !(1u64 << (e & 63));
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set(&mut self, e: u32) {
         let p = (e >> 12) as usize;
         if p >= self.0.len() {
             self.0.resize_with(p + 1, || None);
@@ -1323,7 +1330,7 @@ impl PageBits {
         self.0[p].get_or_insert_with(|| Box::new([0; 64]))[(e as usize >> 6) & 63] |= 1u64 << (e & 63);
     }
 
-    fn iter(&self) -> impl Iterator<Item = u32> + '_ {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = u32> + '_ {
         let pages = self.0.iter().enumerate().filter_map(|(p, page)| page.as_deref().map(|page| ((p as u32) << 12, page)));
         pages.flat_map(|(base, page)| {
             page.iter().enumerate().flat_map(move |(wi, &w)| {
@@ -4924,6 +4931,8 @@ pub(crate) struct LiveRegistry {
     /// 足す / 外すのは `orders_add` の下で、 足す時は置いてから `n_orders` を Release で進める。
     orders: [std::sync::OnceLock<Box<crate::order_index::OrderIndex>>; MAX_ORDERS],
     n_orders: AtomicUsize,
+    /// 自動の並び ([`crate::deck_spin`])。 最初に要る時に作る。
+    pub(crate) spin: std::sync::OnceLock<Box<crate::deck_spin::SpinReg>>,
     orders_add: Mutex<()>,
 }
 
@@ -4982,6 +4991,7 @@ impl LiveRegistry {
             unpins: Mutex::new(Vec::new()),
             orders: std::array::from_fn(|_| std::sync::OnceLock::new()),
             n_orders: AtomicUsize::new(0),
+            spin: std::sync::OnceLock::new(),
             orders_add: Mutex::new(()),
         }
     }
